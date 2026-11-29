@@ -83,6 +83,15 @@ A working graphics backend is required at runtime (Vulkan on Linux, through
 `mesa-vulkan-drivers` or the proprietary GPU driver): without one, `wgpu`
 finds no adapter and the window does not open.
 
+On Wayland, pointer focus and keyboard focus are separate. The
+[keyboard protocol](https://wayland.freedesktop.org/docs/html/apa.html#protocol-spec-wl_keyboard)
+allows compositors to send modifiers without keyboard focus, but does not
+require it. If scrolling over an unfocused Venturi window does not recognize
+Alt or Ctrl, focus the window before using the modified scroll gesture. The
+Timeline menu's Zoom in and Zoom out actions provide an alternative. A problem
+that persists with keyboard focus needs a separate reproduction; this does
+not establish the cause of every compositor-specific modifier issue.
+
 `vv-app mcp` runs the MCP server for AI agents instead of the window, and
 `vv-app --mcp` opens the window with it on: see [MCP.md](MCP.md).
 
@@ -111,6 +120,10 @@ the graphics tests share headless GPU resources and SIGSEGV intermittently
 when run in parallel. Some tests invoke `ffmpeg` from the command line to
 generate synthetic clips in `/tmp`, so the `ffmpeg` binary (not just the
 development libraries) also needs to be in `PATH`.
+
+The time-stretch tests need an FFmpeg built with librubberband
+(`scripts/build-ffmpeg.sh` builds one; Homebrew's does not). Without it they
+are skipped locally, and fail under CI.
 
 ### Where unit tests live
 
@@ -167,6 +180,9 @@ libvorbis): the target machine needs neither FFmpeg nor RPM Fusion.
 glibc, ALSA, Vulkan and the NVIDIA driver, if any (NVENC requires >= 550),
 stay the system ones.
 
+Each AppImage produces a `Venturi-<arch>.AppImage.zsync` sidecar for delta updates.
+The first release with update metadata is the baseline for subsequent deltas.
+
 The script re-runs itself inside a Debian 13 container
 (`container/Containerfile.appimage`, built on first use): a glibc binary only
 runs on a glibc >= the build one, so the release must not be compiled on
@@ -197,7 +213,7 @@ Must run on a Mac with the Xcode command line tools, `pkgconf`, `meson` and
 VideoToolbox) bundled in
 `Contents/Frameworks`.
 
-The `Release` GitHub Actions workflow runs the same script on a `macos-14`
+The `Release` GitHub Actions workflow runs the same script on a `macos-15`
 runner, see [Releases](#releases).
 
 #### Opening the app on another Mac
@@ -233,8 +249,8 @@ A missing `x` is fixed with `chmod +x` on that file, a broken signature with
 ### Releases
 
 `.github/workflows/release.yml` builds the AppImages (x86_64, aarch64) and the
-macOS dmg. Pushing a `v*` tag also publishes a GitHub release with the three
-files attached and notes generated from the commits:
+macOS dmg. Pushing a `v*` tag also publishes a GitHub release with the generated
+artifacts attached and notes generated from the commits:
 
 ```sh
 scripts/release.sh 0.2.0          # bumps Cargo.toml/Cargo.lock, commits, tags

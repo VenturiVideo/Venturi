@@ -11,6 +11,7 @@ mod color_window;
 mod compressor_panel;
 mod eq_panel;
 mod export_dialog;
+mod eyedropper;
 mod forced_relink_dialog;
 mod grade_panel;
 mod hw_decode;
@@ -88,6 +89,12 @@ struct ArrowHold {
     direction: FrameIdx,
     pressed_at: f64,
     start_frame: FrameIdx,
+}
+
+struct MarkTarget<'a> {
+    marks: &'a mut transport::MarkRange,
+    total: FrameIdx,
+    playhead: FrameIdx,
 }
 
 /// Playhead position with an arrow held for `elapsed` seconds:
@@ -300,6 +307,8 @@ struct VenturiApp {
     viewer_zoom: viewer_zoom::ViewerZoom,
     /// Player box and frame size of the last draw, for the zoom shortcuts.
     viewer_geometry: Option<(egui::Rect, egui::Vec2)>,
+    /// Screen pixels per timeline pixel in the last draw of the viewer.
+    viewer_scale: f64,
     /// What the viewer shows: the last composition, even if in this
     /// frame no new one was made (no empty flash).
     last_viewer_frame_kind: Option<ViewerFrameKind>,
@@ -363,6 +372,8 @@ struct VenturiApp {
     /// transform's.
     mask_focus: Option<(ClipId, usize)>,
     mask_overlay: mask_overlay::MaskOverlayState,
+    /// The clip whose chroma key color the next click on the viewer picks.
+    eyedropper: Option<ClipId>,
 
     /// Last handled playhead: it tells the one moved by the clock (no seek)
     /// from the one moved by the user.
@@ -523,6 +534,7 @@ impl Default for VenturiApp {
             viewer_content: None,
             viewer_zoom: viewer_zoom::ViewerZoom::default(),
             viewer_geometry: None,
+            viewer_scale: 1.0,
             last_viewer_frame_kind: None,
             viewer_keyframe: false,
             egui_render_state: None,
@@ -546,6 +558,7 @@ impl Default for VenturiApp {
             edit_drag_group: None,
             mask_focus: None,
             mask_overlay: Default::default(),
+            eyedropper: None,
             last_synced_playhead: 0,
             browsing: None,
             browse_playhead: 0,
@@ -975,22 +988,61 @@ impl VenturiApp {
         }
     }
 
-    /// I/O keys: on the preview if active, otherwise on the timeline.
     fn mark_at_playhead(&mut self, is_in: bool) {
-        let (marks, frame, total) = if self.browsing.is_some() {
-            let total = self.browse_total_frames();
-            (&mut self.browse_marks, self.browse_playhead, total)
-        } else if let Some(timeline_id) = self.timeline_id {
-            let total = self.session.project.timelines[timeline_id].total_frames();
-            let state = &mut self.timeline_state;
-            (&mut state.export_marks, state.playhead, total)
-        } else {
+        let Some(target) = self.mark_target() else {
             return;
         };
+        if target.total <= 0 {
+            return;
+        }
         if is_in {
-            marks.set_in(frame, total);
+            target.marks.set_in(target.playhead, target.total);
         } else {
-            marks.set_out(frame, total);
+            target.marks.set_out(target.playhead, target.total);
+        }
+    }
+
+    fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
+        if self.browsing.is_some() {
+            if self.preview_error.is_some() {
+                None
+            } else {
+                let total = self.browse_total_frames();
+                let playhead = self.browse_playhead;
+                Some(MarkTarget {
+                    marks: &mut self.browse_marks,
+                    total,
+                    playhead,
+                })
+            }
+        } else if let Some(timeline_id) = self.timeline_id {
+            let total = self.session.project.timelines[timeline_id].total_frames();
+            let playhead = self.timeline_state.playhead;
+            Some(MarkTarget {
+                marks: &mut self.timeline_state.export_marks,
+                total,
+                playhead,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn clear_in_point(&mut self) {
+        if let Some(target) = self.mark_target() {
+            target.marks.clear_in();
+        }
+    }
+
+    fn clear_out_point(&mut self) {
+        if let Some(target) = self.mark_target() {
+            target.marks.clear_out();
+        }
+    }
+
+    fn clear_in_and_out(&mut self) {
+        if let Some(target) = self.mark_target() {
+            target.marks.clear_all();
         }
     }
 
@@ -1648,6 +1700,7 @@ impl VenturiApp {
             0.0
         });
         render_ahead.set_keyframes_when_behind(self.settings.keyframes_when_behind);
+        render_ahead.set_viewer_scale(self.viewer_scale);
         let (ahead_secs, behind_secs) = self.effective_window_secs(timeline_id);
         render_ahead.set_lookahead_secs(ahead_secs);
         render_ahead.set_behind_secs(behind_secs);
@@ -1702,8 +1755,10 @@ impl VenturiApp {
     /// the cache: the media inside compound clips, at the size the preview
     /// resolution decodes them to.
     fn window_frame_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> usize {
+        let shown =
+            render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale);
         let mut seen = std::collections::HashSet::new();
-        self.frame_bytes_within(timeline_id, from, to, &mut seen, 0)
+        self.frame_bytes_within(timeline_id, from, to, &shown, &mut seen, 0)
     }
 
     fn frame_bytes_within(
@@ -1711,6 +1766,7 @@ impl VenturiApp {
         timeline_id: TimelineId,
         from: FrameIdx,
         to: FrameIdx,
+        shown: &std::collections::HashMap<MediaId, (u32, u32)>,
         seen: &mut std::collections::HashSet<MediaId>,
         depth: u32,
     ) -> usize {
@@ -1736,12 +1792,13 @@ impl VenturiApp {
                 let a = clip.picture_frame_at(clip.timeline_start.max(from));
                 let b = clip.picture_frame_at(clip.timeline_end().min(to) - 1);
                 let (start, end) = (a.min(b), a.max(b) + 1);
-                bytes += self.frame_bytes_within(nested_id, start, end, seen, depth + 1);
+                bytes += self.frame_bytes_within(nested_id, start, end, shown, seen, depth + 1);
             } else if seen.insert(media_id) {
-                bytes += vv_media::yuv420_frame_bytes(
-                    (item.meta.width / divisor).max(1),
-                    (item.meta.height / divisor).max(1),
-                );
+                let (w, h) = shown
+                    .get(&media_id)
+                    .copied()
+                    .unwrap_or((item.meta.width, item.meta.height));
+                bytes += vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
             }
         }
         bytes
@@ -2689,6 +2746,10 @@ impl VenturiApp {
         video_targets: &[PanelTarget],
         pending: &mut Vec<BoxedCommand>,
     ) {
+        if self.show_eyedropper(ui, rect, area, video_targets, pending) {
+            self.overlay_drag = None;
+            return;
+        }
         let visible = self.show_transform_overlay
             && self.browsing.is_none()
             && !self.is_timeline_playing()
@@ -2757,6 +2818,76 @@ impl VenturiApp {
             &new,
             &info.transform,
         );
+    }
+
+    /// The chroma key eyedropper, while active: `true` if it takes the
+    /// viewer over from the other overlays.
+    fn show_eyedropper(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        area: egui::Rect,
+        video_targets: &[PanelTarget],
+        pending: &mut Vec<BoxedCommand>,
+    ) -> bool {
+        let Some(clip_id) = self.eyedropper else {
+            return false;
+        };
+        let target = video_targets
+            .first()
+            .copied()
+            .filter(|t| t.clip_id == clip_id && self.browsing.is_none());
+        let Some((timeline_id, info)) = self
+            .timeline_id
+            .zip(target)
+            .and_then(|(id, t)| Some((id, self.clip_panel_info(t)?)))
+        else {
+            self.eyedropper = None;
+            return false;
+        };
+        let target = video_targets[0];
+        let playhead = self.timeline_state.playhead;
+        let project = &self.session.project;
+        let frame = project.timelines[timeline_id]
+            .clip(target.track_index, target.clip_id)
+            .filter(|c| c.contains(playhead))
+            .zip(self.render_ahead.as_mut())
+            .and_then(|(clip, render_ahead)| {
+                frame_provider::FrameProvider::frame_for(render_ahead, project, clip, playhead)
+                    .ok()
+                    .flatten()
+            });
+        match eyedropper::show(
+            ui,
+            rect,
+            area,
+            info.timeline_size,
+            info.source_size,
+            &info.transform,
+            frame.as_deref(),
+        ) {
+            Some(eyedropper::Outcome::Picked(color)) => {
+                let tl = &self.session.project.timelines[timeline_id];
+                for t in video_targets {
+                    let Some(effects) = target_effects(Some(tl), t) else {
+                        continue;
+                    };
+                    let mut filters = effects.filters.clone();
+                    let Some(key) = filters
+                        .iter_mut()
+                        .find(|f| f.kind == vv_core::FilterKind::ChromaKey)
+                    else {
+                        continue;
+                    };
+                    key.color = color;
+                    pending.push(set_filters((t.timeline, t.track_index, t.clip_id), filters));
+                }
+                self.eyedropper = None;
+            }
+            Some(eyedropper::Outcome::Cancelled) => self.eyedropper = None,
+            None => {}
+        }
+        true
     }
 
     /// D: disables the selected clips, or re-enables them if they are all already disabled.
@@ -3537,6 +3668,7 @@ enum ToolbarIcon {
     Mixer,
     Color,
     Properties,
+    Eyedropper,
 }
 
 /// Panel toggle of the toolbar: hand-drawn icon and label, filled with the
@@ -3672,6 +3804,17 @@ fn paint_toolbar_icon(
                 painter.line_segment([egui::pos2(c.x - 6.0, y), egui::pos2(c.x + 6.0, y)], stroke);
                 painter.circle_filled(egui::pos2(c.x + knob, y), 1.8, color);
             }
+        }
+        // A pipette: bulb at the top right, tip at the bottom left.
+        ToolbarIcon::Eyedropper => {
+            let tip = c + egui::vec2(-6.0, 6.0);
+            let neck = c + egui::vec2(2.0, -2.0);
+            painter.line_segment([tip, neck], egui::Stroke::new(2.2, color));
+            painter.line_segment(
+                [c + egui::vec2(0.0, -4.5), c + egui::vec2(4.5, 0.0)],
+                stroke,
+            );
+            painter.circle_filled(c + egui::vec2(3.8, -3.8), 2.6, color);
         }
     }
 }
@@ -4148,6 +4291,12 @@ impl VenturiApp {
             }
         }
         self.sync_timeline_audio();
+        if let Some(audio) = &self.timeline_audio
+            && let Some(at) = audio.next_retry()
+        {
+            ui.ctx()
+                .request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+        }
         self.sync_window_title(ui.ctx());
 
         self.handle_shortcuts(ui);
@@ -4420,12 +4569,18 @@ impl VenturiApp {
                     // the timeline draws them as waveforms on the audio clips.
                     self.ensure_waveforms_loaded();
                     let is_playing = self.is_timeline_playing();
+                    let audio_failures = self
+                        .timeline_audio
+                        .as_ref()
+                        .map(|audio| audio.clip_failures(&self.session.project, timeline_id))
+                        .unwrap_or_default();
                     let (drop, enter_compound) = timeline_ui::show_timeline(
                         ui,
                         &mut self.session.project,
                         &mut self.session.history,
                         timeline_id,
                         &|id| labels.get(&id).cloned().unwrap_or_default(),
+                        &audio_failures,
                         &mut self.timeline_state,
                         self.snapping_enabled,
                         self.settings.kinetic_scroll,
@@ -4491,6 +4646,15 @@ impl VenturiApp {
         self.drive_take();
         // The timeline buffer stays warm during the pool preview too.
         self.sync_render_ahead();
+        // The check above ran before the sync: a setting changed by it
+        // would otherwise wait for an unrelated repaint.
+        if self
+            .render_ahead
+            .as_ref()
+            .is_some_and(|r| !r.is_caught_up())
+        {
+            ui.ctx().request_repaint();
+        }
         self.sync_root_timeline_media();
 
         let (mut pending_effects, mut pending_playhead) =
@@ -4530,7 +4694,7 @@ impl VenturiApp {
                     compressor: &mut self.settings.compressor_presets,
                     eq: &mut self.settings.eq_presets,
                 },
-                &mixer_panel::Vst3View {
+                &mixer_panel::ChainView {
                     installed: &installed,
                     scanning: self.plugin_scan_rx.is_some(),
                     known: &|effect| {
@@ -4550,6 +4714,11 @@ impl VenturiApp {
                         self.timeline_audio
                             .as_ref()
                             .is_some_and(|audio| audio.plugin_failed(key))
+                    },
+                    normalize_failed: &|channel, insert| {
+                        let audio = self.timeline_audio.as_ref()?;
+                        let error = audio.normalize_failure(self.timeline_id?, channel, insert)?;
+                        Some(error.to_owned())
                     },
                 },
             ));
@@ -4745,6 +4914,11 @@ impl VenturiApp {
                             paint_keyframes_badge(ui.painter(), rect.intersect(area));
                         }
                         self.viewer_geometry = Some((area, tex_size));
+                        let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
+                        if scale != self.viewer_scale {
+                            self.viewer_scale = scale;
+                            ui.ctx().request_repaint();
+                        }
                         viewer_area = Some(area);
                         viewer_rect = Some(rect);
                     }

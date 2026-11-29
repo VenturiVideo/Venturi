@@ -1,10 +1,8 @@
 use super::*;
+use vv_media::test_support::TempDir;
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vv-forced-relink-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::new(&format!("vv-forced-relink-{name}"))
 }
 
 fn meta(duration_frames: i64, width: u32, height: u32) -> MediaMeta {
@@ -245,4 +243,23 @@ fn a_cancelled_search_returns_nothing() {
     progress.cancel.store(true, Ordering::Relaxed);
     let references = vec![reference("/old/rana.mov", meta(10, 64, 48))];
     assert!(search(&references, &dir, &only(&[Criterion::Name]), &progress).is_none());
+}
+
+#[test]
+fn files_under_skips_hidden_directories_below_the_base() {
+    let dir = temp_dir("hidden");
+    let trash = dir.join(".local/share/Trash/files");
+    std::fs::create_dir_all(&trash).unwrap();
+    std::fs::write(trash.join("rana.mp4"), b"x").unwrap();
+    std::fs::create_dir(dir.join("media")).unwrap();
+    std::fs::write(dir.join("media/rospo.mp4"), b"x").unwrap();
+    std::fs::write(dir.join(".rana.mp4"), b"x").unwrap();
+
+    let mut found = files_under(&dir);
+    found.sort();
+    assert_eq!(
+        found,
+        vec![dir.join(".rana.mp4"), dir.join("media/rospo.mp4")]
+    );
+    assert_eq!(files_under(&trash), vec![trash.join("rana.mp4")]);
 }
