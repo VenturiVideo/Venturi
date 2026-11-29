@@ -2000,3 +2000,110 @@ fn a_track_level_after_a_plugin_runs_to_the_end_of_the_mix() {
     assert!(!source.ends.is_empty());
     assert!(source.ends.iter().all(|&e| e == end), "{:?}", source.ends);
 }
+
+#[test]
+fn the_levels_on_disk_drop_the_least_recently_used_files_over_their_budget() {
+    let dir = TempDir::new("vv-session-levels-prune");
+    let write = |name: &str, seconds_old: u64| {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![0u8; 1000]).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_old);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    };
+    write("a.level", 40);
+    write("b.level", 30);
+    write("c.level", 20);
+    write("d.level", 10);
+    write("notes.txt", 50);
+    write("e.1234.0.tmp", 60);
+    write("crashed.4321.0.tmp", 2 * 60 * 60);
+
+    prune_levels(&dir, 2500);
+
+    assert!(!dir.join("a.level").exists(), "the oldest one went");
+    assert!(!dir.join("b.level").exists());
+    assert!(dir.join("c.level").exists(), "the newest two stay");
+    assert!(dir.join("d.level").exists());
+    assert!(
+        dir.join("notes.txt").exists(),
+        "only the level files are pruned"
+    );
+    assert!(
+        dir.join("e.1234.0.tmp").exists(),
+        "a write of another process in flight is left alone"
+    );
+    assert!(
+        !dir.join("crashed.4321.0.tmp").exists(),
+        "a temp file an hour old is a write a crash cut short"
+    );
+}
+
+#[test]
+fn a_level_read_back_from_disk_counts_as_use() {
+    let root = TempDir::new("vv-session-levels-touch");
+    let source = root.join("a.wav");
+    std::fs::write(&source, b"x").unwrap();
+    let stamp = stamp(&source).unwrap();
+    let mut cache = LevelCache {
+        dir: Some(root.join("levels")),
+        ..LevelCache::default()
+    };
+    let part = LevelParts::Peak(0.5);
+    cache.put(1, &part, Some(std::slice::from_ref(&stamp)), false);
+    let path = cache.path(1).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    // A new session: only the file has it.
+    let fresh = LevelCache {
+        dir: cache.dir.clone(),
+        ..LevelCache::default()
+    };
+    assert_eq!(fresh.get(1), Some(part));
+    let touched = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert!(touched > old, "the prune must not take it first");
+}
+
+#[test]
+fn a_failed_level_write_leaves_no_temp_file() {
+    let root = TempDir::new("vv-session-levels-tmp");
+    let source = root.join("a.wav");
+    std::fs::write(&source, b"x").unwrap();
+    let stamp = stamp(&source).unwrap();
+    let dir = root.join("levels");
+    let mut cache = LevelCache {
+        dir: Some(dir.clone()),
+        ..LevelCache::default()
+    };
+    // A non-empty directory where the file goes: the rename fails.
+    let path = cache.path(1).unwrap();
+    std::fs::create_dir_all(path.join("x")).unwrap();
+
+    cache.put(
+        1,
+        &LevelParts::Peak(0.5),
+        Some(std::slice::from_ref(&stamp)),
+        false,
+    );
+
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        names,
+        vec![path],
+        "the temp file went with the failed write"
+    );
+    assert_eq!(cache.get(1), Some(LevelParts::Peak(0.5)), "kept in memory");
+}

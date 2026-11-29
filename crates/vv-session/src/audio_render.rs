@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use vv_audio::loudness::{LOOKAHEAD_FRAMES, LevelMeter, LevelParts};
@@ -38,6 +38,13 @@ const READER_QUEUE: usize = 64;
 /// Rendered before every segment of a measure: the loudness filters settle
 /// in it, the true peak interpolates from it.
 const WARM_UP_FRAMES: u64 = PROJECT_SAMPLE_RATE as u64 / 4;
+/// Levels kept in `$XDG_CACHE_HOME/venturi/levels` at most, least recently
+/// used first.
+const MAX_ON_DISK_BYTES: u64 = 256 << 20;
+/// A `.tmp` older than this is a write a crash cut short.
+const MAX_TMP_AGE_SECS: u64 = 60 * 60;
+/// Names each write's temp file, so two writes of one key never share it.
+static WRITE: AtomicU64 = AtomicU64::new(0);
 
 /// Hands `sink` the mix of the timeline audio frames `range`, in order, at
 /// `PROJECT_SAMPLE_RATE`/`PROJECT_CHANNELS`; `Break` stops the render.
@@ -477,8 +484,16 @@ impl Default for LevelCache {
 impl LevelCache {
     /// In memory in this crate's tests: they would fill the user's cache.
     pub fn on_disk() -> Self {
+        let dir = (!cfg!(test)).then(|| vv_media::cache_dir("levels"));
+        // Once per process: the preview and an export share the directory.
+        static PRUNED: std::sync::Once = std::sync::Once::new();
+        PRUNED.call_once(|| {
+            if let Some(dir) = &dir {
+                prune_levels(dir, MAX_ON_DISK_BYTES);
+            }
+        });
         Self {
-            dir: (!cfg!(test)).then(|| vv_media::cache_dir("levels")),
+            dir,
             ..Self::default()
         }
     }
@@ -577,9 +592,10 @@ impl LevelCache {
             state.parts.remove(&key);
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(self.path(key)?)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
-            .ok()?;
+        let mut file = std::fs::File::open(self.path(key)?).ok()?;
+        file.read_to_end(&mut bytes).ok()?;
+        // The prune drops by last use, not by when the file was written.
+        let _ = file.set_modified(std::time::SystemTime::now());
         let (sources, part) = decode_parts(&bytes)?;
         if sources
             .iter()
@@ -660,15 +676,69 @@ impl LevelCache {
         let (Some(path), Some(sources)) = (self.path(key), sources.filter(|_| !degraded)) else {
             return;
         };
+        // Unique per write: the preview and an export may write it at once.
+        let tmp = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            WRITE.fetch_add(1, Ordering::Relaxed)
+        ));
         // Best effort: without it the level is measured again next time.
         let written = std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|()| {
-            // Per process: the preview and an export may write it at once.
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
             std::fs::File::create(&tmp)?.write_all(&encode_parts(sources, part))?;
             std::fs::rename(&tmp, &path)
         });
         if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
             eprintln!("[levels] {}: {e}", path.display());
+        }
+    }
+}
+
+/// Drops the `.level` files least recently used until `dir` holds `max_bytes`,
+/// and the `.tmp` files a crashed write left behind.
+fn prune_levels(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(extension) = path.extension() else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if extension == "tmp" {
+            if now.duration_since(modified).unwrap_or_default()
+                > std::time::Duration::from_secs(MAX_TMP_AGE_SECS)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if extension == "level" {
+            files.push((modified, meta.len(), path));
+        }
+    }
+    let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        // Gone already, by another process' prune: its bytes are free too.
+        let freed = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if freed {
+            total = total.saturating_sub(len);
         }
     }
 }
