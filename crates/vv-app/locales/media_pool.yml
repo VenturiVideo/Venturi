@@ -56,6 +56,14 @@ pool.item_hint:
   en: "Click: select (ctrl/shift for multiple items) · double click: preview · drag onto the timeline to add"
   it: "Click: seleziona (ctrl/shift per più elementi) · doppio click: anteprima · trascina sulla timeline per aggiungere"
 
+pool.delete_many:
+  en: "Delete %{count} selected items"
+  it: "Elimina %{count} elementi selezionati"
+
+pool.delete_hint:
+  en: "Removes them from the project, timelines included; undo restores them"
+  it: "Li rimuove dal progetto, timeline comprese; annulla li ripristina"
+
 pool.relink_many:
   en: "Relink %{count} selected clips..."
   it: "Relink %{count} clip selezionate..."
@@ -101,6 +109,9 @@ filter.exposure:
 filter.drop_shadow:
   en: "Drop Shadow"
   it: "Drop Shadow"
+filter.chroma_key:
+  en: "Chroma Key"
+  it: "Chroma Key"
 
 pool.drag_to_clip:
   en: "Drag onto a video clip"

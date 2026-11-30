@@ -687,8 +687,9 @@ fn the_prefetch_window_shrinks_to_what_the_cache_budget_holds() {
 
     let (ahead, behind) = app.effective_window_secs(timeline_id);
 
+    // The portrait one fits the timeline at 0.45: decoded a √2 step above.
     let frame_bytes =
-        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(1080, 2400);
+        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(540, 1200);
     let needed = (ahead + behind) * 60.0 * frame_bytes as f64;
     assert!(
         needed <= app.settings.cache_budget_bytes as f64,
@@ -1591,11 +1592,11 @@ fn ripple_delete_of_two_unlinked_clips_on_the_same_range_closes_it_once() {
     app.ripple_delete_selected();
 
     let tl = &app.session.project.timelines[timeline_id];
-    for track in 0..2 {
-        assert_eq!(tl.tracks[track].clips.len(), 2);
-        assert_eq!(tl.tracks[track].clips[0].timeline_start, 0);
+    for track in &tl.tracks[..2] {
+        assert_eq!(track.clips.len(), 2);
+        assert_eq!(track.clips[0].timeline_start, 0);
         assert_eq!(
-            tl.tracks[track].clips[1].timeline_start, 10,
+            track.clips[1].timeline_start, 10,
             "moved back by 10, not 20"
         );
     }
@@ -2018,6 +2019,69 @@ fn editing_one_param_on_several_clips_keeps_their_other_values_and_moves_positio
     assert_eq!(
         clips[1].effects.transform.value_at(0).position,
         [60.0, 85.0]
+    );
+}
+
+#[test]
+fn a_fade_set_on_several_clips_fits_each_and_undoes_at_once() {
+    let mut app = VenturiApp::default();
+    let long = make_timeline_with_clip(&mut app, 1, 0, 50);
+    let short = make_timeline_with_clip(&mut app, 1, 60, 10);
+    let timeline_id = app.timeline_id.unwrap();
+    let target = |clip_id, timeline_start| PanelTarget {
+        timeline: timeline_id,
+        track_index: 1,
+        clip_id,
+        source_frame: 0,
+        timeline_start,
+        is_solid_color: false,
+        is_text: false,
+    };
+    let targets = [target(long, 0), target(short, 60)];
+    let fades = |app: &VenturiApp| {
+        let clips = &app.session.project.timelines[timeline_id].tracks[1].clips;
+        clips
+            .iter()
+            .map(|c| (c.fade_in, c.fade_out))
+            .collect::<Vec<_>>()
+    };
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::In, 25);
+    app.apply_effect_changes(commands, false);
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5);
+    app.apply_effect_changes(commands, false);
+    assert_eq!(
+        fades(&app),
+        [(25, 5), (10, 5)],
+        "a fade longer than a clip is shortened to it"
+    );
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    assert!(
+        fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5).is_empty(),
+        "clips that already have the fade get no command"
+    );
+
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "one undo takes the fade off every clip"
+    );
+
+    for (frames, pointer_down) in [(3, true), (6, true), (8, false)] {
+        let tl = Some(&app.session.project.timelines[timeline_id]);
+        let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, frames);
+        app.apply_effect_changes(commands, pointer_down);
+    }
+    assert_eq!(fades(&app), [(25, 8), (10, 8)]);
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "a drag over several clips is one undo step"
     );
 }
 
@@ -5327,7 +5391,8 @@ fn window_frame_bytes_counts_the_media_inside_a_compound_clip() {
 
     assert_eq!(
         app.window_frame_bytes(root, 0, 500),
-        vv_media::yuv420_frame_bytes(4516, 1080)
+        vv_media::yuv420_frame_bytes(2258, 540),
+        "fitted into the 1080p compound clip, not into the root timeline"
     );
 }
 
@@ -5358,7 +5423,7 @@ fn window_frame_bytes_maps_the_window_into_the_compound_clip() {
     );
     assert_eq!(
         app.window_frame_bytes(root, 1150, 1300),
-        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(3840, 2160)
+        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(1920, 1080)
     );
 }
 

@@ -26,13 +26,25 @@ impl BlockDecoder {
         path: &Path,
         streams: &[usize],
         from: u64,
+        on_chunk: impl FnMut(usize, u64, &[f32]) -> ControlFlow<()>,
+    ) -> Result<Vec<Option<(u32, u16)>>, vv_media::MediaError> {
+        self.decode_tracked(path, streams, from, on_chunk, |_, _| {})
+    }
+
+    /// Also reports the stream-local frame before which all samples were delivered.
+    pub fn decode_tracked(
+        &self,
+        path: &Path,
+        streams: &[usize],
+        from: u64,
         mut on_chunk: impl FnMut(usize, u64, &[f32]) -> ControlFlow<()>,
+        on_reached: impl FnMut(usize, u64),
     ) -> Result<Vec<Option<(u32, u16)>>, vv_media::MediaError> {
         if streams.is_empty() {
             return Ok(Vec::new());
         }
         let mut remixed = Vec::new();
-        vv_media::decode_audio_streams_from(
+        vv_media::decode_audio_streams_tracked(
             path,
             streams,
             self.sample_rate,
@@ -42,6 +54,7 @@ impl BlockDecoder {
                 crate::mixer::remix_channels_into(samples, channels, self.channels, &mut remixed);
                 on_chunk(slot, at, &remixed)
             },
+            on_reached,
         )
     }
 }

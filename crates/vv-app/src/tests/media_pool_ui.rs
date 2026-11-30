@@ -11,6 +11,93 @@ fn timeline_item(app: &VenturiApp, timeline_id: vv_core::TimelineId) -> MediaId 
         .expect("every timeline has a pool item")
 }
 
+fn delete_from_context_menu(app: &mut VenturiApp, target: MediaId, selected: Vec<MediaId>) {
+    let text = match selected.len() {
+        2.. if selected.contains(&target) => t!("pool.delete_many", count = selected.len()),
+        _ => t!("menu.delete"),
+    };
+    let label = app.settings.keymap.menu_label(&text, Action::Delete);
+    app.media_pool_state.select_only(selected);
+    let ctx = egui::Context::default();
+    let mut time = 0.0;
+    let mut frame = |app: &mut VenturiApp, events| {
+        let mut input = column_input(events);
+        input.time = Some(time);
+        time += 1.0 / 60.0;
+        let mut output = ctx.run_ui(input, |ui| app.show_project_pool(ui, &mut None));
+        output.textures_delta.clear();
+        output
+    };
+    let center_of = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{label:?} is not visible"))
+    };
+    let name = file_label(&app.session.project.media_pool[target].path);
+    let output = frame(app, vec![]);
+    let mut click = |app: &mut VenturiApp, pos, button| {
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(app, vec![egui::Event::PointerMoved(pos)]);
+        frame(app, vec![event(true)]);
+        frame(app, vec![event(false)]);
+        frame(app, vec![])
+    };
+    let output = click(
+        app,
+        center_of(&output, &name),
+        egui::PointerButton::Secondary,
+    );
+    click(
+        app,
+        center_of(&output, &label),
+        egui::PointerButton::Primary,
+    );
+    assert!(!egui::Popup::is_any_open(&ctx));
+}
+
+#[test]
+fn context_menu_deletes_what_it_was_opened_on_and_undo_restores_it() {
+    let mut app = VenturiApp::default();
+    let timeline = app.ensure_timeline();
+    let timeline_media = timeline_item(&app, timeline);
+    let mut item = app.session.project.media_pool[timeline_media].clone();
+    item.path = "footage.mp4".into();
+    item.compound = None;
+    let media = app.session.project.media_pool.insert(item);
+    app.session.mark_saved();
+    let pool = |app: &VenturiApp| app.session.project.media_pool.len();
+
+    // Outside the selection only the clicked item goes.
+    delete_from_context_menu(&mut app, media, vec![timeline_media]);
+    assert!(!app.session.project.media_pool.contains_key(media));
+    assert!(app.media_pool_state.selected.is_empty());
+    assert!(app.session.has_unsaved_changes());
+    app.undo();
+    assert_eq!(pool(&app), 2);
+
+    delete_from_context_menu(&mut app, timeline_media, vec![]);
+    assert!(!app.session.project.timelines.contains_key(timeline));
+    app.undo();
+
+    delete_from_context_menu(&mut app, media, vec![media, timeline_media]);
+    assert_eq!(pool(&app), 0);
+    app.undo();
+    assert_eq!(pool(&app), 2);
+    assert!(app.session.project.timelines.contains_key(timeline));
+}
+
 #[test]
 fn duplicating_a_timeline_twice_numbers_the_copies() {
     let mut app = VenturiApp::default();

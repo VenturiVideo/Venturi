@@ -284,9 +284,12 @@ pub(crate) fn file_label(path: &std::path::Path) -> String {
 }
 
 /// Context menu entries of the project's pool.
-struct ProjectMenus;
+struct ProjectMenus<'a> {
+    keymap: &'a settings::Keymap,
+}
 
 enum ProjectAction {
+    Delete,
     DuplicateTimeline(MediaId),
     Relink,
     AddToLibrary,
@@ -295,7 +298,7 @@ enum ProjectAction {
     NewTimeline,
 }
 
-impl PoolMenus<MediaId, FolderId> for ProjectMenus {
+impl PoolMenus<MediaId, FolderId> for ProjectMenus<'_> {
     type Action = ProjectAction;
 
     fn item_menu(
@@ -337,6 +340,20 @@ impl PoolMenus<MediaId, FolderId> for ProjectMenus {
             .clicked()
         {
             out.push(MenuChoice::Action(ProjectAction::AddToLibrary));
+            ui.close();
+        }
+        ui.separator();
+        let delete = if selected > 1 {
+            t!("pool.delete_many", count = selected)
+        } else {
+            t!("menu.delete")
+        };
+        if ui
+            .button(self.keymap.menu_label(&delete, Action::Delete))
+            .on_hover_text(t!("pool.delete_hint"))
+            .clicked()
+        {
+            out.push(MenuChoice::Action(ProjectAction::Delete));
             ui.close();
         }
     }
@@ -596,7 +613,9 @@ impl VenturiApp {
             PoolView {
                 folders,
                 entries,
-                menus: &ProjectMenus,
+                menus: &ProjectMenus {
+                    keymap: &self.settings.keymap,
+                },
                 kinetic_scroll: self.settings.kinetic_scroll_media_pool,
                 layout: &mut self.settings.panels.media_pool_layout,
                 item_hint: t!("pool.item_hint"),
@@ -646,6 +665,7 @@ impl VenturiApp {
                 PoolEvent::Action(ProjectAction::DuplicateTimeline(id)) => {
                     self.duplicate_timeline(id)
                 }
+                PoolEvent::Action(ProjectAction::Delete) => self.delete_selected_media(),
                 PoolEvent::Action(ProjectAction::Relink) => self.relink_media_dialog(),
                 PoolEvent::Action(ProjectAction::AddToLibrary) => {
                     self.add_selected_media_to_library()
