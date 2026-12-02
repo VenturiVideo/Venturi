@@ -20,8 +20,9 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
+    // Roaming profiles would sync the library's media copies at every logon.
     if cfg!(windows) {
-        return env_dir("APPDATA");
+        return env_dir("LOCALAPPDATA");
     }
     env_dir("XDG_DATA_HOME").or_else(|| home_dir().map(|h| h.join(".local").join("share")))
 }

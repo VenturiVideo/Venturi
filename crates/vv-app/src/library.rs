@@ -1,5 +1,5 @@
 //! User library shared by all projects, in `$XDG_DATA_HOME/venturi/library`
-//! (`%APPDATA%` on Windows):
+//! (`%LOCALAPPDATA%` on Windows):
 //! assets (pool items, their files copied in) and attribute presets, one
 //! JSON file each so they can be synced or handed around one by one, and the
 //! folders the assets are sorted in.
