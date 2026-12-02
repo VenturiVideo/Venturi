@@ -81,9 +81,32 @@ pub fn has_intel_gpu() -> Option<bool> {
         .map(|gpus| gpus.iter().any(|gpu| gpu.vendor == INTEL_VENDOR_ID))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
 /// The devices for `mode` on a machine with `gpus` (its Vulkan adapters).
-pub fn resolve(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo], macos: bool) -> Vec<HwDevice> {
-    if macos {
+pub fn resolve(
+    mode: HwDecodeMode,
+    gpus: &[wgpu::AdapterInfo],
+    platform: Platform,
+) -> Vec<HwDevice> {
+    if platform == Platform::MacOs {
         return match mode {
             HwDecodeMode::Off => Vec::new(),
             _ => vec![HwDevice::VideoToolbox],
@@ -111,36 +134,26 @@ pub fn resolve(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo], macos: bool) -> V
             .into_iter()
             .collect(),
         HwDecodeMode::Auto => {
+            // D3D11VA right after NVDEC, ahead of Vulkan video, which fewer Windows drivers decode with.
+            let d3d11va = (platform == Platform::Windows).then_some(HwDevice::D3d11va);
             let integrated = of_type(wgpu::DeviceType::IntegratedGpu);
             let discrete = of_type(wgpu::DeviceType::DiscreteGpu);
             if let (Some(integrated), Some(_)) = (integrated, discrete) {
                 // Hybrid laptop: decoding on the discrete GPU would wake it.
-                return vec![vulkan_on(integrated)];
+                return d3d11va.into_iter().chain([vulkan_on(integrated)]).collect();
             }
             has_nvidia
                 .then_some(HwDevice::Cuda)
                 .into_iter()
+                .chain(d3d11va)
                 .chain(real.first().map(vulkan_on))
                 .collect()
         }
     }
 }
 
-/// `Auto` on Windows: D3D11VA right after NVDEC, ahead of Vulkan video,
-/// which fewer Windows drivers decode with.
-fn with_d3d11va(mut devices: Vec<HwDevice>) -> Vec<HwDevice> {
-    let at = usize::from(devices.first() == Some(&HwDevice::Cuda));
-    devices.insert(at, HwDevice::D3d11va);
-    devices
-}
-
 fn resolve_here(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo]) -> Vec<HwDevice> {
-    let devices = resolve(mode, gpus, cfg!(target_os = "macos"));
-    if cfg!(windows) && mode == HwDecodeMode::Auto {
-        with_d3d11va(devices)
-    } else {
-        devices
-    }
+    resolve(mode, gpus, Platform::current())
 }
 
 static GPUS: OnceLock<Vec<wgpu::AdapterInfo>> = OnceLock::new();

@@ -38,13 +38,17 @@ fn vulkan(gpu: &wgpu::AdapterInfo) -> HwDevice {
 
 #[test]
 fn auto_on_a_hybrid_laptop_decodes_on_the_integrated_gpu() {
-    let devices = resolve(HwDecodeMode::Auto, &[nvidia(), intel(), lavapipe()], false);
+    let devices = resolve(
+        HwDecodeMode::Auto,
+        &[nvidia(), intel(), lavapipe()],
+        Platform::Linux,
+    );
     assert_eq!(devices, [vulkan(&intel())]);
 }
 
 #[test]
 fn auto_on_an_nvidia_desktop_prefers_nvdec_then_vulkan() {
-    let devices = resolve(HwDecodeMode::Auto, &[lavapipe(), nvidia()], false);
+    let devices = resolve(HwDecodeMode::Auto, &[lavapipe(), nvidia()], Platform::Linux);
     assert_eq!(devices, [HwDevice::Cuda, vulkan(&nvidia())]);
 }
 
@@ -55,34 +59,41 @@ fn auto_without_nvidia_goes_through_vulkan_only() {
         0x1002,
         wgpu::DeviceType::DiscreteGpu,
     );
-    let devices = resolve(HwDecodeMode::Auto, std::slice::from_ref(&amd), false);
+    let devices = resolve(
+        HwDecodeMode::Auto,
+        std::slice::from_ref(&amd),
+        Platform::Linux,
+    );
     assert_eq!(devices, [vulkan(&amd)]);
 }
 
 #[test]
 fn a_software_vulkan_driver_is_never_a_decoder() {
-    assert!(resolve(HwDecodeMode::Auto, &[lavapipe()], false).is_empty());
-    assert!(resolve(HwDecodeMode::Vulkan, &[lavapipe()], false).is_empty());
+    assert!(resolve(HwDecodeMode::Auto, &[lavapipe()], Platform::Linux).is_empty());
+    assert!(resolve(HwDecodeMode::Vulkan, &[lavapipe()], Platform::Linux).is_empty());
 }
 
 #[test]
 fn explicit_choices_override_the_hybrid_rule() {
     let gpus = [intel(), nvidia()];
-    assert_eq!(resolve(HwDecodeMode::Nvdec, &gpus, false), [HwDevice::Cuda]);
     assert_eq!(
-        resolve(HwDecodeMode::Vulkan, &gpus, false),
+        resolve(HwDecodeMode::Nvdec, &gpus, Platform::Linux),
+        [HwDevice::Cuda]
+    );
+    assert_eq!(
+        resolve(HwDecodeMode::Vulkan, &gpus, Platform::Linux),
         [vulkan(&nvidia())]
     );
-    assert!(resolve(HwDecodeMode::Off, &gpus, false).is_empty());
+    assert!(resolve(HwDecodeMode::Off, &gpus, Platform::Linux).is_empty());
 }
 
 #[test]
 fn macos_decodes_on_videotoolbox_unless_off() {
     assert_eq!(
-        resolve(HwDecodeMode::Auto, &[], true),
+        resolve(HwDecodeMode::Auto, &[], Platform::MacOs),
         [HwDevice::VideoToolbox]
     );
-    assert!(resolve(HwDecodeMode::Off, &[], true).is_empty());
+    assert!(resolve(HwDecodeMode::Off, &[], Platform::MacOs).is_empty());
 }
 
 #[test]
@@ -110,12 +121,16 @@ fn device_labels_name_the_backend_and_the_gpu() {
 
 #[test]
 fn windows_auto_tries_d3d11va_after_nvdec_and_before_vulkan() {
-    let nvidia_desktop = resolve(HwDecodeMode::Auto, &[nvidia()], false);
     assert_eq!(
-        with_d3d11va(nvidia_desktop),
+        resolve(HwDecodeMode::Auto, &[nvidia()], Platform::Windows),
         [HwDevice::Cuda, HwDevice::D3d11va, vulkan(&nvidia())]
     );
-    let hybrid = resolve(HwDecodeMode::Auto, &[nvidia(), intel()], false);
-    assert_eq!(with_d3d11va(hybrid), [HwDevice::D3d11va, vulkan(&intel())]);
-    assert_eq!(with_d3d11va(Vec::new()), [HwDevice::D3d11va]);
+    assert_eq!(
+        resolve(HwDecodeMode::Auto, &[nvidia(), intel()], Platform::Windows),
+        [HwDevice::D3d11va, vulkan(&intel())]
+    );
+    assert_eq!(
+        resolve(HwDecodeMode::Auto, &[], Platform::Windows),
+        [HwDevice::D3d11va]
+    );
 }
