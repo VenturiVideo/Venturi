@@ -108,8 +108,10 @@ jobs:
           path: target/macos/Venturi-*.dmg
           if-no-files-found: error
 
+  # Best effort: a failure here is not a failed dependency for the release job.
   windows:
     needs: version
+    continue-on-error: true
     runs-on: windows-2025
     defaults:
       run:

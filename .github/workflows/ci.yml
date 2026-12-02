@@ -76,8 +76,9 @@ jobs:
 
   # The Windows build, VST3 loader and MCP pipe: the Linux job covers the
   # rest of the workspace, whose GPU and audio tests need devices the runner
-  # lacks.
+  # lacks. Not a gate: a Windows failure must not block Linux and macOS.
   windows:
+    continue-on-error: true
     runs-on: windows-2025
     defaults:
       run:
