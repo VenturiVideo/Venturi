@@ -2,10 +2,6 @@
 # tools, LLVM (libclang, for the FFmpeg bindings), Inno Setup (the installer)
 # and a shared FFmpeg build.
 # Safe to run again: what is already there is skipped.
-param(
-    # The FFmpeg branch scripts/build-ffmpeg.sh builds on the other platforms.
-    [string]$FfmpegBranch = '9.0'
-)
 $ErrorActionPreference = 'Stop'
 
 function Install-WingetPackage($id, $override) {
@@ -45,28 +41,21 @@ if (-not ($isccPaths | Where-Object { Test-Path $_ })) {
 $deps = if ($env:VENTURI_DEPS) { $env:VENTURI_DEPS } else { Join-Path $env:LOCALAPPDATA 'venturi-deps' }
 $ffmpeg = Join-Path $deps 'ffmpeg'
 if (-not (Test-Path (Join-Path $ffmpeg 'bin\avcodec-*.dll'))) {
-    # GPL shared build: libx264, librubberband, the voiceover encoders, NVENC,
-    # Vulkan and D3D11VA, as the other platforms' own builds.
-    $name = "ffmpeg-n$FfmpegBranch-latest-win64-gpl-shared-$FfmpegBranch"
-    $release = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest'
-    $url = "$release/$name.zip"
+    # GPL shared build (libx264, librubberband, NVENC, Vulkan, D3D11VA) from a
+    # dated BtbN release, so builds are reproducible. Bump the tag and the hash
+    # together; the hash is the one listed in that release's checksums.sha256.
+    $tag = 'autobuild-2026-11-27-12-42'
+    $name = 'ffmpeg-n9.0.2-982-g836df4e858-win64-gpl-shared-9.0'
+    $sha256 = '94687d75c4d653c99cc071022f11b3990f0eb50aff185d1f5983b02eb2947af9'
+    $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$name.zip"
     New-Item -ItemType Directory -Force $deps | Out-Null
     $zip = Join-Path $deps 'ffmpeg.zip'
     Write-Host "Downloading $url"
     Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-    # Catches a truncated or altered download, not a compromised release.
-    $sums = (Invoke-WebRequest -Uri "$release/checksums.sha256" -UseBasicParsing).Content
-    if ($sums -is [byte[]]) { $sums = [System.Text.Encoding]::ASCII.GetString($sums) }
-    $line = ($sums -split "`n") | Where-Object { $_ -match "\s$([regex]::Escape($name)).zip\s*$" }
-    if (-not $line) {
-        Remove-Item $zip
-        throw "No checksum for $name.zip in $release/checksums.sha256"
-    }
-    $expected = ($line -split '\s+')[0]
     $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash
-    if ($actual -ne $expected) {
+    if ($actual -ne $sha256) {
         Remove-Item $zip
-        throw "Checksum mismatch for $name.zip: expected $expected, got $actual"
+        throw "Checksum mismatch for $name.zip: expected $sha256, got $actual"
     }
     Expand-Archive -Path $zip -DestinationPath $deps -Force
     Rename-Item (Join-Path $deps $name) $ffmpeg
