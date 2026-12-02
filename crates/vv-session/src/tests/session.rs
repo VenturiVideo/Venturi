@@ -87,7 +87,7 @@ fn insert_whole(session: &mut Session, timeline: TimelineId, media: MediaId, sta
         start,
         TargetTracks {
             video: Some(0),
-            extra_audio: None,
+            audio: None,
         },
     )
     .unwrap();

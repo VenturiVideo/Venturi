@@ -950,8 +950,8 @@ fn track_drag_target(
     }
 }
 
-/// Drop on an existing track: if video is dragged onto a video
-/// track it lands there, otherwise on the usual track. `None` if it is
+/// Drop on an existing track: video onto a video track and audio-only onto
+/// an audio track land there, otherwise on the usual track. `None` if it is
 /// locked.
 fn media_pool_drop_target(
     track: usize,
@@ -961,7 +961,7 @@ fn media_pool_drop_target(
 ) -> Option<MediaDropTarget> {
     if locked {
         None
-    } else if has_video && track_kind == TrackKind::Video {
+    } else if has_video == (track_kind == TrackKind::Video) {
         Some(MediaDropTarget::Track(track))
     } else {
         Some(MediaDropTarget::Default)
@@ -1897,9 +1897,8 @@ pub enum MediaDropTarget {
     Default,
     NewVideoTrack,
     NewAudioTrack,
-    /// Existing video track under the pointer (drop of an effect or of
-    /// a media with video, when the pointer is on a video track already
-    /// present).
+    /// Existing track under the pointer: a video one for an effect or a
+    /// media with video, an audio one for an audio-only media.
     Track(usize),
 }
 
@@ -2366,21 +2365,41 @@ pub fn show_timeline(
                 {
                     let frame = drop_frame(&drag, pos);
                     // The tracks where `vv_core::edit::insert_media` puts video and audio.
-                    let first_row = |kind| {
-                        (0..track_count)
-                            .find(|&t| track_kinds[t] == kind && !track_locked(t))
+                    let kinds = &track_kinds;
+                    let of_kind = |kind| (0..track_count).filter(move |&t| kinds[t] == kind);
+                    let rank = |t: usize| of_kind(kinds[t]).position(|i| i == t);
+                    let video_track = match target {
+                        MediaDropTarget::Track(track) if track_kinds[track] == TrackKind::Video => {
+                            Some(track)
+                        }
+                        _ => of_kind(TrackKind::Video).find(|&t| !track_locked(t)),
+                    };
+                    // The audio follows the video only for a media that has some.
+                    let audio_y = |with_video: bool| {
+                        let audio_rank = match target {
+                            MediaDropTarget::Track(track)
+                                if track_kinds[track] == TrackKind::Audio =>
+                            {
+                                rank(track)
+                            }
+                            // Every video track locked: the drop creates the next one.
+                            _ if with_video => video_track
+                                .and_then(rank)
+                                .or(Some(of_kind(TrackKind::Video).count())),
+                            _ => None,
+                        }
+                        .unwrap_or(0);
+                        of_kind(TrackKind::Audio)
+                            .skip(audio_rank)
+                            .find(|&t| !track_locked(t))
                             .map(|t| origin.y + row_y[t])
                     };
-                    let video_y = match target {
-                        MediaDropTarget::Track(track) => Some(origin.y + row_y[track]),
-                        _ => first_row(TrackKind::Video),
-                    };
-                    let audio_y = first_row(TrackKind::Audio);
+                    let video_y = video_track.map(|t| origin.y + row_y[t]);
                     for seg in drag_set_segments(project, timeline_fps, &drag) {
                         let x = origin.x + (frame + seg.offset) as f32 * px_per_frame;
                         let rows = [
                             (seg.has_video, video_y, layout.video_pane),
-                            (seg.has_audio, audio_y, layout.audio_pane),
+                            (seg.has_audio, audio_y(seg.has_video), layout.audio_pane),
                         ];
                         for (_, y, pane) in rows.into_iter().filter(|(present, _, _)| *present) {
                             let Some(y) = y else { continue };

@@ -5643,3 +5643,81 @@ fn a_crash_marker_survives_a_quit_when_no_scan_is_running() {
     assert!(kept);
     assert!(removed);
 }
+
+fn app_with_av_media(
+    tracks: &[TrackKind],
+    has_video: bool,
+    audio_streams: u16,
+) -> (VenturiApp, MediaId, TimelineId) {
+    let (mut app, _) = app_with_media_at(
+        vv_core::Rational::new(25, 1),
+        vv_core::Rational::new(25, 1),
+        50,
+    );
+    let media_id = app.session.project.media_pool.insert(vv_core::MediaItem {
+        path: "/tmp/vv-av.mp4".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 50,
+            fps: vv_core::Rational::new(25, 1),
+            width: 320,
+            height: 240,
+            has_video,
+            has_audio: true,
+            sample_rate: 48000,
+            channels: 2,
+            audio_streams,
+            file: Default::default(),
+        },
+        content_hash: 9,
+        compound: None,
+        folder: None,
+    });
+    let timeline_id = app.timeline_id.unwrap();
+    app.session.project.timelines[timeline_id].tracks =
+        tracks.iter().map(|&k| Track::new(k)).collect();
+    (app, media_id, timeline_id)
+}
+
+fn clip_counts(app: &VenturiApp, timeline_id: TimelineId) -> Vec<usize> {
+    app.session.project.timelines[timeline_id]
+        .tracks
+        .iter()
+        .map(|t| t.clips.len())
+        .collect()
+}
+
+#[test]
+fn an_audio_only_media_dropped_on_a2_lands_on_a2() {
+    let (mut app, media_id, timeline_id) = app_with_av_media(
+        &[TrackKind::Video, TrackKind::Audio, TrackKind::Audio],
+        false,
+        1,
+    );
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::Track(2),
+    );
+
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1]);
+}
+
+#[test]
+fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
+    let (mut app, media_id, timeline_id) =
+        app_with_av_media(&[TrackKind::Video, TrackKind::Audio], true, 2);
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::NewAudioTrack,
+    );
+
+    // A2 new, V2 for the video, then A3.
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1, 1, 1]);
+    let tl = &app.session.project.timelines[timeline_id];
+    assert_eq!(tl.tracks[3].kind, TrackKind::Video);
+}

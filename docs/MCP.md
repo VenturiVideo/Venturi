@@ -128,7 +128,7 @@ Every call below is one undo step.
 
 | Tool | Notes |
 |---|---|
-| `insert_clip(timeline_id, media_id, at, source_in?, source_out?, video_track?, audio_track?, video?, audio?)` | Overwrites what is at `at`. Puts the video on the timeline plus one linked audio clip per audio stream; audio tracks are created as needed |
+| `insert_clip(timeline_id, media_id, at, source_in?, source_out?, video_track?, audio_track?, video?, audio?)` | Overwrites what is at `at`. Puts the video on the timeline plus one linked audio clip per audio stream; the audio follows the video track's number (V2 → A2) unless `audio_track` is given, and audio tracks are created as needed |
 | `split(timeline_id, frame, clip_ids?)` | Returns the left and right id of each cut clip |
 | `delete_clips(timeline_id, clip_ids, ripple?)` | With `ripple`, the gaps close and linked clips go too |
 | `delete_ranges(timeline_id, ranges, ripple?, tracks?, media_id?)` | Removes `[start, end)` ranges, cutting clips at the edges. With `ripple`, every unlocked track closes up, so audio and video stay in sync. With `media_id` the ranges are frames of that media: Venturi finds that material wherever it is on the timeline, after any earlier cut, and reports the timeline ranges it removed |

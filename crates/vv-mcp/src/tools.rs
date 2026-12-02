@@ -206,8 +206,9 @@ pub struct InsertClipArgs {
     /// if there is none.
     #[serde(default)]
     pub video_track: Option<String>,
-    /// Audio track for the first audio stream ("A1", ...); the other streams
-    /// go on the following unlocked audio tracks, created as needed.
+    /// Audio track for the first audio stream ("A1", ...). Default: the one
+    /// numbered like the video track (V2 → A2). The other streams go on the
+    /// following unlocked audio tracks, created as needed.
     #[serde(default)]
     pub audio_track: Option<String>,
     /// Put the media's video on the timeline. Default true.

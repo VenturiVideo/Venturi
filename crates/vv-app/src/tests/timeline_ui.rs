@@ -795,6 +795,14 @@ fn media_pool_drop_target_over_an_audio_track_falls_back_to_default() {
 }
 
 #[test]
+fn media_pool_drop_target_lands_an_audio_only_media_on_the_hovered_audio_track() {
+    assert_eq!(
+        media_pool_drop_target(3, false, TrackKind::Audio, false),
+        Some(MediaDropTarget::Track(3))
+    );
+}
+
+#[test]
 fn media_pool_drop_target_over_a_locked_track_refuses_the_drop() {
     assert_eq!(
         media_pool_drop_target(2, true, TrackKind::Video, true),
