@@ -2374,21 +2374,29 @@ pub fn show_timeline(
                         }
                         _ => of_kind(TrackKind::Video).find(|&t| !track_locked(t)),
                     };
-                    let audio_rank = match target {
-                        MediaDropTarget::Track(track) => rank(track),
-                        _ => video_track.and_then(rank),
-                    }
-                    .unwrap_or(0);
-                    let audio_track = of_kind(TrackKind::Audio)
-                        .skip(audio_rank)
-                        .find(|&t| !track_locked(t));
+                    // The audio follows the video only for a media that has some.
+                    let audio_y = |with_video: bool| {
+                        let audio_rank = match target {
+                            MediaDropTarget::Track(track)
+                                if track_kinds[track] == TrackKind::Audio =>
+                            {
+                                rank(track)
+                            }
+                            _ if with_video => video_track.and_then(rank),
+                            _ => None,
+                        }
+                        .unwrap_or(0);
+                        of_kind(TrackKind::Audio)
+                            .skip(audio_rank)
+                            .find(|&t| !track_locked(t))
+                            .map(|t| origin.y + row_y[t])
+                    };
                     let video_y = video_track.map(|t| origin.y + row_y[t]);
-                    let audio_y = audio_track.map(|t| origin.y + row_y[t]);
                     for seg in drag_set_segments(project, timeline_fps, &drag) {
                         let x = origin.x + (frame + seg.offset) as f32 * px_per_frame;
                         let rows = [
                             (seg.has_video, video_y, layout.video_pane),
-                            (seg.has_audio, audio_y, layout.audio_pane),
+                            (seg.has_audio, audio_y(seg.has_video), layout.audio_pane),
                         ];
                         for (_, y, pane) in rows.into_iter().filter(|(present, _, _)| *present) {
                             let Some(y) = y else { continue };

@@ -166,6 +166,36 @@ fn insert_clip_audio_only_creates_its_track_when_there_is_none() {
 }
 
 #[test]
+fn insert_clip_on_v2_puts_the_audio_on_a2_even_without_audio_tracks() {
+    let dir = test_dir("insert-v2");
+    let a = clip_file(&dir, "a.mp4");
+    let mut session = Session::default();
+    let media = import(&mut session, &[&a])["media"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let timeline = with_timeline(&mut session);
+    ok(
+        &mut session,
+        ToolCall::AddTrack(AddTrackArgs {
+            timeline_id: timeline.clone(),
+            if_revision: None,
+            kind: TrackKindArg::Video,
+        }),
+    );
+
+    for tl in session.project.timelines.values_mut() {
+        tl.tracks.retain(|t| t.kind == vv_core::TrackKind::Video);
+    }
+
+    let mut args = insert(&timeline, &media);
+    args.video_track = Some("V2".into());
+    let clips = ok(&mut session, ToolCall::InsertClip(args))["clips"].clone();
+    assert_eq!(clips[0]["track"], "V2");
+    assert_eq!(clips[1]["track"], "A2");
+}
+
+#[test]
 fn locked_tracks_refuse_edits() {
     let mut session = Session::default();
     let timeline = with_timeline(&mut session);
