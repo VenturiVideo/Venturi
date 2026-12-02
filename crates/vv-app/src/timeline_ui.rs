@@ -2382,7 +2382,10 @@ pub fn show_timeline(
                             {
                                 rank(track)
                             }
-                            _ if with_video => video_track.and_then(rank),
+                            // Every video track locked: the drop creates the next one.
+                            _ if with_video => video_track
+                                .and_then(rank)
+                                .or(Some(of_kind(TrackKind::Video).count())),
                             _ => None,
                         }
                         .unwrap_or(0);
