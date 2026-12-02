@@ -276,13 +276,17 @@ pub(crate) enum Browsed {
 #[derive(Default)]
 struct LazyCompositor(std::cell::OnceCell<vv_render::Compositor>);
 
-impl LazyCompositor {
-    fn get(&self) -> &vv_render::Compositor {
+impl std::ops::Deref for LazyCompositor {
+    type Target = vv_render::Compositor;
+
+    fn deref(&self) -> &Self::Target {
         self.0.get_or_init(vv_render::Compositor::new_headless)
     }
+}
 
-    fn get_mut(&mut self) -> &mut vv_render::Compositor {
-        self.get();
+impl std::ops::DerefMut for LazyCompositor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.get_or_init(vv_render::Compositor::new_headless);
         self.0.get_mut().unwrap()
     }
 }
@@ -1924,12 +1928,10 @@ impl VenturiApp {
             .collect();
         let texture = self
             .compositor
-            .get()
             .render_layers_to_texture(&render_layers, output);
-        let pixels =
-            self.compositor
-                .get()
-                .read_rgba_texture(&texture, texture.width(), texture.height());
+        let pixels = self
+            .compositor
+            .read_rgba_texture(&texture, texture.width(), texture.height());
         grade_panel::balance_edits(section, grade, &pixels);
     }
 
@@ -2051,7 +2053,6 @@ impl VenturiApp {
         // frame of the same size.
         let texture = self
             .compositor
-            .get()
             .render_layers_to_owned_texture_transparent(&render_layers, output);
         drop(render_layers);
         let source = (*texture).clone();
@@ -2064,8 +2065,8 @@ impl VenturiApp {
     /// composition rather than where it is set.
     fn sync_compositor_precision(&mut self) {
         let precision = self.session.project.precision;
-        if self.compositor.get().precision() != precision {
-            self.compositor.get_mut().set_precision(precision);
+        if self.compositor.precision() != precision {
+            self.compositor.set_precision(precision);
             self.viewer_content = None;
             self.scope_frame = None;
         }
@@ -2099,7 +2100,6 @@ impl VenturiApp {
             .collect();
         let texture = self
             .compositor
-            .get()
             .render_layers_to_texture(&render_layers, output);
         drop(render_layers);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2172,9 +2172,8 @@ impl VenturiApp {
                 }
                 _ => 1,
             };
-            let mut provider =
-                frame_provider::GpuCompounds::new(render_ahead, self.compositor.get())
-                    .with_preview_divisor(self.settings.preview_resolution.divisor());
+            let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
+                .with_preview_divisor(self.settings.preview_resolution.divisor());
             let track_layers = frame_provider::track_layers_at(
                 &self.session.project,
                 timeline,
@@ -2202,7 +2201,7 @@ impl VenturiApp {
             }
             groups.push((clip.effects.matte, track_layers));
         }
-        let mut provider = frame_provider::GpuCompounds::new(render_ahead, self.compositor.get())
+        let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
             .with_preview_divisor(self.settings.preview_resolution.divisor());
         Some(frame_provider::stack_layers(
             groups,
