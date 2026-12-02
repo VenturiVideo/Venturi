@@ -29,32 +29,6 @@ Built for editing, picture and sound, with timelines that travel to and from oth
 
 ---
 
-## 🪟 Windows fork
-
-This is a fork of [VenturiVideo/Venturi](https://github.com/VenturiVideo/Venturi)
-that **ports Venturi to Windows 11 x64**. The editor runs natively on Windows
-with the same features as on Linux:
-
-- GPU compositing through Vulkan or Direct3D 12;
-- hardware decoding on NVDEC, Vulkan video and, new, **Direct3D 11 (D3D11VA)**;
-  export on x264, NVENC or Vulkan;
-- **VST3 plugins**, scanned in the standard Windows folders, with their own
-  editor windows;
-- the **MCP server**, attach mode included, over a named pipe;
-- settings in `%APPDATA%\venturi`, caches in `%LOCALAPPDATA%\venturi`;
-- no console window when opened from Explorer.
-
-**Download:** `Venturi-x86_64-windows.zip` from the
-[Releases](https://github.com/baleight/Venturi-Windows/releases/latest) page. Unpack
-it and run `venturi.exe`: FFmpeg is included.
-
-**Build from source:** run `scripts\install-windows-deps.ps1` once, then
-`. scripts\windows-env.ps1` and `cargo run -p vv-app` in PowerShell. See
-[Windows in docs/BUILDING.md](docs/BUILDING.md#windows).
-
-What changed and why, file by file: [docs/WINDOWS_PORT.md](docs/WINDOWS_PORT.md).
-Linux and macOS builds are unchanged.
-
 ---
 
 Venturi does little, and does it well. It is an editing-focused NLE:

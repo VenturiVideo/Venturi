@@ -87,10 +87,17 @@ Studio installed without its C++ tools, the bindings otherwise fail on
 `'stdint.h' file not found`.
 
 The window renders through Direct3D 12 or Vulkan, whichever `wgpu` picks;
-Vulkan video decoding and export need the GPU vendor's driver. Settings,
-the library and the VST3 scan live in `%APPDATA%\venturi`, the caches in
-`%LOCALAPPDATA%\venturi`. VST3 plugins are found in
-`%COMMONPROGRAMFILES%\VST3` and `%LOCALAPPDATA%\Programs\Common\VST3`.
+Vulkan video decoding and export need the GPU vendor's driver. Settings live
+in `%APPDATA%\venturi`, the library (which holds copies of the media) and the
+caches in `%LOCALAPPDATA%\venturi`, so roaming profiles do not sync them.
+VST3 plugins are found in `%COMMONPROGRAMFILES%\VST3` and
+`%LOCALAPPDATA%\Programs\Common\VST3`.
+
+In Auto mode, hardware decoding tries NVDEC, then Direct3D 11 (D3D11VA), then
+Vulkan video. OTIO files reference media with `file:///C:/...` URLs. The
+executables are not code-signed, so SmartScreen warns on first run (*More
+info*, then *Run anyway*). The app is a GUI program without a console window;
+started from a terminal, its output goes to that terminal.
 
 ## Build
 
