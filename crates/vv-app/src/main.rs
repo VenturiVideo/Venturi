@@ -2272,7 +2272,7 @@ impl VenturiApp {
             video_start,
             TargetTracks {
                 video: Some(video_track),
-                extra_audio: None,
+                audio: None,
             },
         );
     }
@@ -2365,47 +2365,59 @@ impl VenturiApp {
         any_video: bool,
         any_audio: bool,
     ) -> Option<TargetTracks> {
-        let video = if !any_video {
-            None
-        } else {
-            Some(match target {
-                timeline_ui::MediaDropTarget::NewVideoTrack => timeline_ui::add_track(
-                    &mut self.session.project,
-                    &mut self.session.history,
-                    timeline_id,
-                    TrackKind::Video,
-                ),
-                timeline_ui::MediaDropTarget::Track(track) => {
-                    if self.session.project.timelines[timeline_id].is_locked(track) {
-                        return None;
-                    }
-                    track
-                }
-                _ => match self.session.project.timelines[timeline_id]
-                    .first_unlocked_track_index(TrackKind::Video)
-                {
-                    Some(track) => track,
-                    // No free video track: one is created.
-                    None => timeline_ui::add_track(
-                        &mut self.session.project,
-                        &mut self.session.history,
-                        timeline_id,
-                        TrackKind::Video,
-                    ),
-                },
-            })
-        };
-        let extra_audio = if target == timeline_ui::MediaDropTarget::NewAudioTrack && any_audio {
-            Some(timeline_ui::add_track(
+        if let timeline_ui::MediaDropTarget::Track(track) = target
+            && self.session.project.timelines[timeline_id].is_locked(track)
+        {
+            return None;
+        }
+        let audio = match target {
+            _ if !any_audio => None,
+            timeline_ui::MediaDropTarget::NewAudioTrack => Some(timeline_ui::add_track(
                 &mut self.session.project,
                 &mut self.session.history,
                 timeline_id,
                 TrackKind::Audio,
-            ))
-        } else {
-            None
+            )),
+            timeline_ui::MediaDropTarget::Track(track)
+                if self.session.project.timelines[timeline_id].tracks[track].kind
+                    == TrackKind::Audio =>
+            {
+                Some(track)
+            }
+            _ => None,
         };
-        Some(TargetTracks { video, extra_audio })
+        let video = match target {
+            _ if !any_video => None,
+            timeline_ui::MediaDropTarget::NewVideoTrack => Some(timeline_ui::add_track(
+                &mut self.session.project,
+                &mut self.session.history,
+                timeline_id,
+                TrackKind::Video,
+            )),
+            timeline_ui::MediaDropTarget::Track(track) => Some(track),
+            _ => {
+                // The video follows a new audio track: A3 → V3.
+                let rank = audio
+                    .filter(|_| target == timeline_ui::MediaDropTarget::NewAudioTrack)
+                    .and_then(|a| {
+                        self.session.project.timelines[timeline_id]
+                            .tracks_of_kind(TrackKind::Audio)
+                            .position(|(i, _)| i == a)
+                    })
+                    .unwrap_or(0);
+                Some(
+                    vv_core::edit::unlocked_track_from_rank(
+                        &mut self.session.project,
+                        &mut self.session.history,
+                        timeline_id,
+                        TrackKind::Video,
+                        rank,
+                    )
+                    .0,
+                )
+            }
+        };
+        Some(TargetTracks { video, audio })
     }
 
     fn insert_media_clip(

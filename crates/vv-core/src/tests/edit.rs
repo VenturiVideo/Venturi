@@ -222,7 +222,7 @@ fn insert_media_creating_tracks_is_one_undo_step() {
     };
     let tracks = TargetTracks {
         video: Some(0),
-        extra_audio: None,
+        audio: None,
     };
 
     insert_media(&mut project, &mut history, tl, insert, 0, tracks).unwrap();
@@ -351,7 +351,7 @@ fn insert_media_creates_an_audio_track_per_stream_and_links_everything() {
         10,
         TargetTracks {
             video: Some(0),
-            extra_audio: None,
+            audio: None,
         },
     )
     .unwrap();
@@ -366,6 +366,133 @@ fn insert_media_creates_an_audio_track_per_stream_and_links_everything() {
         .map(|&(t, id)| timeline.clip(t, id).unwrap().audio_stream_index)
         .collect();
     assert_eq!(streams, vec![0, 1]);
+}
+
+/// Inserts a 50-frame media at 10 and returns the tracks of its clips,
+/// video first.
+fn insert_av(
+    project: &mut Project,
+    history: &mut History,
+    tl: TimelineId,
+    audio_streams: u16,
+    video: bool,
+    tracks: TargetTracks,
+) -> Vec<usize> {
+    let media_id = media(project, audio_streams);
+    let insert = MediaInsert {
+        media_id,
+        source_in: 0,
+        source_out: 50,
+        video,
+        audio: true,
+    };
+    insert_media(project, history, tl, insert, 10, tracks)
+        .unwrap()
+        .iter()
+        .map(|&(track, _)| track)
+        .collect()
+}
+
+fn on_video(track: usize) -> TargetTracks {
+    TargetTracks {
+        video: Some(track),
+        audio: None,
+    }
+}
+
+#[test]
+fn the_audio_of_a_video_on_v2_goes_on_a2_overwriting_it() {
+    use TrackKind::{Audio, Video};
+    let (mut project, tl) = project_with_tracks(&[Video, Video, Audio, Audio]);
+    let mut history = History::default();
+    put(&mut project, &mut history, tl, 2, 0, 100);
+    put(&mut project, &mut history, tl, 3, 0, 100);
+
+    let tracks = insert_av(&mut project, &mut history, tl, 1, true, on_video(1));
+
+    assert_eq!(tracks, vec![1, 3]);
+    assert_eq!(spans(&project, tl, 2), vec![(0, 100, 0)]);
+    assert_eq!(
+        spans(&project, tl, 3),
+        vec![(0, 10, 0), (10, 60, 0), (60, 100, 60)]
+    );
+}
+
+#[test]
+fn further_audio_streams_go_on_the_following_tracks_created_if_missing() {
+    use TrackKind::{Audio, Video};
+    let (mut project, tl) = project_with_tracks(&[Video, Video, Audio, Audio]);
+    let mut history = History::default();
+
+    let tracks = insert_av(&mut project, &mut history, tl, 2, true, on_video(1));
+
+    assert_eq!(tracks, vec![1, 3, 4]);
+    assert_eq!(project.timelines[tl].tracks[4].kind, Audio);
+}
+
+#[test]
+fn a_video_on_v3_with_only_a1_creates_a2_empty_and_a3() {
+    use TrackKind::{Audio, Video};
+    let (mut project, tl) = project_with_tracks(&[Video, Video, Video, Audio]);
+    let mut history = History::default();
+    let position = history.position();
+
+    let tracks = insert_av(&mut project, &mut history, tl, 1, true, on_video(2));
+
+    assert_eq!(tracks, vec![2, 5]);
+    assert_eq!(project.timelines[tl].tracks.len(), 6);
+    assert!(spans(&project, tl, 4).is_empty());
+    assert_eq!(history.position(), position + 1);
+    history.undo(&mut project);
+    assert_eq!(project.timelines[tl].tracks.len(), 4);
+}
+
+#[test]
+fn a_locked_audio_destination_is_skipped_downwards() {
+    use TrackKind::{Audio, Video};
+    let (mut project, tl) = project_with_tracks(&[Video, Video, Audio, Audio, Audio]);
+    let mut history = History::default();
+    lock(&mut project, &mut history, tl, 3);
+
+    let tracks = insert_av(&mut project, &mut history, tl, 1, true, on_video(1));
+
+    assert_eq!(tracks, vec![1, 4]);
+    assert!(spans(&project, tl, 3).is_empty());
+}
+
+#[test]
+fn a_video_without_audio_tracks_drops_its_audio_even_on_v2() {
+    use TrackKind::Video;
+    let (mut project, tl) = project_with_tracks(&[Video, Video]);
+    let mut history = History::default();
+
+    let tracks = insert_av(&mut project, &mut history, tl, 1, true, on_video(1));
+
+    assert_eq!(tracks, vec![1]);
+    assert_eq!(project.timelines[tl].tracks.len(), 2);
+}
+
+#[test]
+fn an_explicit_audio_track_takes_the_first_stream_and_the_next_ones_follow() {
+    use TrackKind::{Audio, Video};
+    let (mut project, tl) = project_with_tracks(&[Video, Audio, Audio]);
+    let mut history = History::default();
+    put(&mut project, &mut history, tl, 1, 0, 100);
+
+    let tracks = insert_av(
+        &mut project,
+        &mut history,
+        tl,
+        2,
+        false,
+        TargetTracks {
+            video: None,
+            audio: Some(2),
+        },
+    );
+
+    assert_eq!(tracks, vec![2, 3]);
+    assert_eq!(spans(&project, tl, 1), vec![(0, 100, 0)]);
 }
 
 #[test]
@@ -389,7 +516,7 @@ fn insert_media_of_an_unknown_media_does_nothing() {
         0,
         TargetTracks {
             video: Some(0),
-            extra_audio: None,
+            audio: None,
         },
     );
 
@@ -447,7 +574,7 @@ fn place(
         at,
         TargetTracks {
             video: Some(0),
-            extra_audio: None,
+            audio: None,
         },
     )
     .unwrap();

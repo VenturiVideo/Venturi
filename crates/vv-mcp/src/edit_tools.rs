@@ -222,7 +222,7 @@ pub(crate) fn insert_clip(session: &mut Session, args: InsertClipArgs) -> ToolRe
         let has_audio_track = s.project.timelines[timeline]
             .first_unlocked_track_index(TrackKind::Audio)
             .is_some();
-        let extra_audio = match (audio, audio_track, has_audio_track) {
+        let audio_target = match (audio, audio_track, has_audio_track) {
             (true, Some(index), _) => Some(index),
             (true, None, false) => Some(edit::add_track(
                 &mut s.project,
@@ -246,7 +246,7 @@ pub(crate) fn insert_clip(session: &mut Session, args: InsertClipArgs) -> ToolRe
             args.at,
             TargetTracks {
                 video: video_track,
-                extra_audio,
+                audio: audio_target,
             },
         )
         .unwrap_or_default();
