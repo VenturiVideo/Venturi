@@ -450,7 +450,10 @@ fn graph(
     for band in 0..3 {
         let edges = band_edges(params);
         let centre = (edges[band] * edges[band + 1]).sqrt();
-        let spot = egui::pos2(x_of(centre), y_of(params.bands[band].makeup_db));
+        let spot = egui::pos2(
+            x_of(centre),
+            y_of(params.bands[band].makeup_db + params.output_db),
+        );
         let response = ui
             .interact(
                 egui::Rect::from_center_size(spot, egui::Vec2::splat(18.0)),
@@ -462,7 +465,8 @@ fn graph(
             && let Some(pointer) = pointer
         {
             let (min, max) = CompressorBand::MAKEUP_RANGE_DB;
-            let db = (db_at(pointer.y).clamp(min, max) * 10.0).round() / 10.0;
+            let db = db_at(pointer.y) - params.output_db;
+            let db = (db.clamp(min, max) * 10.0).round() / 10.0;
             params.bands[band].makeup_db = db;
             changed = true;
         }
@@ -596,7 +600,10 @@ fn graph(
     }
     for band in 0..3 {
         let centre = (edges[band] * edges[band + 1]).sqrt();
-        let spot = egui::pos2(x_of(centre), y_of(params.bands[band].makeup_db));
+        let spot = egui::pos2(
+            x_of(centre),
+            y_of(params.bands[band].makeup_db + params.output_db),
+        );
         let lit = active_band == Some(band);
         painter.circle(
             spot,

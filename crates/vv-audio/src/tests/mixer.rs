@@ -1187,6 +1187,41 @@ fn a_peak_ceiling_stops_the_loudness_gain_where_the_true_peak_reaches_it() {
     );
 }
 
+/// The loudness is known, the true peak is still being measured.
+struct PeakPending;
+
+impl AudioSource for PeakPending {
+    fn file(&mut self, path: &Path, stream: usize) -> ClipAudio {
+        buffers(path, stream).map_or(ClipAudio::Missing, ClipAudio::Ready)
+    }
+
+    fn level(&mut self, analysis: LevelAnalysis) -> LevelReading {
+        match analysis.mode {
+            NormalizeMode::Loudness => LevelReading::Ready(0.1),
+            _ => LevelReading::Pending(None),
+        }
+    }
+}
+
+#[test]
+fn a_peak_ceiling_plays_unity_until_the_true_peak_is_known() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 5)]);
+    track.mix.effects = vec![vv_core::AudioEffect::new(
+        vv_core::AudioEffectKind::Normalize {
+            target_db: 20.0 * 0.4f32.log10(),
+            mode: NormalizeMode::Loudness,
+            set_level: SetLevel::Independent,
+            peak_ceiling_db: Some(0.0),
+        },
+    )];
+    let tl = timeline(vec![track]);
+    let snap = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut PeakPending);
+    let mut out = vec![9.0; 50];
+    mix_range(&snap, 0, &mut out);
+    assert!((out[25] - 0.5).abs() < 1e-5, "{}", out[25]);
+}
+
 #[test]
 fn track_normalization_brings_its_peak_to_the_target_before_the_fader() {
     let (project, a, _) = project();

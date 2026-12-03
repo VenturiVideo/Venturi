@@ -128,6 +128,11 @@ struct ChainMenu<'a> {
 }
 
 impl MixerPanelState {
+    /// The project was replaced: a dialog would act on another one's strips.
+    pub(crate) fn close_dialogs(&mut self) {
+        self.save_chain_dialog = None;
+    }
+
     /// The settings window opened by `edit`, or following the removal of an
     /// effect above it in the same chain.
     fn follow_edit(&mut self, edit: &StripEdit, timeline: TimelineId, channel: MixerChannel) {
