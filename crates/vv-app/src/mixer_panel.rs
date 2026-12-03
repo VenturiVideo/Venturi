@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use egui::AtomExt as _;
+
 use vv_audio::StripKeys;
 use vv_audio::dynamics::BandActivity;
 use vv_audio::mixer::{BandMeter, MixMeters, StereoPeak, db_to_linear};
@@ -693,6 +695,30 @@ pub(crate) fn index_after_move(index: usize, from: usize, to: usize) -> usize {
     }
 }
 
+const POWER_ICON_SIZE: f32 = 11.0;
+
+/// The power symbol: a ring open at the top, a bar through the gap.
+fn paint_power_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    let radius = rect.width() * 0.4;
+    let stroke = egui::Stroke::new(1.3, color);
+    let (from, to) = (-50f32.to_radians(), 230f32.to_radians());
+    let ring = (0..=20)
+        .map(|i| {
+            let angle = from + (to - from) * i as f32 / 20.0;
+            center + radius * egui::vec2(angle.cos(), angle.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(ring, stroke));
+    painter.line_segment(
+        [
+            center - egui::vec2(0.0, radius + 1.0),
+            center - egui::vec2(0.0, 1.0),
+        ],
+        stroke,
+    );
+}
+
 #[derive(Clone, Copy)]
 struct EffectDrag {
     channel: MixerChannel,
@@ -749,12 +775,50 @@ fn effects(
                 ui.visuals().weak_text_color().gamma_multiply(0.7),
             )
         };
-        let button = egui::Button::new(egui::RichText::new(&name).small().color(text))
-            .fill(fill)
-            .truncate()
-            .sense(egui::Sense::click_and_drag());
-        let response = ui.add_sized(row, button).on_hover_text(&hover);
-        if response.clicked() {
+        let power_id = ui.id().with(("effect_power", index));
+        let label = egui::RichText::new(&name).small().color(text);
+        let button = egui::Button::new((
+            egui::Atom::custom(power_id, egui::Vec2::splat(POWER_ICON_SIZE)),
+            label.atom_grow(true).atom_shrink(true),
+        ))
+        .fill(fill)
+        .truncate()
+        .min_size(row)
+        .sense(egui::Sense::click_and_drag());
+        let laid = ui.allocate_ui(row, |ui| button.atom_ui(ui)).inner;
+        let power = laid.rect(power_id);
+        let on_power = |pos: Option<egui::Pos2>| {
+            power
+                .zip(pos)
+                .is_some_and(|(rect, pos)| rect.expand(3.0).contains(pos))
+        };
+        let over_power = on_power(laid.response.hover_pos());
+        let toggle_text = if effect.enabled {
+            t!("mixer.effect_disable")
+        } else {
+            t!("mixer.effect_enable")
+        };
+        let response = if over_power {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            laid.response.on_hover_text(&*toggle_text)
+        } else {
+            laid.response.on_hover_text(&hover)
+        };
+        if let Some(rect) = power {
+            let color = if over_power {
+                egui::Color32::WHITE
+            } else {
+                text.gamma_multiply(0.85)
+            };
+            paint_power_icon(ui.painter(), rect, color);
+        }
+        let toggled = || AudioEffect {
+            enabled: !effect.enabled,
+            ..effect.clone()
+        };
+        if response.clicked() && on_power(response.interact_pointer_pos()) {
+            edit.set_effect = Some((index, toggled()));
+        } else if response.clicked() {
             if matches!(effect.kind, AudioEffectKind::Vst3(_)) {
                 edit.open_editor = Some(index);
             } else {
@@ -790,17 +854,8 @@ fn effects(
             }
         }
         egui::Popup::context_menu(&response).show(|ui| {
-            let toggle = if effect.enabled {
-                t!("mixer.effect_disable")
-            } else {
-                t!("mixer.effect_enable")
-            };
-            if ui.button(toggle).clicked() {
-                let toggled = AudioEffect {
-                    enabled: !effect.enabled,
-                    ..effect.clone()
-                };
-                edit.set_effect = Some((index, toggled));
+            if ui.button(&*toggle_text).clicked() {
+                edit.set_effect = Some((index, toggled()));
             }
             if ui.button(t!("mixer.effect_remove")).clicked() {
                 edit.remove_effect = Some(index);
