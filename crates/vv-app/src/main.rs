@@ -70,6 +70,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use timeline_audio::TimelineAudio;
+use vv_core::command::MoveTrack;
 use vv_core::edit::TargetTracks;
 use vv_core::{ClipId, FolderId, FrameIdx, MediaId, TimelineId, Track, TrackKind};
 use vv_session::{export, forced_relink, frame_provider, relink_job, worker};
@@ -3056,20 +3057,75 @@ impl VenturiApp {
     }
 
     pub(crate) fn undo(&mut self) {
-        self.session.history.undo(&mut self.session.project);
-        self.forget_removed_entities();
+        self.go_to_history(self.session.history.position().saturating_sub(1));
     }
 
     pub(crate) fn redo(&mut self) {
-        self.session.history.redo(&mut self.session.project);
-        self.forget_removed_entities();
+        self.go_to_history(self.session.history.position() + 1);
     }
 
     pub(crate) fn go_to_history(&mut self, position: usize) {
+        let current = self.session.history.position();
+        let movement = (current.min(position)..current.max(position))
+            .find_map(|step| self.session.history.track_move_at(step));
+        if movement.is_some()
+            && (self.take.is_some()
+                || self.undo_group_open()
+                || self.timeline_state.gesture_active())
+        {
+            return;
+        }
         self.session
             .history
             .go_to(&mut self.session.project, position);
         self.forget_removed_entities();
+
+        if let Some(movement) = movement {
+            if current.abs_diff(self.session.history.position()) > 1 {
+                // Other history steps can add or remove tracks between moves.
+                self.timeline_state.clear_selection();
+                self.mixer_panel = Default::default();
+                self.close_track_edit_dialogs();
+            } else if self.timeline_id == Some(movement.timeline) {
+                self.timeline_state.remap_track_selection(movement);
+                self.track_order_changed(movement);
+            }
+        }
+    }
+
+    fn move_timeline_track(&mut self, movement: MoveTrack) {
+        if self.take.is_some() || self.undo_group_open() || self.timeline_state.gesture_active() {
+            return;
+        }
+        let project = &mut self.session.project;
+        if !project
+            .timelines
+            .get(movement.timeline)
+            .is_some_and(|tl| movement.is_valid(tl))
+        {
+            return;
+        }
+        self.session.history.do_command(project, Box::new(movement));
+        self.timeline_state.remap_track_selection(movement);
+        self.track_order_changed(movement);
+    }
+
+    fn track_order_changed(&mut self, movement: MoveTrack) {
+        if self.session.project.timelines[movement.timeline].tracks[movement.to].kind
+            == TrackKind::Audio
+        {
+            // Mixer effect windows and meters refer to strip indices.
+            self.mixer_panel = Default::default();
+        }
+        self.close_track_edit_dialogs();
+    }
+
+    fn close_track_edit_dialogs(&mut self) {
+        self.paste_attributes = None;
+        self.preset_dialog = None;
+        self.speed_dialog = None;
+        self.silence_dialog = None;
+        self.timeline_state.silence_preview.clear();
     }
 
     /// Drops the UI's references to timelines, media and folders gone from
@@ -4626,6 +4682,9 @@ impl VenturiApp {
                         is_playing,
                     );
                     media_drop = drop;
+                    if let Some(movement) = self.timeline_state.track_move_requested.take() {
+                        self.move_timeline_track(movement);
+                    }
                     if let Some((nested_id, clip, at)) = enter_compound {
                         self.enter_compound_timeline(nested_id, at, Some(clip));
                     }
