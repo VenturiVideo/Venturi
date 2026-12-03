@@ -12,6 +12,7 @@ pub enum HwDecodeMode {
     Off,
     Nvdec,
     Vulkan,
+    D3d11va,
 }
 
 impl HwDecodeMode {
@@ -20,6 +21,14 @@ impl HwDecodeMode {
     pub fn available() -> &'static [Self] {
         if cfg!(target_os = "macos") {
             &[Self::Auto, Self::Off]
+        } else if cfg!(windows) {
+            &[
+                Self::Auto,
+                Self::Off,
+                Self::Nvdec,
+                Self::D3d11va,
+                Self::Vulkan,
+            ]
         } else {
             &[Self::Auto, Self::Off, Self::Nvdec, Self::Vulkan]
         }
@@ -31,13 +40,20 @@ impl HwDecodeMode {
             Self::Off => "off",
             Self::Nvdec => "nvdec",
             Self::Vulkan => "vulkan",
+            Self::D3d11va => "d3d11va",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        [Self::Auto, Self::Off, Self::Nvdec, Self::Vulkan]
-            .into_iter()
-            .find(|mode| mode.id() == id)
+        [
+            Self::Auto,
+            Self::Off,
+            Self::Nvdec,
+            Self::Vulkan,
+            Self::D3d11va,
+        ]
+        .into_iter()
+        .find(|mode| mode.id() == id)
     }
 }
 
@@ -65,9 +81,32 @@ pub fn has_intel_gpu() -> Option<bool> {
         .map(|gpus| gpus.iter().any(|gpu| gpu.vendor == INTEL_VENDOR_ID))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
 /// The devices for `mode` on a machine with `gpus` (its Vulkan adapters).
-pub fn resolve(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo], macos: bool) -> Vec<HwDevice> {
-    if macos {
+pub fn resolve(
+    mode: HwDecodeMode,
+    gpus: &[wgpu::AdapterInfo],
+    platform: Platform,
+) -> Vec<HwDevice> {
+    if platform == Platform::MacOs {
         return match mode {
             HwDecodeMode::Off => Vec::new(),
             _ => vec![HwDevice::VideoToolbox],
@@ -88,25 +127,33 @@ pub fn resolve(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo], macos: bool) -> V
     match mode {
         HwDecodeMode::Off => Vec::new(),
         HwDecodeMode::Nvdec => vec![HwDevice::Cuda],
+        HwDecodeMode::D3d11va => vec![HwDevice::D3d11va],
         HwDecodeMode::Vulkan => of_type(wgpu::DeviceType::DiscreteGpu)
             .or(real.first())
             .map(vulkan_on)
             .into_iter()
             .collect(),
         HwDecodeMode::Auto => {
+            // D3D11VA right after NVDEC, ahead of Vulkan video, which fewer Windows drivers decode with.
+            let d3d11va = (platform == Platform::Windows).then_some(HwDevice::D3d11va);
             let integrated = of_type(wgpu::DeviceType::IntegratedGpu);
             let discrete = of_type(wgpu::DeviceType::DiscreteGpu);
             if let (Some(integrated), Some(_)) = (integrated, discrete) {
                 // Hybrid laptop: decoding on the discrete GPU would wake it.
-                return vec![vulkan_on(integrated)];
+                return d3d11va.into_iter().chain([vulkan_on(integrated)]).collect();
             }
             has_nvidia
                 .then_some(HwDevice::Cuda)
                 .into_iter()
+                .chain(d3d11va)
                 .chain(real.first().map(vulkan_on))
                 .collect()
         }
     }
+}
+
+fn resolve_here(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo]) -> Vec<HwDevice> {
+    resolve(mode, gpus, Platform::current())
 }
 
 static GPUS: OnceLock<Vec<wgpu::AdapterInfo>> = OnceLock::new();
@@ -125,12 +172,11 @@ fn gpus() -> &'static [wgpu::AdapterInfo] {
 /// setting's first. Starts checking them in the background, so the ones that
 /// do not open turn `known_unavailable` while the window is up.
 pub fn export_choices() -> Vec<HwDevice> {
-    let macos = cfg!(target_os = "macos");
     let has_nvidia = gpus().iter().any(|gpu| gpu.vendor == NVIDIA_VENDOR_ID);
     let mut choices = devices();
     let candidates = [HwDecodeMode::Auto, HwDecodeMode::Vulkan]
         .into_iter()
-        .flat_map(|mode| resolve(mode, gpus(), macos))
+        .flat_map(|mode| resolve_here(mode, gpus()))
         .chain(has_nvidia.then_some(HwDevice::Cuda));
     for device in candidates {
         if !choices.contains(&device) {
@@ -153,7 +199,7 @@ pub fn auto_device() -> Option<Option<HwDevice>> {
     let macos = cfg!(target_os = "macos");
     let gpus = if macos { &[][..] } else { GPUS.get()? };
     Some(
-        resolve(HwDecodeMode::Auto, gpus, macos)
+        resolve_here(HwDecodeMode::Auto, gpus)
             .into_iter()
             .find(|device| !vv_media::hw::known_unavailable(device)),
     )
@@ -165,6 +211,7 @@ pub fn device_label(device: &HwDevice) -> String {
         HwDevice::Cuda => "NVDEC".into(),
         HwDevice::Vulkan(Some(gpu)) => format!("Vulkan, {gpu}"),
         HwDevice::Vulkan(None) => "Vulkan".into(),
+        HwDevice::D3d11va => "D3D11VA".into(),
     }
 }
 
@@ -211,7 +258,7 @@ pub fn fallback() -> Option<Fallback> {
 }
 
 fn created(mode: HwDecodeMode) -> Vec<HwDevice> {
-    let resolved = resolve(mode, gpus(), cfg!(target_os = "macos"));
+    let resolved = resolve_here(mode, gpus());
     let devices: Vec<HwDevice> = resolved
         .iter()
         .filter(|device| vv_media::hw::available(device))
@@ -232,6 +279,11 @@ fn created(mode: HwDecodeMode) -> Vec<HwDevice> {
 /// Default budget for the HW surfaces: an eighth of the physical memory,
 /// which on Apple Silicon is also the GPU's.
 pub fn default_budget_bytes() -> usize {
+    physical_memory_bytes().map_or(1_000_000_000, |bytes| bytes / 8)
+}
+
+#[cfg(unix)]
+fn physical_memory_bytes() -> Option<usize> {
     // SAFETY: plain queries, -1 on failure.
     let (pages, page_size) = unsafe {
         (
@@ -239,10 +291,18 @@ pub fn default_budget_bytes() -> usize {
             libc::sysconf(libc::_SC_PAGESIZE),
         )
     };
-    if pages <= 0 || page_size <= 0 {
-        return 1_000_000_000;
+    (pages > 0 && page_size > 0).then(|| pages as usize * page_size as usize)
+}
+
+#[cfg(windows)]
+fn physical_memory_bytes() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain query into a struct with its size set.
+    unsafe {
+        let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullTotalPhys as usize)
     }
-    pages as usize * page_size as usize / 8
 }
 
 #[cfg(test)]

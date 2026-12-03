@@ -1,15 +1,21 @@
-//! Attach mode: the editor serves MCP on a local socket, and
-//! `vv-app mcp --attach` pipes a client's stdio to it. Only the user can open
-//! the socket; there is no network port.
+//! Attach mode: the editor serves MCP on a local socket (a named pipe on
+//! Windows), and `vv-app mcp --attach` pipes a client's stdio to it. Only the
+//! user can open the socket; there is no network port.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::McpHandle;
 
 /// Where the editors put their sockets, one per process.
 pub fn socket_dir() -> PathBuf {
+    if cfg!(windows) {
+        return PathBuf::from(r"\\.\pipe\");
+    }
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         Some(runtime) => PathBuf::from(runtime).join("venturi"),
         None => std::env::temp_dir().join(format!(
@@ -21,6 +27,31 @@ pub fn socket_dir() -> PathBuf {
 
 fn socket_name(pid: u32) -> String {
     format!("mcp-{pid}.sock")
+}
+
+/// Pipes share one namespace: the user name keeps other users' editors apart.
+#[cfg(windows)]
+fn pipe_prefix() -> String {
+    format!("venturi-{}-", std::env::var("USERNAME").unwrap_or_default())
+}
+
+/// The pipes of this user's editors, by pid: a pipe goes away with its process.
+#[cfg(windows)]
+pub fn live_sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let prefix = pipe_prefix();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut live: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let pid = pid_of(Path::new(name.to_str()?.strip_prefix(&prefix)?))?;
+            Some((pid, dir.join(name)))
+        })
+        .collect();
+    live.sort();
+    live
 }
 
 fn pid_of(path: &Path) -> Option<u32> {
@@ -55,7 +86,7 @@ pub fn live_sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
     live
 }
 
-/// MCP served on a Unix socket until dropped; every connection is a client
+/// MCP served on a socket until dropped; every connection is a client
 /// session feeding the same `McpHandle`.
 pub struct SocketServer {
     path: PathBuf,
@@ -81,24 +112,34 @@ impl SocketServer {
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
         restrict(&path, 0o600)?;
         listener.set_nonblocking(true)?;
-        let clients = Arc::new(AtomicUsize::new(0));
-        let (shutdown, stop) = tokio::sync::oneshot::channel();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let thread = std::thread::spawn({
-            let clients = clients.clone();
-            move || runtime.block_on(accept(listener, handle, clients, stop))
-        });
-        Ok(Self {
-            path,
-            clients,
-            shutdown: Some(shutdown),
-            thread: Some(thread),
-        })
+        serve(path, new_runtime()?, listener, handle, accept)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn start(handle: McpHandle) -> std::io::Result<Self> {
+        let name = format!("{}{}", pipe_prefix(), socket_name(std::process::id()));
+        Self::start_at(handle, socket_dir().join(name))
+    }
+
+    #[cfg(windows)]
+    pub fn start_at(handle: McpHandle, path: PathBuf) -> std::io::Result<Self> {
+        let runtime = new_runtime()?;
+        // A pipe registers with the runtime that creates it.
+        let first = {
+            let _context = runtime.enter();
+            pipe_instance(&path, true)?
+        };
+        let accept_path = path.clone();
+        serve(
+            path,
+            runtime,
+            first,
+            handle,
+            move |first, handle, clients, stop| accept(first, accept_path, handle, clients, stop),
+        )
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn start(_handle: McpHandle) -> std::io::Result<Self> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -124,14 +165,67 @@ impl Drop for SocketServer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+fn new_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// Runs `accept` on a thread of its own until the server is dropped.
+fn serve<L, F>(
+    path: PathBuf,
+    runtime: tokio::runtime::Runtime,
+    listener: L,
+    handle: McpHandle,
+    accept: impl FnOnce(L, McpHandle, Arc<AtomicUsize>, tokio::sync::oneshot::Receiver<()>) -> F
+    + Send
+    + 'static,
+) -> std::io::Result<SocketServer>
+where
+    L: Send + 'static,
+    F: Future<Output = ()>,
+{
+    let clients = Arc::new(AtomicUsize::new(0));
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn({
+        let clients = clients.clone();
+        move || runtime.block_on(accept(listener, handle, clients, stop))
+    });
+    Ok(SocketServer {
+        path,
+        clients,
+        shutdown: Some(shutdown),
+        thread: Some(thread),
+    })
 }
 
 #[cfg(unix)]
 fn restrict(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Serves one MCP client on `stream` until it disconnects.
+fn spawn_session<S>(stream: S, handle: McpHandle, clients: Arc<AtomicUsize>)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    use rmcp::ServiceExt;
+    let server = crate::VenturiServer::new(handle.clone());
+    clients.fetch_add(1, Ordering::Relaxed);
+    handle.notify();
+    tokio::spawn(async move {
+        if let Ok(service) = server.serve(stream).await {
+            let _ = service.waiting().await;
+        }
+        clients.fetch_sub(1, Ordering::Relaxed);
+        handle.notify();
+    });
 }
 
 #[cfg(unix)]
@@ -141,7 +235,6 @@ async fn accept(
     clients: Arc<AtomicUsize>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
-    use rmcp::ServiceExt;
     let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
         return;
     };
@@ -153,27 +246,54 @@ async fn accept(
                 Err(_) => continue,
             },
         };
-        let server = crate::VenturiServer::new(handle.clone());
-        let (clients, handle) = (clients.clone(), handle.clone());
-        clients.fetch_add(1, Ordering::Relaxed);
-        handle.notify();
-        tokio::spawn(async move {
-            if let Ok(service) = server.serve(stream).await {
-                let _ = service.waiting().await;
-            }
-            clients.fetch_sub(1, Ordering::Relaxed);
-            handle.notify();
-        });
+        spawn_session(stream, handle.clone(), clients.clone());
     }
 }
 
-/// `vv-app mcp --attach [--pid N]`: connects stdin/stdout to the socket of
-/// a running editor, until either side closes.
-#[cfg(unix)]
-pub fn bridge_stdio(pid: Option<u32>) -> std::io::Result<()> {
+#[cfg(windows)]
+fn pipe_instance(
+    path: &Path,
+    first: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut security = crate::pipe_security::OwnerOnly::new()?;
+    let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+    // Another process must not be serving under this editor's name.
+    options
+        .first_pipe_instance(first)
+        .reject_remote_clients(true);
+    // SAFETY: valid security attributes, read during the call only.
+    unsafe { options.create_with_security_attributes_raw(path, security.as_raw()) }
+}
+
+#[cfg(windows)]
+async fn accept(
+    mut listener: tokio::net::windows::named_pipe::NamedPipeServer,
+    path: PathBuf,
+    handle: McpHandle,
+    clients: Arc<AtomicUsize>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut stop => return,
+            connected = listener.connect() => if connected.is_err() {
+                continue;
+            },
+        }
+        // The connected instance is the client's stream; the next client needs a new one.
+        let Ok(next) = pipe_instance(&path, false) else {
+            return;
+        };
+        let stream = std::mem::replace(&mut listener, next);
+        spawn_session(stream, handle.clone(), clients.clone());
+    }
+}
+
+/// The socket `--attach` connects to: the one of `pid`, else the only one.
+#[cfg(any(unix, windows))]
+fn choose(pid: Option<u32>, live: &[(u32, PathBuf)]) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
-    let live = live_sockets(&socket_dir());
-    let path = match (pid, live.as_slice()) {
+    match (pid, live) {
         (Some(pid), _) => live
             .iter()
             .find(|(p, _)| *p == pid)
@@ -183,56 +303,47 @@ pub fn bridge_stdio(pid: Option<u32>) -> std::io::Result<()> {
                     ErrorKind::NotFound,
                     format!("no Venturi window with pid {pid} is serving MCP"),
                 )
-            })?,
-        (None, [(_, path)]) => path.clone(),
-        (None, []) => {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                "no Venturi window is serving MCP: enable it in Settings > Integrations, \
-                 or start Venturi with --mcp",
-            ));
-        }
+            }),
+        (None, [(_, path)]) => Ok(path.clone()),
+        (None, []) => Err(Error::new(
+            ErrorKind::NotFound,
+            "no Venturi window is serving MCP: enable it in Settings > Integrations, \
+             or start Venturi with --mcp",
+        )),
         (None, several) => {
             let pids: Vec<String> = several.iter().map(|(pid, _)| pid.to_string()).collect();
-            return Err(Error::new(
+            Err(Error::new(
                 ErrorKind::InvalidInput,
                 format!(
                     "several Venturi windows serve MCP (pids {}): choose one with --pid",
                     pids.join(", ")
                 ),
-            ));
-        }
-    };
-    let stream = std::os::unix::net::UnixStream::connect(&path)?;
-    let mut to_socket = stream.try_clone()?;
-    std::thread::spawn(move || {
-        let _ = pump(&mut std::io::stdin().lock(), &mut to_socket);
-        let _ = to_socket.shutdown(std::net::Shutdown::Write);
-    });
-    let mut from_socket = stream;
-    pump(&mut from_socket, &mut std::io::stdout().lock())
-}
-
-/// Forwards each read as soon as it arrives. Not `io::copy`: between two
-/// file descriptors it may use `splice`, which held the replies back when
-/// stdout was a pipe to `podman exec`.
-#[cfg(unix)]
-fn pump(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        match from.read(&mut buffer) {
-            Ok(0) => return Ok(()),
-            Ok(n) => {
-                to.write_all(&buffer[..n])?;
-                to.flush()?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+            ))
         }
     }
 }
 
-#[cfg(not(unix))]
+/// `vv-app mcp --attach [--pid N]`: connects stdin/stdout to the socket of
+/// a running editor, until either side closes.
+#[cfg(any(unix, windows))]
+pub fn bridge_stdio(pid: Option<u32>) -> std::io::Result<()> {
+    let live = live_sockets(&socket_dir());
+    let path = choose(pid, &live)?;
+    let server_pid = live
+        .iter()
+        .find_map(|(p_pid, p)| (*p == path).then_some(*p_pid))
+        .expect("chosen among the live sockets");
+    let runtime = new_runtime()?;
+    let result = runtime.block_on(async {
+        let socket = connect(&path, server_pid).await?;
+        bridge(socket).await
+    });
+    // Stdin's reader thread would otherwise hold a plain drop forever.
+    runtime.shutdown_background();
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn bridge_stdio(_pid: Option<u32>) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -240,6 +351,75 @@ pub fn bridge_stdio(_pid: Option<u32>) -> std::io::Result<()> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(unix)]
+async fn connect(path: &Path, _server_pid: u32) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(path).await
+}
+
+#[cfg(windows)]
+async fn connect(
+    path: &Path,
+    server_pid: u32,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(path)?;
+    crate::pipe_security::check_server(&pipe, server_pid)?;
+    Ok(pipe)
+}
+
+#[cfg(unix)]
+async fn bridge(socket: tokio::net::UnixStream) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (mut from_socket, mut to_socket) = tokio::io::split(socket);
+    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    // A Unix socket can half-close, so replies still in flight after stdin ends are delivered.
+    let (_, done) = tokio::join!(
+        async {
+            let _ = pump(&mut stdin, &mut to_socket).await;
+            let _ = to_socket.shutdown().await;
+        },
+        pump(&mut from_socket, &mut stdout),
+    );
+    done
+}
+
+#[cfg(windows)]
+async fn bridge(pipe: tokio::net::windows::named_pipe::NamedPipeClient) -> std::io::Result<()> {
+    let (mut from_pipe, mut to_pipe) = tokio::io::split(pipe);
+    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    // A pipe has no half-close: the end of stdin ends the bridge.
+    tokio::select! {
+        _ = pump(&mut stdin, &mut to_pipe) => Ok(()),
+        done = pump(&mut from_pipe, &mut stdout) => done,
+    }
+}
+
+/// Forwards each read as soon as it arrives. An explicit loop rather than
+/// `io::copy`, which may splice and hold replies back.
+#[cfg(any(unix, windows))]
+async fn pump(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(0) => return Ok(()),
+            // A pipe closed by its other end reads as an error, not as 0 bytes.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            Ok(n) => {
+                to.write_all(&buffer[..n]).await?;
+                to.flush().await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 #[path = "tests/socket.rs"]
+mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "tests/socket_windows.rs"]
 mod tests;
