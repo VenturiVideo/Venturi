@@ -1187,9 +1187,12 @@ fn a_peak_ceiling_stops_the_loudness_gain_where_the_true_peak_reaches_it() {
     );
 }
 
-/// Loudness 0.1 everywhere; the true peak is 0.5 for the clip starting
-/// at frame 0 and still being measured for the others.
-struct PeakPending;
+/// The clip starting at frame 0 is measured: loudness 0.1, true peak 0.5.
+/// The others' true peak is still being measured, and their loudness too
+/// if `loudness_pending`.
+struct PeakPending {
+    loudness_pending: bool,
+}
 
 impl AudioSource for PeakPending {
     fn file(&mut self, path: &Path, stream: usize) -> ClipAudio {
@@ -1197,9 +1200,12 @@ impl AudioSource for PeakPending {
     }
 
     fn level(&mut self, analysis: LevelAnalysis) -> LevelReading {
+        let measured = analysis.segments[0].frames.start == 0;
         match analysis.mode {
-            NormalizeMode::Loudness => LevelReading::Ready(0.1),
-            _ if analysis.segments[0].frames.start == 0 => LevelReading::Ready(0.5),
+            NormalizeMode::Loudness if measured || !self.loudness_pending => {
+                LevelReading::Ready(0.1)
+            }
+            _ if measured => LevelReading::Ready(0.5),
             _ => LevelReading::Pending(None),
         }
     }
@@ -1217,26 +1223,29 @@ fn a_peak_ceiling_boosts_nothing_until_the_true_peak_is_known() {
             peak_ceiling_db: Some(0.0),
         },
     )];
-    let mut mix = |set_level| {
+    let mut mix = |set_level, loudness_pending| {
         if let vv_core::AudioEffectKind::Normalize { set_level: s, .. } =
             &mut track.mix.effects[0].kind
         {
             *s = set_level;
         }
         let tl = timeline(vec![track.clone()]);
-        let snap = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut PeakPending);
+        let mut source = PeakPending { loudness_pending };
+        let snap = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut source);
         let mut out = vec![9.0; 150];
         mix_range(&snap, 0, &mut out);
         (out[25], out[125])
     };
-    let (first, second) = mix(SetLevel::Independent);
-    assert!((first - 1.0).abs() < 1e-5, "limited to gain 2: {first}");
-    assert!((second - 0.5).abs() < 1e-5, "unity while pending: {second}");
-    let (first, second) = mix(SetLevel::Relative);
-    assert!(
-        (first - 0.5).abs() < 1e-5 && (second - 0.5).abs() < 1e-5,
-        "the pending clip keeps the track from a boost: {first} {second}"
-    );
+    for loudness_pending in [false, true] {
+        let (first, second) = mix(SetLevel::Independent, loudness_pending);
+        assert!((first - 1.0).abs() < 1e-5, "limited to gain 2: {first}");
+        assert!((second - 0.5).abs() < 1e-5, "unity while pending: {second}");
+        let (first, second) = mix(SetLevel::Relative, loudness_pending);
+        assert!(
+            (first - 0.5).abs() < 1e-5 && (second - 0.5).abs() < 1e-5,
+            "the pending clip keeps the track from a boost: {first} {second}"
+        );
+    }
 }
 
 #[test]

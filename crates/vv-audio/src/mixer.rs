@@ -1463,7 +1463,7 @@ fn resolve_chain(
                     // No boost until the peak is known: never past the ceiling
                     // meanwhile, alone or as the shared gain of a track.
                     if matches!(reading, LevelReading::Pending(None)) {
-                        return gain.map(|gain| gain.min(1.0));
+                        return Some(gain.unwrap_or(1.0).min(1.0));
                     }
                     let limit = normalize_gain(ceiling, reading);
                     gain.map(|gain| limit.map_or(gain, |limit| gain.min(limit)))
