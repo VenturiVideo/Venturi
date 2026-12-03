@@ -12,7 +12,10 @@ use crate::properties_panel::drag_field;
 use crate::settings::Preset;
 
 /// As wide as the three band strips below it, frames and gaps included.
-const GRAPH_SIZE: egui::Vec2 = egui::vec2(3.0 * (STRIP_WIDTH + 18.0) + 16.0, 230.0);
+const GRAPH_SIZE: egui::Vec2 = egui::vec2(
+    3.0 * (STRIP_WIDTH + 18.0) + GLOBAL_STRIP_WIDTH + 18.0 + 24.0,
+    230.0,
+);
 const FREQ_MIN: f32 = 20.0;
 const FREQ_MAX: f32 = 20_000.0;
 const DB_TOP: f32 = 24.0;
@@ -25,6 +28,7 @@ const BAND_COLORS: [egui::Color32; 3] = [
 ];
 const FADER_COLUMN_WIDTH: f32 = 76.0;
 const STRIP_WIDTH: f32 = FADER_COLUMN_WIDTH + 2.0 * KNOB_CELL_WIDTH + 16.0;
+const GLOBAL_STRIP_WIDTH: f32 = FADER_COLUMN_WIDTH + KNOB_CELL_WIDTH + 8.0;
 const FADER_HEIGHT: f32 = 150.0;
 const KNOB_RADIUS: f32 = 15.0;
 pub(crate) const KNOB_CELL_WIDTH: f32 = 60.0;
@@ -197,6 +201,7 @@ pub(crate) fn builtin_presets() -> [(&'static str, MultibandCompressor); 7] {
     let preset = |crossovers_hz, bands| MultibandCompressor {
         crossovers_hz,
         bands,
+        ..MultibandCompressor::DEFAULT
     };
     [
         ("mixer.preset_default", MultibandCompressor::DEFAULT),
@@ -275,16 +280,25 @@ pub(crate) fn show(
     state: &mut EffectPanelState,
     presets: &mut Vec<Preset<MultibandCompressor>>,
 ) -> Option<AudioEffectKind> {
+    // A preset is the shape alone: choosing one keeps the overall controls.
     let mut params = params.clone();
+    let mut shape = params.shape();
     let builtin = builtin_presets();
     let mut changed = preset_bar(
         ui,
         "compressor_preset",
-        &mut params,
+        &mut shape,
         &builtin,
         state,
         presets,
     );
+    if changed {
+        params = MultibandCompressor {
+            threshold_offset_db: params.threshold_offset_db,
+            output_db: params.output_db,
+            ..shape
+        };
+    }
     ui.add_space(6.0);
     changed |= graph(ui, &mut params, activity, &state.spectrum);
     ui.add_space(8.0);
@@ -292,6 +306,7 @@ pub(crate) fn show(
         for band in 0..3 {
             changed |= band_strip(ui, band, &mut params, activity);
         }
+        changed |= global_strip(ui, &mut params);
     });
     changed.then_some(AudioEffectKind::MultibandCompressor(params))
 }
@@ -435,7 +450,10 @@ fn graph(
     for band in 0..3 {
         let edges = band_edges(params);
         let centre = (edges[band] * edges[band + 1]).sqrt();
-        let spot = egui::pos2(x_of(centre), y_of(params.bands[band].makeup_db));
+        let spot = egui::pos2(
+            x_of(centre),
+            y_of(params.bands[band].makeup_db + params.output_db),
+        );
         let response = ui
             .interact(
                 egui::Rect::from_center_size(spot, egui::Vec2::splat(18.0)),
@@ -447,7 +465,8 @@ fn graph(
             && let Some(pointer) = pointer
         {
             let (min, max) = CompressorBand::MAKEUP_RANGE_DB;
-            let db = (db_at(pointer.y).clamp(min, max) * 10.0).round() / 10.0;
+            let db = db_at(pointer.y) - params.output_db;
+            let db = (db.clamp(min, max) * 10.0).round() / 10.0;
             params.bands[band].makeup_db = db;
             changed = true;
         }
@@ -489,7 +508,7 @@ fn graph(
     // reduction off each band, and the space between them is what is being
     // squashed now.
     let response = CrossoverResponse::new(params, PROJECT_SAMPLE_RATE);
-    let makeup = params.bands.map(|b| b.makeup_db);
+    let makeup = params.bands.map(|b| b.makeup_db + params.output_db);
     let live = [0, 1, 2].map(|b| makeup[b] - activity.reduction_db[b]);
     let points: Vec<(f32, f32, f32)> = (0..=CURVE_POINTS)
         .map(|i| {
@@ -581,7 +600,10 @@ fn graph(
     }
     for band in 0..3 {
         let centre = (edges[band] * edges[band + 1]).sqrt();
-        let spot = egui::pos2(x_of(centre), y_of(params.bands[band].makeup_db));
+        let spot = egui::pos2(
+            x_of(centre),
+            y_of(params.bands[band].makeup_db + params.output_db),
+        );
         let lit = active_band == Some(band);
         painter.circle(
             spot,
@@ -700,6 +722,7 @@ fn band_strip(
         format_freq(edges[band]),
         format_freq(edges[band + 1])
     );
+    let threshold_offset_db = params.threshold_offset_db;
     let settings = &mut params.bands[band];
     let mut changed = false;
     egui::Frame::group(ui.style())
@@ -742,9 +765,17 @@ fn band_strip(
                             ui.small(t!("mixer.threshold"));
                             let level = activity.level[band];
                             let reduction = activity.reduction_db[band];
-                            if let Some(db) =
-                                threshold_fader(ui, settings.threshold_db, level, reduction)
-                            {
+                            let meters = BandMeters {
+                                offset_db: threshold_offset_db,
+                                level,
+                                reduction_db: reduction,
+                            };
+                            if let Some(db) = threshold_fader(
+                                ui,
+                                settings.threshold_db,
+                                THRESHOLD_SCALE,
+                                Some(meters),
+                            ) {
                                 settings.threshold_db = db;
                                 changed = true;
                             }
@@ -879,25 +910,112 @@ pub(crate) fn value_field(
     changed
 }
 
-/// Threshold fader over the band's level meter: the part of the level past
-/// the threshold lights up, and the reduction it causes grows down beside
-/// it. Moved by the drag like the mixer faders, double click for the default.
+/// The controls over all the bands, beside them.
+fn global_strip(ui: &mut egui::Ui, params: &mut MultibandCompressor) -> bool {
+    let mut changed = false;
+    egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(GLOBAL_STRIP_WIDTH);
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(t!("mixer.band_global"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let reset = ui
+                            .small_button(t!("mixer.reset"))
+                            .on_hover_text(t!("mixer.reset_global_hint"));
+                        if reset.clicked() {
+                            params.threshold_offset_db = 0.0;
+                            params.output_db = 0.0;
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    let column = egui::vec2(FADER_COLUMN_WIDTH, 0.0);
+                    let layout = egui::Layout::top_down(egui::Align::Center);
+                    ui.allocate_ui_with_layout(column, layout, |ui| {
+                        ui.set_width(FADER_COLUMN_WIDTH);
+                        ui.small(t!("mixer.threshold"))
+                            .on_hover_text(t!("mixer.threshold_offset_hint"));
+                        let value = &mut params.threshold_offset_db;
+                        if let Some(db) = threshold_fader(ui, *value, THRESHOLD_OFFSET_SCALE, None)
+                        {
+                            *value = db;
+                            changed = true;
+                        }
+                        changed |= value_field(
+                            ui,
+                            value,
+                            MultibandCompressor::THRESHOLD_OFFSET_RANGE_DB,
+                            0.2,
+                            1,
+                            " dB",
+                        );
+                    });
+                    changed |= param_knob(
+                        ui,
+                        &t!("mixer.output"),
+                        &mut params.output_db,
+                        KnobScale::new(MultibandCompressor::OUTPUT_RANGE_DB, false, 0.0),
+                        (0.1, 1, " dB"),
+                    );
+                });
+            });
+        });
+    changed
+}
+
+struct FaderScale {
+    range: (f32, f32),
+    default: f32,
+    marks: &'static [f32],
+}
+
+const THRESHOLD_SCALE: FaderScale = FaderScale {
+    range: CompressorBand::THRESHOLD_RANGE_DB,
+    default: CompressorBand::DEFAULT.threshold_db,
+    marks: &[0.0, -12.0, -24.0, -36.0, -48.0, -60.0],
+};
+
+const THRESHOLD_OFFSET_SCALE: FaderScale = FaderScale {
+    range: MultibandCompressor::THRESHOLD_OFFSET_RANGE_DB,
+    default: 0.0,
+    marks: &[24.0, 12.0, 0.0, -12.0, -24.0],
+};
+
+struct BandMeters {
+    /// Of the global threshold: where the band really compresses gets its
+    /// own mark.
+    offset_db: f32,
+    level: f32,
+    reduction_db: f32,
+}
+
+/// Threshold fader, over the band's level meter if `meters`: the part of the
+/// level past the threshold lights up, and the reduction it causes grows
+/// down beside it. Moved by the drag like the mixer faders, double click for
+/// the default.
 fn threshold_fader(
     ui: &mut egui::Ui,
     threshold_db: f32,
-    level: f32,
-    reduction_db: f32,
+    scale: FaderScale,
+    meters: Option<BandMeters>,
 ) -> Option<f32> {
     const SCALE_WIDTH: f32 = 22.0;
     const GROOVE_WIDTH: f32 = 26.0;
     const BAR_WIDTH: f32 = 7.0;
     const HANDLE: egui::Vec2 = egui::vec2(24.0, 14.0);
     const REDUCTION_RANGE_DB: f32 = 24.0;
-    let (min, max) = CompressorBand::THRESHOLD_RANGE_DB;
-    let size = egui::vec2(
-        SCALE_WIDTH + GROOVE_WIDTH + 2.0 * BAR_WIDTH + 4.0,
-        FADER_HEIGHT,
-    );
+    let (min, max) = scale.range;
+    let bars = if meters.is_some() {
+        2.0 * BAR_WIDTH + 4.0
+    } else {
+        0.0
+    };
+    let size = egui::vec2(SCALE_WIDTH + GROOVE_WIDTH + bars, FADER_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
     let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let top = rect.top() + HANDLE.y / 2.0;
@@ -906,7 +1024,7 @@ fn threshold_fader(
 
     let mut changed = None;
     if response.double_clicked() {
-        changed = Some(CompressorBand::DEFAULT.threshold_db);
+        changed = Some(scale.default);
     } else if response.dragged() {
         let dy = response.drag_delta().y;
         if dy != 0.0 {
@@ -924,7 +1042,7 @@ fn threshold_fader(
     let weak = ui.visuals().weak_text_color();
     let font = egui::FontId::proportional(9.0);
     let groove_x = rect.left() + SCALE_WIDTH + GROOVE_WIDTH / 2.0;
-    for db in [0.0, -12.0, -24.0, -36.0, -48.0, -60.0] {
+    for &db in scale.marks {
         let y = y_of(db);
         painter.text(
             egui::pos2(rect.left() + SCALE_WIDTH - 3.0, y),
@@ -947,37 +1065,48 @@ fn threshold_fader(
         egui::Color32::from_gray(15),
     );
 
-    let level_x = rect.right() - 2.0 * BAR_WIDTH - 2.0;
-    let level_bar = egui::Rect::from_min_max(
-        egui::pos2(level_x, top),
-        egui::pos2(level_x + BAR_WIDTH, bottom),
-    );
-    painter.rect_filled(level_bar, 1.0, egui::Color32::from_gray(10));
-    let level_db = 20.0 * level.max(1e-9).log10();
-    if level_db > min {
-        let threshold_y = y_of(threshold_db);
-        let level_y = y_of(level_db);
-        let under = egui::Rect::from_min_max(
-            egui::pos2(level_bar.left(), level_y.max(threshold_y)),
-            level_bar.right_bottom(),
+    if let Some(meters) = meters {
+        let level_x = rect.right() - 2.0 * BAR_WIDTH - 2.0;
+        let level_bar = egui::Rect::from_min_max(
+            egui::pos2(level_x, top),
+            egui::pos2(level_x + BAR_WIDTH, bottom),
         );
-        painter.rect_filled(under, 0.0, egui::Color32::from_rgb(60, 200, 90));
-        if level_y < threshold_y {
-            let over = egui::Rect::from_x_y_ranges(level_bar.x_range(), level_y..=threshold_y);
-            painter.rect_filled(over, 0.0, crate::theme::ACCENT);
+        painter.rect_filled(level_bar, 1.0, egui::Color32::from_gray(10));
+        let level_db = 20.0 * meters.level.max(1e-9).log10();
+        let effective_db = threshold_db + meters.offset_db;
+        if level_db > min {
+            let threshold_y = y_of(effective_db);
+            let level_y = y_of(level_db);
+            let under = egui::Rect::from_min_max(
+                egui::pos2(level_bar.left(), level_y.max(threshold_y)),
+                level_bar.right_bottom(),
+            );
+            painter.rect_filled(under, 0.0, egui::Color32::from_rgb(60, 200, 90));
+            if level_y < threshold_y {
+                let over = egui::Rect::from_x_y_ranges(level_bar.x_range(), level_y..=threshold_y);
+                painter.rect_filled(over, 0.0, crate::theme::ACCENT);
+            }
+        }
+        let reduction_bar = level_bar.translate(egui::vec2(BAR_WIDTH + 2.0, 0.0));
+        painter.rect_filled(reduction_bar, 1.0, egui::Color32::from_gray(10));
+        let depth =
+            reduction_bar.height() * (meters.reduction_db / REDUCTION_RANGE_DB).clamp(0.0, 1.0);
+        if depth > 0.5 {
+            let bar = egui::Rect::from_min_max(
+                reduction_bar.left_top(),
+                egui::pos2(reduction_bar.right(), reduction_bar.top() + depth),
+            );
+            painter.rect_filled(bar, 0.0, crate::theme::ERROR);
+        }
+
+        if meters.offset_db != 0.0 {
+            let y = y_of(effective_db);
+            painter.line_segment(
+                [egui::pos2(groove_x - 9.0, y), egui::pos2(level_x - 2.0, y)],
+                egui::Stroke::new(2.0, crate::theme::ACCENT),
+            );
         }
     }
-    let reduction_bar = level_bar.translate(egui::vec2(BAR_WIDTH + 2.0, 0.0));
-    painter.rect_filled(reduction_bar, 1.0, egui::Color32::from_gray(10));
-    let depth = reduction_bar.height() * (reduction_db / REDUCTION_RANGE_DB).clamp(0.0, 1.0);
-    if depth > 0.5 {
-        let bar = egui::Rect::from_min_max(
-            reduction_bar.left_top(),
-            egui::pos2(reduction_bar.right(), reduction_bar.top() + depth),
-        );
-        painter.rect_filled(bar, 0.0, crate::theme::ERROR);
-    }
-
     let handle = egui::Rect::from_center_size(egui::pos2(groove_x, y_of(threshold_db)), HANDLE);
     paint_fader_handle(painter, handle, response.hovered() || response.dragged());
     changed

@@ -2533,6 +2533,10 @@ pub enum AudioEffectKind {
         mode: NormalizeMode,
         #[serde(default)]
         set_level: SetLevel,
+        /// Loudness mode only: the gain stops where the true peak would pass
+        /// this, in dBTP. `None` lets the peaks clip.
+        #[serde(default)]
+        peak_ceiling_db: Option<f32>,
     },
     MultibandCompressor(MultibandCompressor),
     /// Every channel gets their average: a voice recorded on one side
@@ -2540,17 +2544,20 @@ pub enum AudioEffectKind {
     Mono,
     Equalizer(Equalizer),
     Vst3(Vst3Effect),
+    Limiter(Limiter),
 }
 
 impl AudioEffectKind {
-    pub const ALL: [AudioEffectKind; 4] = [
+    pub const ALL: [AudioEffectKind; 5] = [
         AudioEffectKind::Normalize {
             target_db: NORMALIZE_TARGET_DEFAULT,
             mode: NormalizeMode::SamplePeak,
             set_level: SetLevel::Relative,
+            peak_ceiling_db: Some(PEAK_CEILING_DEFAULT),
         },
         AudioEffectKind::MultibandCompressor(MultibandCompressor::DEFAULT),
         AudioEffectKind::Equalizer(Equalizer::DEFAULT),
+        AudioEffectKind::Limiter(Limiter::DEFAULT),
         AudioEffectKind::Mono,
     ];
 }
@@ -2625,6 +2632,23 @@ impl EqBand {
     }
 }
 
+/// Keeps the true peak under `ceiling_db` (dBTP), looking ahead so the
+/// peaks are turned down instead of clipped.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limiter {
+    pub ceiling_db: f32,
+    pub release_ms: f32,
+}
+
+impl Limiter {
+    pub const DEFAULT: Self = Self {
+        ceiling_db: -1.0,
+        release_ms: 100.0,
+    };
+    pub const CEILING_RANGE_DB: (f32, f32) = (-12.0, 0.0);
+    pub const RELEASE_RANGE_MS: (f32, f32) = (10.0, 1000.0);
+}
+
 /// Three bands split at `crossovers_hz`, each with its own compressor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultibandCompressor {
@@ -2632,14 +2656,34 @@ pub struct MultibandCompressor {
     pub crossovers_hz: [f32; 2],
     /// Low, mid, high.
     pub bands: [CompressorBand; 3],
+    /// Added to every band's threshold: how hard it compresses overall,
+    /// keeping the differences between the bands.
+    #[serde(default)]
+    pub threshold_offset_db: f32,
+    /// After the bands are summed back.
+    #[serde(default)]
+    pub output_db: f32,
 }
 
 impl MultibandCompressor {
     pub const DEFAULT: Self = Self {
         crossovers_hz: [200.0, 2000.0],
         bands: [CompressorBand::DEFAULT; 3],
+        threshold_offset_db: 0.0,
+        output_db: 0.0,
     };
     pub const CROSSOVER_RANGE_HZ: (f32, f32) = (20.0, 20_000.0);
+    pub const THRESHOLD_OFFSET_RANGE_DB: (f32, f32) = (-24.0, 24.0);
+    pub const OUTPUT_RANGE_DB: (f32, f32) = (-12.0, 12.0);
+
+    /// Without the overall controls: what a preset holds.
+    pub fn shape(&self) -> Self {
+        Self {
+            threshold_offset_db: 0.0,
+            output_db: 0.0,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2667,9 +2711,11 @@ impl CompressorBand {
 }
 
 pub const NORMALIZE_TARGET_DEFAULT: f32 = -1.0;
+pub const PEAK_CEILING_DEFAULT: f32 = -1.0;
+pub const PEAK_CEILING_RANGE: std::ops::RangeInclusive<f32> = -10.0..=0.0;
 
 /// How a normalization measures the level.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalizeMode {
     #[default]
     SamplePeak,

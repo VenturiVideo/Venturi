@@ -144,6 +144,10 @@ history.move_audio_effect:
   en: "Move audio effect"
   it: "Sposta effetto audio"
 
+history.apply_audio_chain:
+  en: "Apply effect chain"
+  it: "Applica catena di effetti"
+
 history.edit_audio_effect:
   en: "Edit audio effect"
   it: "Modifica effetto audio"

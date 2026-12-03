@@ -58,8 +58,10 @@ the part that has to be perfect.
 - **Audio, finished in place.** A mixer with per-track and master gain,
   balance, meters and an effect chain: 6-band equalizer and 3-band
   multiband compressor over the live spectrum, normalization (sample
-  peak, true peak or EBU R128 loudness, per clip or per track), mono,
-  VST3 plugins (macOS and Linux).
+  peak, true peak or EBU R128 loudness, per clip or per track, with an
+  optional true-peak ceiling), lookahead true-peak limiter, mono,
+  VST3 plugins (macOS and Linux). Whole chains are saved as presets, and
+  one can be the master chain of every new timeline.
   Voiceover recorded straight onto the timeline.
 - **Keyframes done right.** Every parameter is keyframable: crop, zoom,
   rotation, position, speed, opacity, audio gain. A dedicated curve editor

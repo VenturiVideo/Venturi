@@ -837,6 +837,7 @@ fn command_label(label: vv_core::CommandLabel) -> std::borrow::Cow<'static, str>
         L::MoveAudioEffect => t!("history.move_audio_effect"),
         L::EditAudioEffect => t!("history.edit_audio_effect"),
         L::ToggleAudioEffect => t!("history.toggle_audio_effect"),
+        L::ApplyAudioChain => t!("history.apply_audio_chain"),
         L::Title => t!("history.title"),
         L::ResetTransform => t!("history.reset_transform"),
         L::ClipColor => t!("history.clip_color"),

@@ -292,7 +292,8 @@ pipeline's alpha blending; the other 14 modes copy the stack composed so far
   [plans/AUDIO_LIVE_MIX.md](plans/AUDIO_LIVE_MIX.md).
 - **Channel strips**: every audio track and the timeline master have a
   `ChannelStrip` (gain, pan, an insert chain before the fader): 6-band
-  equalizer, 3-band multiband compressor, mono and normalization. The mix is
+  equalizer, 3-band multiband compressor, true-peak limiter, mono and
+  normalization. The mix is
   per track, then the master strip on the sum.
 - **Normalization**: brings a channel to a target measured as sample peak,
   true peak (BS.1770) or integrated loudness (EBU R128); per clip
@@ -461,7 +462,8 @@ Done:
   `vv-render/src/smooth_cut.rs`); fades; adjustment clips; compound clips (a nested
   timeline in the media pool); markers.
 - Mixer: per-track and master gain, pan, solo, equalizer, multiband
-  compressor, mono and normalization (sample peak, true peak, loudness);
+  compressor, true-peak limiter, mono and normalization (sample peak, true
+  peak, loudness);
   voiceover recording onto an armed track.
 - Silence removal driven by voice activity detection (`vv-vad`).
 - Proxies and waveforms in the background.

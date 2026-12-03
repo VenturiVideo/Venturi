@@ -19,10 +19,10 @@ struct BandDynamics {
 }
 
 impl BandDynamics {
-    fn new(band: &CompressorBand, sample_rate: f32) -> Self {
+    fn new(band: &CompressorBand, threshold_offset_db: f32, sample_rate: f32) -> Self {
         let coefficient = |ms: f32| (-1.0 / (ms.max(0.01) * 0.001 * sample_rate)).exp();
         Self {
-            threshold_db: band.threshold_db,
+            threshold_db: band.threshold_db + threshold_offset_db,
             slope: 1.0 - 1.0 / band.ratio.max(1.0),
             makeup: db_to_linear(band.makeup_db),
             attack: coefficient(band.attack_ms),
@@ -52,6 +52,7 @@ pub struct MultibandProcessor {
     low_pass: [Biquad; 2],
     high_pass: [Biquad; 2],
     bands: [BandDynamics; 3],
+    output: f32,
     memory: Vec<ChannelMemory>,
     /// Peak envelope of each band, linear, linked across the channels.
     envelope: [f32; 3],
@@ -69,7 +70,10 @@ impl MultibandProcessor {
         Self {
             low_pass: [low, high].map(|f| Biquad::butterworth(f, rate, false)),
             high_pass: [low, high].map(|f| Biquad::butterworth(f, rate, true)),
-            bands: params.bands.map(|b| BandDynamics::new(&b, rate)),
+            bands: params
+                .bands
+                .map(|b| BandDynamics::new(&b, params.threshold_offset_db, rate)),
+            output: db_to_linear(params.output_db),
             memory: vec![[[0.0; 2]; 12]; ch],
             envelope: [0.0; 3],
             split: vec![[0.0; 3]; ch],
@@ -123,7 +127,7 @@ impl MultibandProcessor {
                 let reduction_db = band.reduction_db(level_db);
                 activity.reduction_db[b] = activity.reduction_db[b].max(reduction_db);
                 activity.level[b] = activity.level[b].max(*env);
-                gains[b] = db_to_linear(-reduction_db) * band.makeup;
+                gains[b] = db_to_linear(-reduction_db) * band.makeup * self.output;
             }
             for (x, split) in frame.iter_mut().zip(&self.split) {
                 *x = split[0] * gains[0] + split[1] * gains[1] + split[2] * gains[2];
