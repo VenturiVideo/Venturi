@@ -92,6 +92,14 @@ mixer.normalize_hint_loudness:
   en: "Measured as the ear perceives it, not on the peaks: a high gain can clip the peaks."
   it: "Misurata come la percepisce l'orecchio, non sui picchi: un guadagno alto può far clippare i picchi."
 
+mixer.normalize_peak_ceiling:
+  en: "Peak ceiling (dBTP)"
+  it: "Tetto dei picchi (dBTP)"
+
+mixer.normalize_hint_loudness_limited:
+  en: "Measured as the ear perceives it, not on the peaks; the gain stops where the true peak would pass the ceiling, so a dynamic signal can stay under the target."
+  it: "Misurata come la percepisce l'orecchio, non sui picchi; il guadagno si ferma dove il true peak supererebbe il tetto, quindi un segnale molto dinamico può restare sotto il livello obiettivo."
+
 mixer.normalize_failed:
   en: "The level cannot be measured; retrying.\n%{error}"
   it: "Impossibile misurare il livello; nuovo tentativo in corso.\n%{error}"
@@ -130,6 +138,22 @@ mixer.release:
   it: "Rilascio"
 
 
+
+mixer.band_global:
+  en: "Global"
+  it: "Globale"
+
+mixer.threshold_offset_hint:
+  en: "Moves the threshold of every band together: lower compresses more. The orange mark on each band shows where it really compresses."
+  it: "Sposta insieme la soglia di tutte le bande: più in basso comprime di più. Il segno arancione su ogni banda mostra dove comprime davvero."
+
+mixer.output:
+  en: "Output"
+  it: "Uscita"
+
+mixer.reset_global_hint:
+  en: "Global threshold and output back to 0 dB"
+  it: "Riporta soglia globale e uscita a 0 dB"
 
 mixer.makeup_short:
   en: "Gain"
@@ -214,6 +238,22 @@ mixer.effect_mono:
 mixer.mono_hint:
   en: "Sends the average of the channels to all of them: a voice recorded on one side comes out of both. No settings."
   it: "Manda la media dei canali a tutti: una voce registrata da un solo lato esce da entrambi. Nessuna impostazione."
+
+mixer.effect_limiter:
+  en: "Limiter"
+  it: "Limiter"
+
+mixer.limiter_ceiling:
+  en: "Ceiling"
+  it: "Tetto"
+
+mixer.limiter_reduction:
+  en: "Reduction"
+  it: "Riduzione"
+
+mixer.limiter_hint:
+  en: "Keeps the true peak under the ceiling: it looks 1.5 ms ahead and turns each peak down smoothly instead of clipping it. After a loudness normalization, it lets the target be reached."
+  it: "Tiene il true peak sotto il tetto: guarda avanti di 1,5 ms e abbassa ogni picco in modo graduale invece di tagliarlo. Messo dopo una normalizzazione loudness, permette di raggiungere il target."
 
 mixer.effect_eq:
   en: "Equalizer"

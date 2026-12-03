@@ -279,6 +279,7 @@ fn default_level_does_not_leave_the_live_chain_dry() {
             target_db: 0.0,
             mode: NormalizeMode::SamplePeak,
             set_level: SetLevel::Relative,
+            peak_ceiling_db: None,
         }),
     ];
     let timeline = Timeline {

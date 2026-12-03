@@ -198,6 +198,7 @@ fn an_enabled_normalization_asks_why_its_level_failed_at_its_place() {
             target_db: 0.0,
             mode: NormalizeMode::SamplePeak,
             set_level: vv_core::SetLevel::Relative,
+            peak_ceiling_db: None,
         })
     };
     let mut timeline = plugin_timeline();

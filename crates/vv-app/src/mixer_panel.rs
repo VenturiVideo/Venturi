@@ -8,8 +8,9 @@ use vv_audio::dynamics::BandActivity;
 use vv_audio::mixer::{BandMeter, MixMeters, StereoPeak, db_to_linear};
 use vv_core::{
     AddAudioEffect, AudioEffect, AudioEffectKind, ChannelStrip, CommandLabel, MixerChannel,
-    MixerParam, MoveAudioEffect, NormalizeMode, Project, RemoveAudioEffect, SetAudioEffect,
-    SetLevel, SetMixerParam, SetTrackFlag, Timeline, TimelineId, TrackFlag, TrackKind,
+    MixerParam, MoveAudioEffect, NormalizeMode, PEAK_CEILING_DEFAULT, PEAK_CEILING_RANGE, Project,
+    RemoveAudioEffect, SetAudioEffect, SetLevel, SetMixerParam, SetTrackFlag, Timeline, TimelineId,
+    TrackFlag, TrackKind,
 };
 
 use vv_core::Vst3Effect;
@@ -231,9 +232,10 @@ pub(crate) fn show_mixer(
 }
 
 /// Loudness targets of the common deliveries, in LUFS.
-const LOUDNESS_PRESETS: [(f32, &str); 3] = [
+const LOUDNESS_PRESETS: [(f32, &str); 4] = [
     (-23.0, "EBU R128"),
     (-24.0, "ATSC A/85"),
+    (-18.0, "ReplayGain 2.0"),
     (-14.0, "Streaming"),
 ];
 
@@ -243,6 +245,7 @@ fn normalize_settings(
     mut target_db: f32,
     mut mode: NormalizeMode,
     mut set_level: SetLevel,
+    mut peak_ceiling_db: Option<f32>,
     channel: MixerChannel,
 ) -> Option<AudioEffectKind> {
     let mut changed = false;
@@ -293,6 +296,25 @@ fn normalize_settings(
                     }
                 });
                 ui.end_row();
+
+                let mut limited = peak_ceiling_db.is_some();
+                if ui
+                    .checkbox(&mut limited, t!("mixer.normalize_peak_ceiling"))
+                    .changed()
+                {
+                    peak_ceiling_db = limited.then_some(PEAK_CEILING_DEFAULT);
+                    changed = true;
+                }
+                ui.add_enabled_ui(limited, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut ceiling = peak_ceiling_db.unwrap_or(PEAK_CEILING_DEFAULT);
+                        if slider_field(ui, &mut ceiling, PEAK_CEILING_RANGE, 0.1, 1) {
+                            peak_ceiling_db = Some(ceiling);
+                            changed = true;
+                        }
+                    });
+                });
+                ui.end_row();
             }
 
             if matches!(channel, MixerChannel::Track(_)) {
@@ -316,12 +338,16 @@ fn normalize_settings(
     };
     ui.small(hint);
     if mode.is_loudness() {
-        ui.small(t!("mixer.normalize_hint_loudness"));
+        ui.small(match peak_ceiling_db {
+            Some(_) => t!("mixer.normalize_hint_loudness_limited"),
+            None => t!("mixer.normalize_hint_loudness"),
+        });
     }
     changed.then_some(AudioEffectKind::Normalize {
         target_db,
         mode,
         set_level,
+        peak_ceiling_db,
     })
 }
 
@@ -399,6 +425,7 @@ pub(crate) fn effect_name(kind: &AudioEffectKind) -> String {
         AudioEffectKind::MultibandCompressor(_) => t!("mixer.effect_multiband").into_owned(),
         AudioEffectKind::Mono => t!("mixer.effect_mono").into_owned(),
         AudioEffectKind::Equalizer(_) => t!("mixer.effect_eq").into_owned(),
+        AudioEffectKind::Limiter(_) => t!("mixer.effect_limiter").into_owned(),
         AudioEffectKind::Vst3(v) => v.name.clone(),
     }
 }
@@ -481,7 +508,8 @@ fn effect_window(
                     target_db,
                     mode,
                     set_level,
-                } => normalize_settings(ui, target_db, mode, set_level, channel),
+                    peak_ceiling_db,
+                } => normalize_settings(ui, target_db, mode, set_level, peak_ceiling_db, channel),
                 AudioEffectKind::Mono => {
                     ui.label(t!("mixer.mono_hint"));
                     None
@@ -495,6 +523,9 @@ fn effect_window(
                 ),
                 AudioEffectKind::Equalizer(params) => {
                     crate::eq_panel::show(ui, params, &mut state.effect_panel, presets.eq)
+                }
+                AudioEffectKind::Limiter(params) => {
+                    crate::limiter_panel::show(ui, params, &activity)
                 }
                 AudioEffectKind::Vst3(_) => None,
             };

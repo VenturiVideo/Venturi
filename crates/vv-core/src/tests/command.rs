@@ -229,6 +229,7 @@ fn audio_effects_are_added_edited_and_removed_with_undo() {
             target_db,
             mode: Default::default(),
             set_level: Default::default(),
+            peak_ceiling_db: None,
         })
     };
     let effects = |project: &Project| project.timelines[tl].master.effects.clone();
@@ -274,6 +275,7 @@ fn moving_an_audio_effect_reorders_the_chain_and_undoes() {
             target_db,
             mode: Default::default(),
             set_level: Default::default(),
+            peak_ceiling_db: None,
         })
     };
     project.timelines[tl].tracks[0].mix.effects =
@@ -288,6 +290,7 @@ fn moving_an_audio_effect_reorders_the_chain_and_undoes() {
                 crate::AudioEffectKind::MultibandCompressor(_)
                 | crate::AudioEffectKind::Mono
                 | crate::AudioEffectKind::Equalizer(_)
+                | crate::AudioEffectKind::Limiter(_)
                 | crate::AudioEffectKind::Vst3(_) => f32::NAN,
             })
             .collect()

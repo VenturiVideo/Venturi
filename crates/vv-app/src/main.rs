@@ -20,6 +20,7 @@ mod keyframe_editor;
 mod library;
 mod library_copy;
 mod library_ui;
+mod limiter_panel;
 mod mask_overlay;
 mod mask_panel;
 mod mcp_host;

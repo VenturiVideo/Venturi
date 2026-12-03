@@ -469,6 +469,7 @@ fn a_normalization_saved_before_its_modes_loads_as_a_relative_sample_peak() {
             target_db: -3.0,
             mode: NormalizeMode::SamplePeak,
             set_level: SetLevel::Relative,
+            peak_ceiling_db: None,
         }
     );
 }

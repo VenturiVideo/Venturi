@@ -144,17 +144,40 @@ impl LevelParts {
 
 /// 4x oversampling, as in BS.1770 Annex 2 (here a Hann-windowed sinc).
 const OVERSAMPLING: usize = 4;
-const TAPS: usize = 12;
+pub(crate) const TAPS: usize = 12;
 /// Frames of the window after the one being interpolated.
-const LOOKAHEAD: usize = TAPS / 2;
+pub(crate) const LOOKAHEAD: usize = TAPS / 2;
+
+/// Interpolation between two samples, per phase: `TAPS` coefficients over
+/// the window whose frame `LOOKAHEAD - 1` is the earlier of the two.
+pub(crate) type TruePeakPhases = [[f32; TAPS]; OVERSAMPLING - 1];
+
+pub(crate) fn true_peak_phases() -> TruePeakPhases {
+    std::array::from_fn(|p| {
+        let offset = (p + 1) as f64 / OVERSAMPLING as f64;
+        let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
+            let x = k as f64 - (LOOKAHEAD - 1) as f64 - offset;
+            let sinc = if x == 0.0 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            };
+            let hann = 0.5 * (1.0 + (std::f64::consts::PI * x / LOOKAHEAD as f64).cos());
+            sinc * hann
+        });
+        // Unity gain at DC.
+        let sum: f64 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        taps.map(|t| t as f32)
+    })
+}
 /// The signal around a part that its measure reads (`LevelMeter::warm_up`,
 /// `LevelMeter::into_parts`).
 pub const LOOKAHEAD_FRAMES: u64 = LOOKAHEAD as u64;
 
 struct TruePeak {
     channels: usize,
-    /// Per phase between two samples, `TAPS` coefficients.
-    phases: [[f32; TAPS]; OVERSAMPLING - 1],
+    phases: TruePeakPhases,
     /// The frames whose interpolation still needs the ones after them,
     /// preceded by the window before them.
     pending: Vec<f32>,
@@ -163,23 +186,7 @@ struct TruePeak {
 
 impl TruePeak {
     fn new(channels: usize) -> Self {
-        let phases = std::array::from_fn(|p| {
-            let offset = (p + 1) as f64 / OVERSAMPLING as f64;
-            let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
-                let x = k as f64 - (LOOKAHEAD - 1) as f64 - offset;
-                let sinc = if x == 0.0 {
-                    1.0
-                } else {
-                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
-                };
-                let hann = 0.5 * (1.0 + (std::f64::consts::PI * x / LOOKAHEAD as f64).cos());
-                sinc * hann
-            });
-            // Unity gain at DC.
-            let sum: f64 = taps.iter().sum();
-            taps.iter_mut().for_each(|t| *t /= sum);
-            taps.map(|t| t as f32)
-        });
+        let phases = true_peak_phases();
         Self {
             channels,
             phases,

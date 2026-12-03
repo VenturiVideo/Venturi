@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vv_core::{
     AudioEffectKind, ChannelStrip, ClipId, ClipSource, EffectId, Equalizer, FrameIdx, Keyframed,
-    MediaId, MixerChannel, MultibandCompressor, NormalizeMode, Project, SetLevel, Timeline,
-    TimelineId, Vst3Effect,
+    Limiter, MediaId, MixerChannel, MultibandCompressor, NormalizeMode, Project, SetLevel,
+    Timeline, TimelineId, Vst3Effect,
 };
 
 use crate::blocks::{Run, SampleBlocks};
@@ -24,6 +24,7 @@ use crate::levels::{
     hash_channel, hash_inserts, input_clips, inputs_have_state, level_segments, stable_hash,
     timeline_key,
 };
+use crate::limiter::LimiterProcessor;
 use crate::spectrum::SpectrumTap;
 use crate::stretched::{StretchInput, StretchRequest};
 
@@ -268,6 +269,7 @@ pub enum Insert {
     /// of the track, held until the next one (the first also before it).
     ClipGains(Vec<(u64, f32)>),
     Compressor(MultibandCompressor),
+    Limiter(Limiter),
     Mono,
     Eq(Equalizer),
     Plugin(PluginInsert),
@@ -618,6 +620,11 @@ impl Insert {
                 channels,
             ))),
             Insert::Eq(params) => Some(Box::new(EqProcessor::new(params, sample_rate, channels))),
+            Insert::Limiter(params) => Some(Box::new(LimiterProcessor::new(
+                params,
+                sample_rate,
+                channels,
+            ))),
             Insert::Plugin(plugin) => plugin.handle.clone().filter(|_| plugins).map(|handle| {
                 Box::new(PluginEffect {
                     handle,
@@ -906,12 +913,18 @@ impl Frames for Rendered<'_> {
 /// same slot keeps playing with its last one. The channel, the position of
 /// the normalization in its chain and the clip of the track (0 for the
 /// whole master).
-pub type AnalysisSlot = (TimelineId, MixerChannel, usize, usize);
+pub type AnalysisSlot = (TimelineId, MixerChannel, usize, usize, NormalizeMode);
 
 pub(crate) fn hash_insert(insert: &Insert, h: &mut impl Hasher) {
     match insert {
         Insert::Off => 2u8.hash(h),
         Insert::Mono => 3u8.hash(h),
+        Insert::Limiter(params) => (
+            7u8,
+            params.ceiling_db.to_bits(),
+            params.release_ms.to_bits(),
+        )
+            .hash(h),
         Insert::Gain(gain) => (0u8, gain.to_bits()).hash(h),
         Insert::ClipGains(gains) => {
             5u8.hash(h);
@@ -930,6 +943,11 @@ pub(crate) fn hash_insert(insert: &Insert, h: &mut impl Hasher) {
                     band.makeup_db,
                 ];
                 fields.map(f32::to_bits).hash(h);
+            }
+            // Left out at 0 so the keys on disk of older projects hold.
+            let overall = [params.threshold_offset_db, params.output_db];
+            if overall != [0.0; 2] {
+                overall.map(f32::to_bits).hash(h);
             }
         }
         Insert::Plugin(plugin) => (6u8, plugin.content, plugin.handle.is_some()).hash(h),
@@ -1212,7 +1230,8 @@ fn collect_clips(
         .iter()
         .find(|(_, t)| std::ptr::eq(*t, timeline))
         .map(|(id, _)| id);
-    let slot = |channel, insert, clip| timeline_id.map(|id| (id, channel, insert, clip));
+    let slot =
+        |channel, insert, clip, mode| timeline_id.map(|id| (id, channel, insert, clip, mode));
     let inputs = input_clips(project, timeline, sample_rate, &mut |effect| {
         source.plugin_build(effect)
     });
@@ -1272,7 +1291,7 @@ fn collect_clips(
                 mix_end,
             );
             source.level(LevelAnalysis {
-                slot: slot(channel, inserts.len(), clip.map_or(0, |(i, _)| i)),
+                slot: slot(channel, inserts.len(), clip.map_or(0, |(i, _)| i), mode),
                 project,
                 timeline,
                 measured: Measured {
@@ -1351,7 +1370,7 @@ fn collect_clips(
                 mix_end,
             );
             source.level(LevelAnalysis {
-                slot: slot(MixerChannel::Master, inserts.len(), 0),
+                slot: slot(MixerChannel::Master, inserts.len(), 0, mode),
                 project,
                 timeline,
                 measured: Measured {
@@ -1431,10 +1450,18 @@ fn resolve_chain(
                 target_db,
                 mode,
                 set_level,
+                peak_ceiling_db,
             } => {
+                let ceiling = peak_ceiling_db.filter(|_| mode.is_loudness());
                 let mut gain = |clip: Option<(usize, ClipId)>| {
                     let reading = analyze(&inserts, clip, mode);
-                    normalize_gain(target_db, reading)
+                    let gain = normalize_gain(target_db, reading);
+                    let Some(ceiling) = ceiling else {
+                        return gain;
+                    };
+                    let reading = analyze(&inserts, clip, NormalizeMode::TruePeak);
+                    let limit = normalize_gain(ceiling, reading);
+                    gain.map(|gain| limit.map_or(gain, |limit| gain.min(limit)))
                 };
                 // The loudest peak of the clips is the peak of the track:
                 // measured in one go.
@@ -1464,6 +1491,7 @@ fn resolve_chain(
             }
             AudioEffectKind::MultibandCompressor(params) => Insert::Compressor(params.clone()),
             AudioEffectKind::Mono => Insert::Mono,
+            &AudioEffectKind::Limiter(params) => Insert::Limiter(params),
             AudioEffectKind::Equalizer(params) => Insert::Eq(params.clone()),
             AudioEffectKind::Vst3(_) => plugins
                 .get_mut(i)
@@ -2029,7 +2057,7 @@ fn apply_inserts(
                     frame.fill(average);
                 }
             }
-            Insert::Compressor(_) | Insert::Eq(_) | Insert::Plugin(_) => {
+            Insert::Compressor(_) | Insert::Eq(_) | Insert::Limiter(_) | Insert::Plugin(_) => {
                 let Some(Some(processor)) = processors.get_mut(index) else {
                     continue;
                 };
