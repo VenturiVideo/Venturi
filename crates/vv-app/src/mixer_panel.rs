@@ -11,8 +11,8 @@ use vv_audio::mixer::{BandMeter, MixMeters, StereoPeak, db_to_linear};
 use vv_core::{
     AddAudioEffect, AudioEffect, AudioEffectKind, ChannelStrip, CommandLabel, MixerChannel,
     MixerParam, MoveAudioEffect, NormalizeMode, PEAK_CEILING_DEFAULT, PEAK_CEILING_RANGE, Project,
-    RemoveAudioEffect, SetAudioEffect, SetLevel, SetMixerParam, SetTrackFlag, Timeline, TimelineId,
-    TrackFlag, TrackKind,
+    RemoveAudioEffect, SetAudioChain, SetAudioEffect, SetLevel, SetMixerParam, SetTrackFlag,
+    Timeline, TimelineId, TrackFlag, TrackKind,
 };
 
 use vv_core::Vst3Effect;
@@ -101,12 +101,30 @@ pub(crate) struct MixerPanelState {
     pub(crate) rescan_requested: bool,
     /// A plugin row was clicked; the app takes it and opens its editor.
     pub(crate) editor_requested: Option<(TimelineId, MixerChannel, usize)>,
+    save_chain_dialog: Option<SaveChainDialog>,
 }
 
-/// The user's own presets of each effect.
+/// "Save chain as preset…": the strip whose chain is saved, and the name
+/// being typed.
+struct SaveChainDialog {
+    timeline: TimelineId,
+    channel: MixerChannel,
+    name: String,
+}
+
+/// The user's own presets of each effect, and of whole chains.
 pub(crate) struct EffectPresets<'a> {
     pub(crate) compressor: &'a mut Vec<Preset<vv_core::MultibandCompressor>>,
     pub(crate) eq: &'a mut Vec<Preset<vv_core::Equalizer>>,
+    pub(crate) chain: &'a mut Vec<Preset<Vec<AudioEffect>>>,
+    pub(crate) default_master_chain: &'a mut Option<String>,
+}
+
+/// What the chain items of a strip's menus offer.
+#[derive(Clone, Copy)]
+struct ChainMenu<'a> {
+    presets: &'a [Preset<Vec<AudioEffect>>],
+    default_master: Option<&'a str>,
 }
 
 impl MixerPanelState {
@@ -123,6 +141,10 @@ impl MixerPanelState {
             return;
         };
         if (*tl, *open_channel) != (timeline, channel) {
+            return;
+        }
+        if edit.apply_chain.is_some() {
+            self.open_effect = None;
             return;
         }
         if let Some((from, to)) = edit.move_effect {
@@ -152,7 +174,7 @@ pub(crate) fn show_mixer(
     project: &Project,
     timeline_id: Option<TimelineId>,
     meters: Option<&MixMeters>,
-    presets: EffectPresets,
+    mut presets: EffectPresets,
     chain: &ChainView,
 ) -> Vec<BoxedCommand> {
     let mut commands: Vec<BoxedCommand> = Vec::new();
@@ -179,6 +201,10 @@ pub(crate) fn show_mixer(
                 .unwrap_or(0);
             let keys = vv_audio::plugin_keys_in(0, timeline);
             let mut edits: Vec<(StripEdit, MixerChannel)> = Vec::new();
+            let menu = ChainMenu {
+                presets: presets.chain,
+                default_master: presets.default_master_chain.as_deref(),
+            };
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (index, track) in timeline.tracks_of_kind(TrackKind::Audio) {
@@ -196,6 +222,7 @@ pub(crate) fn show_mixer(
                             level,
                             effect_slots,
                             chain,
+                            menu,
                         );
                         edits.push((edit, channel));
                     }
@@ -211,6 +238,7 @@ pub(crate) fn show_mixer(
                         level,
                         effect_slots,
                         chain,
+                        menu,
                     );
                     edits.push((edit, MixerChannel::Master));
                 });
@@ -221,9 +249,25 @@ pub(crate) fn show_mixer(
             state.rescan_requested |= edits.iter().any(|(edit, _)| edit.rescan);
             for (edit, channel) in edits {
                 state.follow_edit(&edit, timeline_id, channel);
+                if edit.ask_chain_name {
+                    state.save_chain_dialog = Some(SaveChainDialog {
+                        timeline: timeline_id,
+                        channel,
+                        name: String::new(),
+                    });
+                }
+                apply_chain_edit(
+                    &edit,
+                    timeline_id,
+                    timeline,
+                    channel,
+                    &mut presets,
+                    &mut commands,
+                );
                 commands.extend(edit.into_commands(timeline_id, channel));
             }
         });
+    save_chain_dialog(ctx, state, project, &mut presets);
     match timeline_id.and_then(|id| project.timelines.get(id).map(|t| (id, t))) {
         Some((id, timeline)) => {
             commands.extend(effect_window(ctx, state, id, timeline, meters, presets));
@@ -562,6 +606,13 @@ struct StripEdit {
     /// From, to (index afterwards).
     move_effect: Option<(usize, usize)>,
     set_effect: Option<(usize, AudioEffect)>,
+    /// Indices in the chain presets.
+    apply_chain: Option<usize>,
+    delete_chain: Option<usize>,
+    save_chain: Option<String>,
+    ask_chain_name: bool,
+    /// `Some(None)`: no default chain any more.
+    default_master_chain: Option<Option<String>>,
     open_settings: Option<usize>,
     open_editor: Option<usize>,
     rescan: bool,
@@ -629,6 +680,7 @@ fn strip(
     level: [f32; 2],
     effect_slots: usize,
     chain: &ChainView,
+    menu: ChainMenu,
 ) -> StripEdit {
     let mut edit = StripEdit::default();
     let frame = egui::Frame::group(ui.style())
@@ -645,6 +697,7 @@ fn strip(
                     &mix.effects,
                     effect_slots,
                     chain,
+                    menu,
                     &mut edit,
                 );
                 ui.add_space(6.0);
@@ -668,11 +721,174 @@ fn strip(
                     edit.gain_db = Some(field as f32);
                 }
                 ui.add_space(4.0);
-                ui.strong(label);
+                let name = ui
+                    .add(
+                        egui::Label::new(egui::RichText::new(label).strong())
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(t!("mixer.chain_hint"));
+                egui::Popup::context_menu(&name).show(|ui| {
+                    chain_menu(ui, channel, !mix.effects.is_empty(), menu, &mut edit);
+                });
             });
         });
     });
     edit
+}
+
+/// Plain items only, so they carry over to native menus.
+fn chain_menu(
+    ui: &mut egui::Ui,
+    channel: MixerChannel,
+    has_effects: bool,
+    menu: ChainMenu,
+    edit: &mut StripEdit,
+) {
+    let none = |ui: &mut egui::Ui| {
+        ui.add_enabled(false, egui::Button::new(t!("mixer.chain_none")));
+    };
+    ui.menu_button(t!("mixer.chain_apply"), |ui| {
+        if menu.presets.is_empty() {
+            none(ui);
+        }
+        for (index, preset) in menu.presets.iter().enumerate() {
+            if ui.button(&preset.name).clicked() {
+                edit.apply_chain = Some(index);
+            }
+        }
+    });
+    let save = ui.add_enabled(has_effects, egui::Button::new(t!("mixer.chain_save")));
+    if save.clicked() {
+        edit.ask_chain_name = true;
+    }
+    if channel == MixerChannel::Master {
+        ui.menu_button(t!("mixer.chain_default"), |ui| {
+            let unset = menu.default_master.is_none();
+            if ui
+                .add(egui::Button::new(t!("mixer.chain_default_none")).selected(unset))
+                .clicked()
+            {
+                edit.default_master_chain = Some(None);
+            }
+            for preset in menu.presets {
+                let chosen = menu.default_master == Some(preset.name.as_str());
+                if ui
+                    .add(egui::Button::new(&preset.name).selected(chosen))
+                    .clicked()
+                {
+                    edit.default_master_chain = Some(Some(preset.name.clone()));
+                }
+            }
+        });
+    }
+    ui.menu_button(t!("mixer.chain_delete"), |ui| {
+        if menu.presets.is_empty() {
+            none(ui);
+        }
+        for (index, preset) in menu.presets.iter().enumerate() {
+            if ui.button(&preset.name).clicked() {
+                edit.delete_chain = Some(index);
+            }
+        }
+    });
+}
+
+fn save_chain_dialog(
+    ctx: &egui::Context,
+    state: &mut MixerPanelState,
+    project: &Project,
+    presets: &mut EffectPresets,
+) {
+    let Some(dialog) = &mut state.save_chain_dialog else {
+        return;
+    };
+    let Some(timeline) = project.timelines.get(dialog.timeline) else {
+        state.save_chain_dialog = None;
+        return;
+    };
+    let mut done = false;
+    let mut save = false;
+    egui::Modal::new(egui::Id::new("save_chain_dialog")).show(ctx, |ui| {
+        ui.set_width(280.0);
+        ui.heading(t!("mixer.chain_save_title"));
+        ui.add_space(6.0);
+        ui.label(t!("mixer.preset_name"));
+        let field = ui.text_edit_singleline(&mut dialog.name);
+        if !field.has_focus() && dialog.name.is_empty() {
+            field.request_focus();
+        }
+        let name = dialog.name.trim();
+        if presets.chain.iter().any(|p| p.name == name) {
+            ui.weak(t!("mixer.preset_replaces"));
+        }
+        ui.add_space(6.0);
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            let confirm = ui.add_enabled(
+                !name.is_empty(),
+                egui::Button::new(t!("mixer.preset_save_confirm")),
+            );
+            save = (confirm.clicked() || entered) && !name.is_empty();
+            done = save
+                || ui.button(t!("common.cancel")).clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+    });
+    if save {
+        let edit = StripEdit {
+            save_chain: Some(dialog.name.trim().to_owned()),
+            ..StripEdit::default()
+        };
+        let mut commands = Vec::new();
+        apply_chain_edit(
+            &edit,
+            dialog.timeline,
+            timeline,
+            dialog.channel,
+            presets,
+            &mut commands,
+        );
+    }
+    if done {
+        state.save_chain_dialog = None;
+    }
+}
+
+/// The chain preset changes asked in a strip's menu: the presets edited
+/// here, the chain applied through a command.
+fn apply_chain_edit(
+    edit: &StripEdit,
+    timeline_id: TimelineId,
+    timeline: &Timeline,
+    channel: MixerChannel,
+    presets: &mut EffectPresets,
+    commands: &mut Vec<BoxedCommand>,
+) {
+    if let Some(preset) = edit.apply_chain.and_then(|i| presets.chain.get(i)) {
+        commands.push(Box::new(SetAudioChain::new(
+            timeline_id,
+            channel,
+            preset.params.clone(),
+        )));
+    }
+    if let Some(name) = &edit.save_chain {
+        let effects = match channel {
+            MixerChannel::Track(i) => timeline.tracks.get(i).map(|t| &t.mix.effects),
+            MixerChannel::Master => Some(&timeline.master.effects),
+        };
+        if let Some(effects) = effects {
+            crate::compressor_panel::save_preset(presets.chain, name, effects);
+        }
+    }
+    if let Some(index) = edit.delete_chain.filter(|&i| i < presets.chain.len()) {
+        let removed = presets.chain.remove(index);
+        if presets.default_master_chain.as_deref() == Some(removed.name.as_str()) {
+            *presets.default_master_chain = None;
+        }
+    }
+    if let Some(default) = &edit.default_master_chain {
+        presets.default_master_chain.clone_from(default);
+    }
 }
 
 /// Where an effect dragged from `from` ends up when dropped in the gap
@@ -734,6 +950,7 @@ fn effects(
     effects: &[AudioEffect],
     slots: usize,
     chain: &ChainView,
+    menu: ChainMenu,
     edit: &mut StripEdit,
 ) {
     let row = egui::vec2(STRIP_WIDTH, EFFECT_ROW_HEIGHT);
@@ -901,6 +1118,8 @@ fn effects(
                 edit.rescan = true;
             }
         });
+        ui.separator();
+        chain_menu(ui, channel, !effects.is_empty(), menu, edit);
     });
 }
 

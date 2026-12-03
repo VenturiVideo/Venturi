@@ -21,8 +21,8 @@ mixer.mute:
   it: "MUTO"
 
 mixer.add_effect:
-  en: "Add an effect"
-  it: "Aggiungi un effetto"
+  en: "Add an effect, or apply or save a whole chain"
+  it: "Aggiungi un effetto, oppure applica o salva una catena intera"
 
 mixer.effect_normalize:
   en: "Normalize"
@@ -254,6 +254,38 @@ mixer.limiter_reduction:
 mixer.limiter_hint:
   en: "Keeps the true peak under the ceiling: it looks 1.5 ms ahead and turns each peak down smoothly instead of clipping it. After a loudness normalization, it lets the target be reached."
   it: "Tiene il true peak sotto il tetto: guarda avanti di 1,5 ms e abbassa ogni picco in modo graduale invece di tagliarlo. Messo dopo una normalizzazione loudness, permette di raggiungere il target."
+
+mixer.chain_hint:
+  en: "Right click: effect chain presets"
+  it: "Tasto destro: preset di catene di effetti"
+
+mixer.chain_apply:
+  en: "Apply chain"
+  it: "Applica catena"
+
+mixer.chain_none:
+  en: "(none saved)"
+  it: "(nessuna salvata)"
+
+mixer.chain_save:
+  en: "Save chain as preset…"
+  it: "Salva catena come preset…"
+
+mixer.chain_save_title:
+  en: "Save effect chain"
+  it: "Salva catena di effetti"
+
+mixer.chain_delete:
+  en: "Delete chain preset"
+  it: "Elimina preset di catena"
+
+mixer.chain_default:
+  en: "Default chain for new timelines"
+  it: "Catena predefinita per le nuove timeline"
+
+mixer.chain_default_none:
+  en: "None"
+  it: "Nessuna"
 
 mixer.effect_eq:
   en: "Equalizer"

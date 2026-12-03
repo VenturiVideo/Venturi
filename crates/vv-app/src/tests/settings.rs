@@ -242,6 +242,13 @@ fn effect_presets_are_saved_and_a_broken_one_is_dropped_alone() {
         name: "Mine".into(),
         params: eq,
     }];
+    settings.chain_presets = vec![Preset {
+        name: "Voice".into(),
+        params: vec![vv_core::AudioEffect::new(
+            vv_core::AudioEffectKind::Limiter(vv_core::Limiter::DEFAULT),
+        )],
+    }];
+    settings.default_master_chain = Some("Voice".into());
     settings.kinetic_scroll = false;
     settings.input_device = Some("USB Microphone".into());
     settings.recording_format = Some(vv_media::audio_file::AudioFileFormat::Flac);
@@ -264,6 +271,16 @@ fn effect_presets_are_saved_and_a_broken_one_is_dropped_alone() {
     assert_eq!(loaded.compressor_presets, settings.compressor_presets);
     assert_eq!(loaded.eq_presets, settings.eq_presets);
     assert!(!loaded.kinetic_scroll, "the rest of the file still reads");
+}
+
+#[test]
+fn a_default_chain_that_is_no_longer_a_preset_is_forgotten() {
+    let dir = TempDir::new("vv-settings-default-chain");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.default_master_chain = Some("Gone".into());
+    settings.save(&path).unwrap();
+    assert_eq!(Settings::load(&path).default_master_chain, None);
 }
 
 #[test]

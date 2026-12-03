@@ -1479,7 +1479,7 @@ impl VenturiApp {
             resolution,
             tracks,
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         };
         let mut add = vv_core::AddEntities::new(vv_core::CommandLabel::NewTimeline);
         let (id, _) = add.timeline(&mut self.session.project, timeline, None);
@@ -1506,8 +1506,30 @@ impl VenturiApp {
             resolution,
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         })
+    }
+
+    /// The master of a new timeline: the default chain preset, if any.
+    fn default_master_strip(&self) -> vv_core::ChannelStrip {
+        let effects = self
+            .settings
+            .default_master_chain
+            .as_deref()
+            .and_then(|name| self.settings.chain_presets.iter().find(|p| p.name == name))
+            .map(|preset| {
+                preset
+                    .params
+                    .iter()
+                    .cloned()
+                    .map(vv_core::AudioEffect::with_fresh_ids)
+                    .collect()
+            })
+            .unwrap_or_default();
+        vv_core::ChannelStrip {
+            effects,
+            ..Default::default()
+        }
     }
 
     /// Opens a timeline as the top level one: the breadcrumb of the compound
@@ -4694,6 +4716,8 @@ impl VenturiApp {
             let presets_before = (
                 self.settings.compressor_presets.clone(),
                 self.settings.eq_presets.clone(),
+                self.settings.chain_presets.clone(),
+                self.settings.default_master_chain.clone(),
             );
             let installed = vv_plugin::installed();
             pending_effects.extend(mixer_panel::show_mixer(
@@ -4706,6 +4730,8 @@ impl VenturiApp {
                 mixer_panel::EffectPresets {
                     compressor: &mut self.settings.compressor_presets,
                     eq: &mut self.settings.eq_presets,
+                    chain: &mut self.settings.chain_presets,
+                    default_master_chain: &mut self.settings.default_master_chain,
                 },
                 &mixer_panel::ChainView {
                     installed: &installed,
@@ -4739,8 +4765,19 @@ impl VenturiApp {
                 self.start_plugin_scan(ui.ctx(), true);
             }
             // Saved at once: a preset must not wait for the periodic save.
-            if (&self.settings.compressor_presets, &self.settings.eq_presets)
-                != (&presets_before.0, &presets_before.1)
+            let presets_after = (
+                &self.settings.compressor_presets,
+                &self.settings.eq_presets,
+                &self.settings.chain_presets,
+                &self.settings.default_master_chain,
+            );
+            if presets_after
+                != (
+                    &presets_before.0,
+                    &presets_before.1,
+                    &presets_before.2,
+                    &presets_before.3,
+                )
             {
                 self.persist_settings();
             }

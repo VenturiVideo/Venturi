@@ -38,6 +38,7 @@ pub enum CommandLabel {
     MoveAudioEffect,
     EditAudioEffect,
     ToggleAudioEffect,
+    ApplyAudioChain,
     ToggleClipsDisabled,
     InsertClips,
     PasteClips,
@@ -597,6 +598,51 @@ impl Command for RemoveAudioEffect {
         ) {
             let index = self.index.min(strip.effects.len());
             strip.effects.insert(index, effect);
+        }
+    }
+}
+
+/// Replaces the whole effect chain of a strip.
+#[derive(Debug)]
+pub struct SetAudioChain {
+    pub timeline: TimelineId,
+    pub channel: MixerChannel,
+    pub effects: Vec<AudioEffect>,
+    old: Option<Vec<AudioEffect>>,
+}
+
+impl SetAudioChain {
+    /// Plugins get fresh ids: the chain can come from another strip.
+    pub fn new(timeline: TimelineId, channel: MixerChannel, effects: Vec<AudioEffect>) -> Self {
+        Self {
+            timeline,
+            channel,
+            effects: effects
+                .into_iter()
+                .map(AudioEffect::with_fresh_ids)
+                .collect(),
+            old: None,
+        }
+    }
+}
+
+impl Command for SetAudioChain {
+    fn label(&self) -> CommandLabel {
+        CommandLabel::ApplyAudioChain
+    }
+
+    fn apply(&mut self, project: &mut Project) {
+        if let Some(strip) = channel_strip(project, self.timeline, self.channel) {
+            self.old = Some(std::mem::replace(&mut strip.effects, self.effects.clone()));
+        }
+    }
+
+    fn undo(&self, project: &mut Project) {
+        if let (Some(old), Some(strip)) = (
+            self.old.clone(),
+            channel_strip(project, self.timeline, self.channel),
+        ) {
+            strip.effects = old;
         }
     }
 }

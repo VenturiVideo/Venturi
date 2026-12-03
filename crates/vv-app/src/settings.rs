@@ -648,6 +648,10 @@ pub struct Settings {
     /// Saved by the user, in the order they were first saved.
     pub compressor_presets: Vec<Preset<vv_core::MultibandCompressor>>,
     pub eq_presets: Vec<Preset<vv_core::Equalizer>>,
+    /// Whole effect chains of a mixer strip.
+    pub chain_presets: Vec<Preset<Vec<vv_core::AudioEffect>>>,
+    /// Of `chain_presets`, by name: the master chain of every new timeline.
+    pub default_master_chain: Option<String>,
     /// The last VST3 scan; `None` until one has run, `Some` empty when it
     /// found none.
     pub vst3_plugins: Option<Vec<vv_plugin::PluginInfo>>,
@@ -728,6 +732,8 @@ impl Default for Settings {
             panels: PanelLayout::default(),
             compressor_presets: Vec::new(),
             eq_presets: Vec::new(),
+            chain_presets: Vec::new(),
+            default_master_chain: None,
             vst3_plugins: None,
             vst3_blocklist: Vec::new(),
             input_device: None,
@@ -802,6 +808,10 @@ struct SettingsFile {
     compressor_presets: Vec<serde_json::Value>,
     #[serde(default)]
     eq_presets: Vec<serde_json::Value>,
+    #[serde(default)]
+    chain_presets: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_master_chain: Option<String>,
     #[serde(default)]
     vst3_plugins: Vec<serde_json::Value>,
     #[serde(default)]
@@ -1003,6 +1013,10 @@ impl Settings {
         settings.recording_dir = file.recording_dir;
         settings.compressor_presets = readable_entries(file.compressor_presets);
         settings.eq_presets = readable_entries(file.eq_presets);
+        settings.chain_presets = readable_entries(file.chain_presets);
+        settings.default_master_chain = file
+            .default_master_chain
+            .filter(|name| settings.chain_presets.iter().any(|p| &p.name == name));
         let scanned = file.vst3_scanned.unwrap_or(!file.vst3_plugins.is_empty());
         let plugins = readable_entries(file.vst3_plugins);
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
@@ -1124,6 +1138,8 @@ impl Settings {
             },
             compressor_presets: entry_values(&self.compressor_presets),
             eq_presets: entry_values(&self.eq_presets),
+            chain_presets: entry_values(&self.chain_presets),
+            default_master_chain: self.default_master_chain.clone(),
             vst3_plugins: entry_values(self.vst3_plugins.as_deref().unwrap_or_default()),
             vst3_scanned: Some(self.vst3_plugins.is_some()),
             vst3_blocklist: entry_values(&self.vst3_blocklist),

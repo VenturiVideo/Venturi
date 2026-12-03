@@ -326,3 +326,39 @@ fn the_processing_precision_is_an_undoable_step() {
     history.redo(&mut project);
     assert_eq!(project.precision, ProcessingPrecision::Standard);
 }
+
+#[test]
+fn applying_a_chain_replaces_the_strip_effects_with_fresh_plugin_ids_and_undoes() {
+    let (mut project, tl) = project();
+    project.timelines[tl].master.effects = vec![AudioEffect::new(crate::AudioEffectKind::Mono)];
+    let plugin = AudioEffect::new(crate::AudioEffectKind::Vst3(crate::Vst3Effect {
+        id: crate::EffectId(7),
+        class_id: "00".repeat(16),
+        name: "Fake".into(),
+        vendor: String::new(),
+        version: String::new(),
+        component_state: Default::default(),
+        controller_state: Default::default(),
+    }));
+    let chain = vec![
+        AudioEffect::new(crate::AudioEffectKind::Limiter(crate::Limiter::DEFAULT)),
+        plugin,
+    ];
+    let mut history = History::default();
+
+    history.do_command(
+        &mut project,
+        Box::new(SetAudioChain::new(tl, MixerChannel::Master, chain.clone())),
+    );
+    let effects = &project.timelines[tl].master.effects;
+    assert_eq!(effects[0], chain[0]);
+    let crate::AudioEffectKind::Vst3(applied) = &effects[1].kind else {
+        panic!("{effects:?}");
+    };
+    assert_ne!(applied.id, crate::EffectId(7));
+    history.undo(&mut project);
+    assert_eq!(
+        project.timelines[tl].master.effects,
+        [AudioEffect::new(crate::AudioEffectKind::Mono)]
+    );
+}
