@@ -1460,9 +1460,10 @@ fn resolve_chain(
                         return gain;
                     };
                     let reading = analyze(&inserts, clip, NormalizeMode::TruePeak);
-                    // Unity until the peak is known: never past the ceiling meanwhile.
+                    // No boost until the peak is known: never past the ceiling
+                    // meanwhile, alone or as the shared gain of a track.
                     if matches!(reading, LevelReading::Pending(None)) {
-                        return None;
+                        return gain.map(|gain| gain.min(1.0));
                     }
                     let limit = normalize_gain(ceiling, reading);
                     gain.map(|gain| limit.map_or(gain, |limit| gain.min(limit)))
