@@ -1487,6 +1487,37 @@ fn active_video_clip_at_prefers_the_topmost_video_track() {
 }
 
 #[test]
+fn moving_a_video_track_changes_layer_order_and_keeps_clip_selection() {
+    let mut app = VenturiApp::default();
+    let bottom = make_timeline_with_clip(&mut app, 0, 0, 30);
+    let timeline = app.timeline_id.unwrap();
+    app.session.history.do_command(
+        &mut app.session.project,
+        Box::new(vv_core::AddTrack::new(timeline, TrackKind::Video)),
+    );
+    let top = make_timeline_with_clip(&mut app, 2, 10, 10);
+    app.timeline_state.set_single_selection(Some((2, top)));
+    let before = app.session.history.position();
+
+    app.move_timeline_track(MoveTrack {
+        timeline,
+        from: 2,
+        to: 0,
+    });
+    assert_eq!(app.session.history.position(), before + 1);
+    assert_eq!(app.active_video_clip_at(15), Some((2, bottom)));
+    assert_eq!(app.timeline_state.selected, BTreeSet::from([(0, top)]));
+
+    app.undo();
+    assert_eq!(app.active_video_clip_at(15), Some((2, top)));
+    assert_eq!(app.timeline_state.selected, BTreeSet::from([(2, top)]));
+
+    app.redo();
+    assert_eq!(app.active_video_clip_at(15), Some((2, bottom)));
+    assert_eq!(app.timeline_state.selected, BTreeSet::from([(0, top)]));
+}
+
+#[test]
 fn ripple_delete_selected_shifts_other_tracks_and_selects_clip_under_playhead() {
     let mut app = VenturiApp::default();
     let video_a = make_timeline_with_clip(&mut app, 0, 0, 10);

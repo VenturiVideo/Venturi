@@ -12,6 +12,10 @@ history.remove_track:
   en: "Remove track"
   it: "Rimuovi track"
 
+history.move_track:
+  en: "Move track"
+  it: "Sposta track"
+
 history.mute_track:
   en: "Mute track"
   it: "Muto track"
