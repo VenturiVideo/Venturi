@@ -21,6 +21,47 @@ fn export_sizes_above_the_old_fixed_caps_are_limited_by_the_device() {
 }
 
 #[test]
+#[ignore = "requires H.264 Vulkan encoding and Vulkan validation"]
+fn cancelling_vulkan_export_drains_pending_packets() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use vv_media::{VideoCodec, VideoSettings};
+
+    const FRAMES: FrameIdx = 90;
+    let dir = TempDir::new("vv-vulkan-cancel");
+    let mut timeline = timeline_with(vec![Track {
+        clips: vec![solid_color_clip(1, 0, FRAMES, red())],
+        ..Track::new(TrackKind::Video)
+    }]);
+    timeline.resolution = (1280, 720);
+    let (project, id) = project_with(timeline);
+    let mut settings = ExportSettings::new(dir.join("cancelled.mp4"));
+    settings.video = VideoSettings::for_codec(VideoCodec::Vulkan);
+    settings.audio = None;
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if progress.lock().unwrap().current_frame >= 3 {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let result = export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel);
+        finished.store(true, Ordering::Release);
+        result
+    });
+    assert_eq!(outcome, Err(ExportError::Cancelled));
+    let progress = progress.into_inner().unwrap();
+    assert!((3..FRAMES).contains(&progress.current_frame));
+    assert!(!progress.done);
+}
+
+#[test]
 fn custom_export_stretches_high_precision_color_without_an_extra_quantization() {
     let compositor =
         vv_render::Compositor::new_headless_with_precision(vv_core::ProcessingPrecision::High);

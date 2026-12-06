@@ -627,6 +627,7 @@ fn open_video_encoder(
 unsafe fn attach_vulkan_frames(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
 ) -> Result<(), crate::MediaError> {
+    use ash::vk::ImageUsageFlags;
     use ffmpeg::ffi;
     let check = |ret: i32| {
         if ret < 0 {
@@ -659,7 +660,6 @@ unsafe fn attach_vulkan_frames(
         frames_ctx.width = (*ctx).width;
         frames_ctx.height = (*ctx).height;
         // Extra image usages can exclude NV12 from the H.264 encode profile.
-        use ash::vk::ImageUsageFlags;
         let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
         vulkan.usage =
             (ImageUsageFlags::TRANSFER_DST | ImageUsageFlags::VIDEO_ENCODE_SRC_KHR).as_raw() as _;
