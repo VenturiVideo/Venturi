@@ -16,8 +16,10 @@ use vv_audio::mixer::{PROJECT_SAMPLE_RATE, timeline_frame_to_sample};
 use crate::audio_render::{LevelCache, render_offline};
 
 use crate::frame_provider::{
-    FrameProvider, GpuCompounds, OwnedLayer, media_source_frame, stack_layers, track_layers_at,
+    FrameProvider, GpuCompounds, OwnedLayer, VideoFrame, media_source_frame, stack_layers,
+    track_layers_at,
 };
+use vv_render::video_interop::FrameImporter;
 
 pub(crate) const PROJECT_CHANNELS: u16 = 2;
 const RENDER_AHEAD_FRAMES: usize = 8;
@@ -44,6 +46,10 @@ pub struct ExportSettings {
     pub audio: Option<vv_media::AudioSettings>,
     /// GPU decoders to try, in order; empty decodes on the CPU.
     pub hw_decode: Vec<vv_media::HwDevice>,
+    /// With a Vulkan decoder in `hw_decode`, compose on its device so its
+    /// frames never go through system memory (#124). Falls back by itself
+    /// where the device does not allow it.
+    pub zero_copy: bool,
 }
 
 impl ExportSettings {
@@ -59,6 +65,7 @@ impl ExportSettings {
             video: vv_media::VideoSettings::default(),
             audio: Some(vv_media::AudioSettings::default()),
             hw_decode: Vec::new(),
+            zero_copy: true,
         }
     }
 
@@ -225,15 +232,18 @@ struct ActiveClipDecoder {
     decoder: vv_media::Decoder,
     /// A conformed clip asks for the same source frame on consecutive
     /// timeline frames, and the decoder does not go back.
-    last: Option<(FrameIdx, Arc<vv_media::FrameYuv420>)>,
+    last: Option<(FrameIdx, VideoFrame)>,
 }
 
 impl ActiveClipDecoder {
+    /// With `importer`, Vulkan frames are copied on the GPU into its
+    /// textures instead of downloaded.
     fn open_for(
         path: &Path,
         target_source_frame: FrameIdx,
         is_image: bool,
         hw: &[vv_media::HwDevice],
+        importer: Option<&FrameImporter>,
     ) -> Result<Self, ExportError> {
         // `Decoder::open` on an image would hit EOF after the first frame.
         let mut decoder = if is_image {
@@ -242,13 +252,14 @@ impl ActiveClipDecoder {
             vv_media::Decoder::open_with(path, hw, vv_media::HwPriority::Normal)
         }
         .map_err(ExportError::failed)?;
+        decoder.set_keep_on_gpu(importer.is_some());
         let secs = target_source_frame as f64 / decoder.fps().as_f64().max(1e-9);
         decoder.seek_to_time(secs).map_err(ExportError::failed)?;
         let mut me = Self {
             decoder,
             last: None,
         };
-        me.advance_to(target_source_frame)?;
+        me.advance_to(target_source_frame, importer)?;
         Ok(me)
     }
 
@@ -257,15 +268,25 @@ impl ActiveClipDecoder {
     fn advance_to(
         &mut self,
         target: FrameIdx,
-    ) -> Result<Option<Arc<vv_media::FrameYuv420>>, ExportError> {
+        importer: Option<&FrameImporter>,
+    ) -> Result<Option<VideoFrame>, ExportError> {
         if let Some((idx, frame)) = &self.last
             && *idx >= target
         {
             return Ok(Some(frame.clone()));
         }
         loop {
-            match self.decoder.next_frame().map_err(ExportError::failed)? {
+            match self.decoder.next_any_frame().map_err(ExportError::failed)? {
                 Some((idx, frame)) if idx >= target => {
+                    let frame = match (frame, importer) {
+                        (vv_media::DecodedFrame::Cpu(frame), _) => VideoFrame::Cpu(frame),
+                        (vv_media::DecodedFrame::Gpu(frame), Some(importer)) => {
+                            VideoFrame::Gpu(Arc::new(import(importer, &frame)?))
+                        }
+                        (vv_media::DecodedFrame::Gpu(_), None) => {
+                            unreachable!("GPU frames only with an importer")
+                        }
+                    };
                     self.last = Some((idx, frame.clone()));
                     return Ok(Some(frame));
                 }
@@ -274,6 +295,98 @@ impl ActiveClipDecoder {
             }
         }
     }
+}
+
+fn import(
+    importer: &FrameImporter,
+    frame: &vv_media::HwFrame,
+) -> Result<vv_render::GpuYuvFrame, ExportError> {
+    let mut lock = frame
+        .lock_vulkan()
+        .ok_or_else(|| ExportError::failed("decoded frame is not a single Vulkan image"))?;
+    let state = lock.state();
+    let image = vv_render::video_interop::ExternalImage {
+        image: state.image,
+        layout: state.layout,
+        access: state.access,
+        queue_family: state.queue_family,
+        semaphore: state.semaphore,
+        semaphore_value: state.semaphore_value,
+    };
+    // SAFETY: an 8-bit NV12 image of the importer's device (the decoder was
+    // opened on it), locked with its state; FFmpeg reuses it only after
+    // the semaphore value the copy signals.
+    Ok(unsafe {
+        importer.import(
+            image,
+            frame.width,
+            frame.height,
+            frame.matrix,
+            frame.full_range,
+        )
+    })
+}
+
+/// The compositor on a device the Vulkan decoder of `hw` shares, and `hw`
+/// with that decoder pointed at it. `None` to export as before.
+fn zero_copy_setup(
+    hw: &[vv_media::HwDevice],
+    precision: vv_core::ProcessingPrecision,
+) -> Option<(
+    vv_render::Compositor,
+    FrameImporter,
+    Vec<vv_media::HwDevice>,
+)> {
+    let position = hw
+        .iter()
+        .position(|d| matches!(d, vv_media::HwDevice::Vulkan(_)))?;
+    let vv_media::HwDevice::Vulkan(adapter_name) = &hw[position] else {
+        unreachable!()
+    };
+    let video = vv_render::video_interop::open(adapter_name.as_deref())?;
+    let importer = FrameImporter::new(&video);
+    let vv_render::video_interop::VideoDevice {
+        adapter,
+        device,
+        queue,
+        handles,
+    } = video;
+    let external = vv_media::ExternalVulkanDevice {
+        get_instance_proc_addr: handles.get_instance_proc_addr,
+        instance: handles.instance,
+        physical_device: handles.physical_device,
+        device: handles.device,
+        instance_extensions: handles.instance_extensions,
+        device_extensions: handles.device_extensions,
+        features: handles.features.as_ptr(),
+        graphics_family: handles.graphics_family,
+        decode_family: handles.decode_family,
+        encode_family: handles.encode_family,
+        lock_queue: {
+            let locks = importer.queue_locks.clone();
+            Box::new(move |family, index| locks.lock(family, index))
+        },
+        unlock_queue: {
+            let locks = importer.queue_locks.clone();
+            Box::new(move |family, index| locks.unlock(family, index))
+        },
+        keepalive: Box::new(handles.features),
+    };
+    // SAFETY: handles of `device`, which the compositor keeps alive past
+    // the decoders (see `export_timeline`); vv-render submits to its queue
+    // under the same lock as FFmpeg.
+    let shared = match unsafe { vv_media::wrap_vulkan_device(external) } {
+        Ok(shared) => shared,
+        Err(e) => {
+            eprintln!("zero-copy decode unavailable: {e}");
+            return None;
+        }
+    };
+    let compositor =
+        vv_render::Compositor::new(&adapter, Arc::new(device), Arc::new(queue), precision);
+    let mut hw = hw.to_vec();
+    hw[position] = shared;
+    Some((compositor, importer, hw))
 }
 
 /// Decoders kept open from one frame to the next, reopened only when the
@@ -290,6 +403,7 @@ struct StreamingFrameProvider {
     used: Vec<Option<vv_media::HwDevice>>,
     /// HW frames downloaded since the last `take_transfer_time`.
     transfer_time: std::time::Duration,
+    importer: Option<FrameImporter>,
 }
 
 impl StreamingFrameProvider {
@@ -313,6 +427,19 @@ impl FrameProvider for StreamingFrameProvider {
         clip: &Clip,
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<vv_media::FrameYuv420>>, ExportError> {
+        match self.video_frame_for(project, clip, timeline_frame)? {
+            Some(VideoFrame::Cpu(frame)) => Ok(Some(frame)),
+            Some(VideoFrame::Gpu(_)) => Err(ExportError::failed("frame left on the GPU")),
+            None => Ok(None),
+        }
+    }
+
+    fn video_frame_for(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<VideoFrame>, ExportError> {
         self.touched.insert(clip.id);
         let Some((media_id, source_frame)) = media_source_frame(clip, timeline_frame) else {
             self.active.remove(&clip.id);
@@ -344,9 +471,10 @@ impl FrameProvider for StreamingFrameProvider {
                 source_frame,
                 is_image,
                 &self.hw,
+                self.importer.as_ref(),
             )?),
         };
-        let frame = decoder.advance_to(source_frame)?;
+        let frame = decoder.advance_to(source_frame, self.importer.as_ref())?;
         self.transfer_time += decoder.decoder.transfer_time().saturating_sub(transferred);
         let device = decoder.decoder.hw_device();
         if !is_image && !self.used.iter().any(|used| used.as_ref() == device) {
@@ -420,8 +548,21 @@ pub fn export_timeline(
     let has_audio_track = audio_settings.is_some();
 
     let (out_w, out_h) = settings.output_size(timeline.resolution);
-    // Compound decode and composition must share the same GPU device.
-    let compositor = vv_render::Compositor::new_headless_with_precision(project.precision);
+    // Compound decode and composition must share the same GPU device. The
+    // decoders, which may use the compositor's VkDevice (`hw`), end with
+    // their thread, before it.
+    let (compositor, importer, hw) = settings
+        .zero_copy
+        .then(|| zero_copy_setup(&settings.hw_decode, project.precision))
+        .flatten()
+        .map_or_else(
+            || {
+                let compositor =
+                    vv_render::Compositor::new_headless_with_precision(project.precision);
+                (compositor, None, settings.hw_decode.clone())
+            },
+            |(compositor, importer, hw)| (compositor, Some(importer), hw),
+        );
     let texture_limit = compositor.device().limits().max_texture_dimension_2d;
     if !settings.valid_render_size(timeline.resolution, texture_limit) {
         return Err(ExportError::failed(format!(
@@ -476,7 +617,8 @@ pub fn export_timeline(
         let decode_range = range.clone();
         scope.spawn(move || {
             let mut provider = StreamingFrameProvider {
-                hw: settings.hw_decode.clone(),
+                hw,
+                importer,
                 ..Default::default()
             };
             for frame in decode_range {

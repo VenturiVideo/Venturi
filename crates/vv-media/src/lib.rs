@@ -18,9 +18,12 @@ pub use audio::{
     decode_audio_streams_tracked, decode_audio_track,
 };
 pub use cache::{Served, SharedFrameCache, WantedRange};
-pub use decode::{Chroma, ColorMatrix, Decoder, FrameYuv420, yuv420_frame_bytes};
+pub use decode::{Chroma, ColorMatrix, DecodedFrame, Decoder, FrameYuv420, yuv420_frame_bytes};
 pub use encode::{AudioCodec, AudioSettings, Encoder, VideoCodec, VideoSettings};
-pub use hw::{HwDevice, HwPriority};
+pub use hw::{
+    ExternalVulkanDevice, HwDevice, HwFrame, HwPriority, SharedVulkanDevice, VulkanImageLock,
+    VulkanImageState, wrap_vulkan_device,
+};
 pub use probe::{
     AUDIO_EXTENSIONS, AUDIO_ONLY_FPS, AudioStreamInfo, IMAGE_EXTENSIONS, IMAGE_FPS,
     VIDEO_EXTENSIONS, audio_streams, content_fingerprint, is_image_path, is_media_path, probe,

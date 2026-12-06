@@ -29,6 +29,14 @@ pub enum Chroma {
     Interleaved(Vec<u8>),
 }
 
+/// A frame as the decoder hands it out: on the GPU only with
+/// `Decoder::set_keep_on_gpu`.
+#[derive(Clone)]
+pub enum DecodedFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(Arc<crate::hw::HwFrame>),
+}
+
 /// 8-bit YUV 4:2:0 frame, dense planes (no row padding).
 #[derive(Clone)]
 pub struct FrameYuv420 {
@@ -166,8 +174,9 @@ pub struct Decoder {
     /// Last emitted frame, repeated to fill those holes. Shared, not
     /// copied: a still stretch of a screen capture costs one frame however
     /// many CFR slots it spans.
-    held: Option<Arc<FrameYuv420>>,
+    held: Option<DecodedFrame>,
     hw: Option<crate::hw::HwState>,
+    keep_on_gpu: bool,
     _hw_lease: Option<crate::hw::Lease>,
     transfer_time: Duration,
     /// Keyframe last read with no seek since: the next one measures a GOP.
@@ -255,6 +264,7 @@ impl Decoder {
             emit_idx: None,
             held: None,
             hw,
+            keep_on_gpu: false,
             _hw_lease: lease,
             transfer_time: Duration::ZERO,
             last_keyframe_read: None,
@@ -502,17 +512,37 @@ impl Decoder {
         (secs * self.fps.as_f64()).round() as FrameIdx
     }
 
+    /// 8-bit Vulkan frames come out of `next_any_frame` as they are,
+    /// without the download to system memory. Not with `set_max_size`:
+    /// scaling them takes the CPU.
+    pub fn set_keep_on_gpu(&mut self, keep: bool) {
+        self.keep_on_gpu = keep;
+    }
+
     /// Decodes the next available video frame in presentation order.
     /// `Ok(None)` at the end of the stream.
     pub fn next_frame(
         &mut self,
     ) -> Result<Option<(FrameIdx, Arc<FrameYuv420>)>, crate::MediaError> {
+        match self.next_any_frame()? {
+            Some((idx, DecodedFrame::Cpu(frame))) => Ok(Some((idx, frame))),
+            Some((idx, DecodedFrame::Gpu(frame))) => {
+                Ok(Some((idx, self.convert(&mut frame.reference())?)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Like `next_frame`, on the GPU with `set_keep_on_gpu`.
+    pub fn next_any_frame(
+        &mut self,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
         if let Some(frame) = self.still_image.clone() {
             // "Advances" by a synthetic frame, always the same image — see the
             // docs of `still_image`/`synthetic_idx`.
             let idx = self.synthetic_idx;
             self.synthetic_idx += 1;
-            return Ok(Some((idx, frame)));
+            return Ok(Some((idx, DecodedFrame::Cpu(frame))));
         }
         self.skip_some(usize::MAX)?;
         loop {
@@ -525,7 +555,7 @@ impl Decoder {
             let emit = *self.emit_idx.get_or_insert(decoded_idx);
             if decoded_idx == emit {
                 let (_, mut raw) = self.pending.take().unwrap();
-                let frame = self.convert(&mut raw)?;
+                let frame = self.convert_any(&mut raw)?;
                 self.emit_idx = Some(emit + 1);
                 self.held = Some(frame.clone());
                 return Ok(Some((emit, frame)));
@@ -698,6 +728,20 @@ impl Decoder {
     /// decoded at `open_image`.
     pub fn set_max_size(&mut self, max: Option<(u32, u32)>) {
         self.max_size = max;
+    }
+
+    fn convert_any(
+        &mut self,
+        decoded: &mut ffmpeg::frame::Video,
+    ) -> Result<DecodedFrame, crate::MediaError> {
+        if self.keep_on_gpu && self.max_size.is_none() && crate::hw::is_single_nv12_vulkan(decoded)
+        {
+            let matrix = guess_matrix(decoded.color_space(), decoded.height());
+            let full_range = decoded.color_range() == color::Range::JPEG;
+            let frame = crate::hw::HwFrame::new(decoded, matrix, full_range);
+            return Ok(DecodedFrame::Gpu(Arc::new(frame)));
+        }
+        Ok(DecodedFrame::Cpu(self.convert(decoded)?))
     }
 
     fn convert(

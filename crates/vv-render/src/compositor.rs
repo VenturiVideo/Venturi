@@ -140,6 +140,13 @@ pub enum LayerContent<'a> {
         /// reduced-resolution proxy.
         source_size: (u32, u32),
     },
+    /// A decoded frame already on the GPU (`video_interop`): drawn like
+    /// `Video`, without uploading its planes.
+    GpuVideo {
+        frame: &'a crate::video_interop::GpuYuvFrame,
+        /// As in `Video`.
+        source_size: (u32, u32),
+    },
     /// A frame already composed and resident on the GPU: the nested timeline of
     /// a compound clip, which becomes a layer again in the outer timeline without
     /// going through the CPU. Premultiplied RGBA — see `Fill::Rgba`.
@@ -1332,7 +1339,7 @@ impl Compositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [work]);
 
         // Waits for the composition first, so the readback time is the copy alone.
@@ -1346,7 +1353,7 @@ impl Compositor {
                 label: Some("vv-render i420 readback encoder"),
             });
         encoder.copy_buffer_to_buffer(storage, 0, readback, 0, buffer_size);
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         let frame = self.map_read(readback, |data| data[..len].to_vec());
         add_copy_time(start);
         frame
@@ -1398,7 +1405,7 @@ impl Compositor {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
 
         self.map_read(&output_buffer, |data| {
             let mut out = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
@@ -1529,7 +1536,7 @@ impl Compositor {
             wgpu::LoadOp::Load,
             Some((&bind_group, &self.work.matte)),
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [matte_texture]);
         PooledTexture {
             texture: Some(out),
@@ -1579,7 +1586,7 @@ impl Compositor {
             wgpu::LoadOp::Clear(TRANSPARENT),
             Some((&bind_group, &self.resolve_pipeline)),
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         // A copy stays in the pool: the next frame of the same size draws
         // over it, after the GPU has finished with this one (same queue).
         give_back(&mut self.pool.lock().unwrap().outputs, [output.clone()]);
@@ -1648,7 +1655,7 @@ impl Compositor {
     }
 
     fn submit(&self, rec: Recording) {
-        self.queue.submit(Some(rec.encoder.finish()));
+        crate::submit(&self.queue, Some(rec.encoder.finish()));
         give_back(
             &mut self.scratch.lock().unwrap(),
             rec.scratch.into_iter().flatten(),
@@ -1846,6 +1853,19 @@ impl Compositor {
                 &backdrop_view(&mut rec.scratch),
                 masks,
             )],
+            LayerContent::GpuVideo { frame, source_size } => vec![self.gpu_layer_bind_group(
+                &mut rec.planes,
+                frame,
+                transform,
+                output,
+                *source_size,
+                (frame.width(), frame.height()),
+                *opacity,
+                filters,
+                blend,
+                &backdrop_view(&mut rec.scratch),
+                masks,
+            )],
             LayerContent::Texture {
                 texture,
                 source_size,
@@ -1984,6 +2004,9 @@ impl Compositor {
             LayerContent::Video { frame, source_size } => {
                 ((frame.width, frame.height), *source_size)
             }
+            LayerContent::GpuVideo { frame, source_size } => {
+                ((frame.width(), frame.height()), *source_size)
+            }
             LayerContent::Texture {
                 texture,
                 source_size,
@@ -2006,6 +2029,19 @@ impl Compositor {
                 size,
                 size,
                 Fill::Video,
+                1.0,
+                leading,
+                BlendMode::Normal,
+                &no_backdrop,
+                &[],
+            )],
+            LayerContent::GpuVideo { frame: yuv, .. } => vec![self.gpu_layer_bind_group(
+                planes,
+                yuv,
+                &identity,
+                frame,
+                size,
+                size,
                 1.0,
                 leading,
                 BlendMode::Normal,
@@ -2465,15 +2501,87 @@ impl Compositor {
             (frame.width, frame.height)
         };
         let a_texture = self.plane_texture(frame.alpha, alpha_w, alpha_h);
-        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let a_view = a_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut uniform = TransformUniform::new(
-            transform,
+        let bind_group = self.planes_bind_group(
+            [&y_texture, &u_texture, &v_texture, &a_texture],
+            matches!(frame.chroma, YuvChroma::Interleaved(_)),
             frame.matrix,
             frame.full_range,
+            transform,
+            output,
+            source_size,
+            fit_size,
+            fill,
+            opacity,
+            filters,
+            blend,
+            backdrop,
+            masks,
+        );
+        planes.extend([y_texture, u_texture, v_texture, a_texture]);
+        bind_group
+    }
+
+    /// Like `layer_bind_group` for a frame whose planes are already on the
+    /// GPU: they belong to the frame, only the placeholders go to `planes`.
+    fn gpu_layer_bind_group(
+        &self,
+        planes: &mut Vec<wgpu::Texture>,
+        frame: &crate::video_interop::GpuYuvFrame,
+        transform: &Transform,
+        output: OutputFrame,
+        source_size: (u32, u32),
+        fit_size: (u32, u32),
+        opacity: f32,
+        filters: &[vv_core::FilterValue],
+        blend: BlendMode,
+        backdrop: &wgpu::TextureView,
+        masks: &[vv_core::MaskValue],
+    ) -> wgpu::BindGroup {
+        let v_texture = self.plane_texture(&[128], 1, 1);
+        let a_texture = self.plane_texture(OPAQUE, 1, 1);
+        let bind_group = self.planes_bind_group(
+            [frame.y(), frame.uv(), &v_texture, &a_texture],
+            true,
+            frame.matrix,
+            frame.full_range,
+            transform,
+            output,
+            source_size,
+            fit_size,
+            Fill::Video,
+            opacity,
+            filters,
+            blend,
+            backdrop,
+            masks,
+        );
+        planes.extend([v_texture, a_texture]);
+        bind_group
+    }
+
+    fn planes_bind_group(
+        &self,
+        [y, u, v, a]: [&wgpu::Texture; 4],
+        interleaved: bool,
+        matrix: ColorMatrix,
+        full_range: bool,
+        transform: &Transform,
+        output: OutputFrame,
+        source_size: (u32, u32),
+        fit_size: (u32, u32),
+        fill: Fill,
+        opacity: f32,
+        filters: &[vv_core::FilterValue],
+        blend: BlendMode,
+        backdrop: &wgpu::TextureView,
+        masks: &[vv_core::MaskValue],
+    ) -> wgpu::BindGroup {
+        let [y_view, u_view, v_view, a_view] =
+            [y, u, v, a].map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let mut uniform = TransformUniform::new(
+            transform,
+            matrix,
+            full_range,
             fit_factors(
                 (fit_size.0.max(1) as f32, fit_size.1.max(1) as f32),
                 (output.width as f32, output.height as f32),
@@ -2485,17 +2593,15 @@ impl Compositor {
             filters,
             blend,
         );
-        if matches!(frame.chroma, YuvChroma::Interleaved(_)) {
+        if interleaved {
             uniform.planes[0] = 1.0;
         }
-        let bind_group = self.bind_group_for(
+        self.bind_group_for(
             [&y_view, &u_view, &v_view, &a_view, backdrop],
             &uniform,
             &MaskUniform::new(masks, transform, output),
             &GradeUniform::new(filters),
-        );
-        planes.extend([y_texture, u_texture, v_texture, a_texture]);
-        bind_group
+        )
     }
 
     /// Like `layer_bind_group`, but the source is an already composed RGBA

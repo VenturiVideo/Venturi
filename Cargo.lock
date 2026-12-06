@@ -4753,6 +4753,7 @@ dependencies = [
 name = "vv-render"
 version = "0.8.5"
 dependencies = [
+ "ash",
  "bytemuck",
  "cosmic-text",
  "pollster 1.0.1",

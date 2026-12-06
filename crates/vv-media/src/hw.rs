@@ -1,12 +1,14 @@
 //! Hardware decoding through FFmpeg's hwaccels: one path for every backend,
-//! the frames downloaded to system memory. See plans/HW_DECODE.md.
+//! the frames downloaded to system memory unless they stay on a device
+//! shared with the compositor (`VulkanShared`). See plans/HW_DECODE.md.
 
 use ffmpeg::ffi;
 use ffmpeg_next as ffmpeg;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +18,9 @@ pub enum HwDevice {
     /// `None`: the driver's first device; else the GPU whose name contains
     /// the string (FFmpeg matches it against `deviceName`).
     Vulkan(Option<String>),
+    /// The compositor's own device: its frames can stay on the GPU (see
+    /// `Decoder::set_keep_on_gpu`).
+    VulkanShared(SharedVulkanDevice),
 }
 
 impl HwDevice {
@@ -23,7 +28,7 @@ impl HwDevice {
         match self {
             Self::VideoToolbox => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
             Self::Cuda => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
-            Self::Vulkan(_) => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+            Self::Vulkan(_) | Self::VulkanShared(_) => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
         }
     }
 }
@@ -98,6 +103,10 @@ static FAILED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::defaul
 
 /// A new reference to the device, created on first use.
 fn device_ref(device: &HwDevice) -> Option<*mut ffi::AVBufferRef> {
+    if let HwDevice::VulkanShared(shared) = device {
+        // SAFETY: `shared` holds a reference until it is dropped.
+        return Some(unsafe { ffi::av_buffer_ref(shared.0.0) });
+    }
     crate::probe::ensure_init();
     let mut devices = DEVICES.lock().unwrap();
     let created = devices.entry(device.clone()).or_insert_with(|| {
@@ -236,6 +245,21 @@ fn hw_pix_fmt(
     None
 }
 
+/// A Vulkan frame of 8-bit NV12 in a single image, what
+/// `HwFrame::lock_vulkan` hands out.
+pub(crate) fn is_single_nv12_vulkan(frame: &ffmpeg::frame::Video) -> bool {
+    // SAFETY: plain field reads of a valid frame and of its frames context.
+    unsafe {
+        let raw = frame.as_ptr();
+        if (*raw).format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as i32 {
+            return false;
+        }
+        let frames = &*((*(*raw).hw_frames_ctx).data as *const ffi::AVHWFramesContext);
+        let vkf = (*raw).data[0] as *const ffi::AVVkFrame;
+        frames.sw_format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 && (*vkf).img[1] == 0
+    }
+}
+
 pub(crate) fn is_hw_frame(frame: &ffmpeg::frame::Video) -> bool {
     // SAFETY: plain field read.
     unsafe { !(*frame.as_ptr()).hw_frames_ctx.is_null() }
@@ -269,4 +293,279 @@ pub(crate) fn download(
     }
     *spent += start.elapsed();
     Ok(sw)
+}
+
+/// FFmpeg's device context over a VkDevice created by someone else.
+#[derive(Clone)]
+pub struct SharedVulkanDevice(Arc<OwnedDeviceRef>);
+
+struct OwnedDeviceRef(*mut ffi::AVBufferRef);
+
+// SAFETY: as `DeviceRef`; this one is freed only by its own drop.
+unsafe impl Send for OwnedDeviceRef {}
+unsafe impl Sync for OwnedDeviceRef {}
+
+impl Drop for OwnedDeviceRef {
+    fn drop(&mut self) {
+        // SAFETY: the reference `wrap_vulkan_device` created.
+        unsafe { ffi::av_buffer_unref(&mut self.0) };
+    }
+}
+
+impl PartialEq for SharedVulkanDevice {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SharedVulkanDevice {}
+
+impl std::hash::Hash for SharedVulkanDevice {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl std::fmt::Debug for SharedVulkanDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedVulkanDevice")
+    }
+}
+
+/// What FFmpeg needs to use a VkDevice it did not create. Handles are the
+/// raw values of the Vulkan objects.
+pub struct ExternalVulkanDevice {
+    pub get_instance_proc_addr: *const std::ffi::c_void,
+    pub instance: u64,
+    pub physical_device: u64,
+    pub device: u64,
+    pub instance_extensions: Vec<&'static CStr>,
+    pub device_extensions: Vec<&'static CStr>,
+    /// A `VkPhysicalDeviceFeatures2` chain of what the device enabled: at
+    /// least timeline semaphores and synchronization2.
+    pub features: *const std::ffi::c_void,
+    /// Also used for compute and transfers.
+    pub graphics_family: u32,
+    pub decode_family: u32,
+    pub encode_family: Option<u32>,
+    /// `(family, index)`: FFmpeg takes it around each submit, so whoever
+    /// else submits to the same queue can hold it too.
+    pub lock_queue: Box<dyn Fn(u32, u32) + Send + Sync>,
+    pub unlock_queue: Box<dyn Fn(u32, u32) + Send + Sync>,
+    /// What `features` points into: FFmpeg reads it until its device
+    /// context is freed, possibly after the last decoder.
+    pub keepalive: Box<dyn std::any::Any + Send>,
+}
+
+struct Keepalive {
+    _instance_extensions: Vec<*const std::ffi::c_char>,
+    _device_extensions: Vec<*const std::ffi::c_char>,
+    _owner: Box<dyn std::any::Any + Send>,
+    lock_queue: Box<dyn Fn(u32, u32) + Send + Sync>,
+    unlock_queue: Box<dyn Fn(u32, u32) + Send + Sync>,
+}
+
+/// # Safety
+/// `ctx` must be a context of `wrap_vulkan_device`, not freed yet.
+unsafe fn keepalive<'a>(ctx: *mut ffi::AVHWDeviceContext) -> &'a Keepalive {
+    unsafe { &*((*ctx).user_opaque as *const Keepalive) }
+}
+
+unsafe extern "C" fn free_keepalive(ctx: *mut ffi::AVHWDeviceContext) {
+    // SAFETY: set by `wrap_vulkan_device`, freed once with the context.
+    unsafe { drop(Box::from_raw((*ctx).user_opaque as *mut Keepalive)) };
+}
+
+unsafe extern "C" fn lock_queue(ctx: *mut ffi::AVHWDeviceContext, family: u32, index: u32) {
+    // SAFETY: FFmpeg calls it on a live context.
+    unsafe { (keepalive(ctx).lock_queue)(family, index) };
+}
+
+unsafe extern "C" fn unlock_queue(ctx: *mut ffi::AVHWDeviceContext, family: u32, index: u32) {
+    unsafe { (keepalive(ctx).unlock_queue)(family, index) };
+}
+
+/// # Safety
+/// The handles must be valid, of one instance, and outlive the returned
+/// device and every decoder opened on it. Whoever else submits to its
+/// queues must hold `lock_queue` meanwhile.
+pub unsafe fn wrap_vulkan_device(
+    device: ExternalVulkanDevice,
+) -> Result<HwDevice, crate::MediaError> {
+    crate::probe::ensure_init();
+    unsafe {
+        let mut buf = ffi::av_hwdevice_ctx_alloc(ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN);
+        if buf.is_null() {
+            return Err(ffmpeg::Error::Other {
+                errno: ffmpeg::error::ENOMEM,
+            }
+            .into());
+        }
+        let ctx = &mut *((*buf).data as *mut ffi::AVHWDeviceContext);
+        let vk = &mut *(ctx.hwctx as *mut ffi::AVVulkanDeviceContext);
+        vk.get_proc_addr = std::mem::transmute::<
+            *const std::ffi::c_void,
+            ffi::PFN_vkGetInstanceProcAddr,
+        >(device.get_instance_proc_addr);
+        vk.inst = device.instance as usize as _;
+        vk.phys_dev = device.physical_device as usize as _;
+        vk.act_dev = device.device as usize as _;
+        vk.device_features =
+            std::ptr::read(device.features as *const ffi::VkPhysicalDeviceFeatures2);
+        let pointers =
+            |names: &[&'static CStr]| names.iter().map(|n| n.as_ptr()).collect::<Vec<_>>();
+        let keepalive = Box::new(Keepalive {
+            _instance_extensions: pointers(&device.instance_extensions),
+            _device_extensions: pointers(&device.device_extensions),
+            _owner: device.keepalive,
+            lock_queue: device.lock_queue,
+            unlock_queue: device.unlock_queue,
+        });
+        vk.enabled_inst_extensions = keepalive._instance_extensions.as_ptr();
+        vk.nb_enabled_inst_extensions = keepalive._instance_extensions.len() as i32;
+        vk.enabled_dev_extensions = keepalive._device_extensions.as_ptr();
+        vk.nb_enabled_dev_extensions = keepalive._device_extensions.len() as i32;
+        let graphics = device.graphics_family as i32;
+        vk.queue_family_index = graphics;
+        vk.nb_graphics_queues = 1;
+        vk.queue_family_comp_index = graphics;
+        vk.nb_comp_queues = 1;
+        vk.queue_family_tx_index = graphics;
+        vk.nb_tx_queues = 1;
+        vk.queue_family_decode_index = device.decode_family as i32;
+        vk.nb_decode_queues = 1;
+        vk.queue_family_encode_index = device.encode_family.map_or(-1, |f| f as i32);
+        vk.nb_encode_queues = device.encode_family.is_some() as i32;
+        ctx.user_opaque = Box::into_raw(keepalive) as *mut _;
+        ctx.free = Some(free_keepalive);
+        vk.lock_queue = Some(lock_queue);
+        vk.unlock_queue = Some(unlock_queue);
+        let ret = ffi::av_hwdevice_ctx_init(buf);
+        if ret < 0 {
+            ffi::av_buffer_unref(&mut buf);
+            return Err(ffmpeg::Error::from(ret).into());
+        }
+        Ok(HwDevice::VulkanShared(SharedVulkanDevice(Arc::new(
+            OwnedDeviceRef(buf),
+        ))))
+    }
+}
+
+/// A decoded frame left on the GPU (`Decoder::set_keep_on_gpu`): FFmpeg
+/// will not reuse its surface while this exists.
+pub struct HwFrame {
+    frame: ffmpeg::frame::Video,
+    pub width: u32,
+    pub height: u32,
+    pub matrix: vv_core::ColorMatrix,
+    pub full_range: bool,
+}
+
+// SAFETY: a refcounted AVFrame never written again; the Vulkan image's
+// state is only touched under `lock_vulkan`.
+unsafe impl Send for HwFrame {}
+unsafe impl Sync for HwFrame {}
+
+impl HwFrame {
+    pub(crate) fn new(
+        frame: &ffmpeg::frame::Video,
+        matrix: vv_core::ColorMatrix,
+        full_range: bool,
+    ) -> Self {
+        Self {
+            width: frame.width(),
+            height: frame.height(),
+            frame: reference(frame),
+            matrix,
+            full_range,
+        }
+    }
+
+    /// A new reference to the frame: `Video::clone` would allocate a
+    /// software frame of the HW format.
+    pub(crate) fn reference(&self) -> ffmpeg::frame::Video {
+        reference(&self.frame)
+    }
+
+    /// The frame's single Vulkan image, locked against FFmpeg's threads
+    /// until dropped. `None` if it is not a Vulkan frame of one image.
+    pub fn lock_vulkan(&self) -> Option<VulkanImageLock<'_>> {
+        // SAFETY: a valid frame; `data[0]` is an `AVVkFrame` for this format.
+        unsafe {
+            let raw = self.frame.as_ptr();
+            if (*raw).format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as i32 {
+                return None;
+            }
+            let frames = (*(*raw).hw_frames_ctx).data as *mut ffi::AVHWFramesContext;
+            let vkf = (*raw).data[0] as *mut ffi::AVVkFrame;
+            if (*vkf).img[1] != 0 {
+                return None;
+            }
+            let fc = &*((*frames).hwctx as *const ffi::AVVulkanFramesContext);
+            (fc.lock_frame?)(frames, vkf);
+            Some(VulkanImageLock {
+                frames,
+                vkf,
+                _frame: std::marker::PhantomData,
+            })
+        }
+    }
+}
+
+fn reference(frame: &ffmpeg::frame::Video) -> ffmpeg::frame::Video {
+    let mut reference = ffmpeg::frame::Video::empty();
+    // SAFETY: `reference` is blank, as `av_frame_ref` wants it.
+    let ret = unsafe { ffi::av_frame_ref(reference.as_mut_ptr(), frame.as_ptr()) };
+    assert!(ret >= 0, "av_frame_ref failed");
+    reference
+}
+
+/// The state FFmpeg keeps of a frame's Vulkan image. Whoever submits work
+/// on the image must wait for `semaphore` at `semaphore_value`, signal it
+/// at the incremented value, and record the layout, access and queue
+/// family it leaves the image in.
+pub struct VulkanImageLock<'a> {
+    frames: *mut ffi::AVHWFramesContext,
+    vkf: *mut ffi::AVVkFrame,
+    _frame: std::marker::PhantomData<&'a HwFrame>,
+}
+
+impl VulkanImageLock<'_> {
+    pub fn state(&mut self) -> VulkanImageState<'_> {
+        // SAFETY: locked, and borrowed for as long as the lock.
+        let vkf = unsafe { &mut *self.vkf };
+        VulkanImageState {
+            image: vkf.img[0],
+            layout: &mut vkf.layout[0],
+            access: &mut vkf.access[0],
+            queue_family: &mut vkf.queue_family[0],
+            semaphore: vkf.sem[0],
+            semaphore_value: &mut vkf.sem_value[0],
+        }
+    }
+}
+
+/// See `VulkanImageLock`.
+pub struct VulkanImageState<'a> {
+    pub image: u64,
+    /// `VkImageLayout`.
+    pub layout: &'a mut i32,
+    /// `VkAccessFlags`.
+    pub access: &'a mut i32,
+    /// `VK_QUEUE_FAMILY_IGNORED` for an image shared by all families.
+    pub queue_family: &'a mut u32,
+    pub semaphore: u64,
+    pub semaphore_value: &'a mut u64,
+}
+
+impl Drop for VulkanImageLock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: locked by `lock_vulkan` with the same context.
+        unsafe {
+            let fc = &*((*self.frames).hwctx as *const ffi::AVVulkanFramesContext);
+            if let Some(unlock) = fc.unlock_frame {
+                unlock(self.frames, self.vkf);
+            }
+        }
+    }
 }

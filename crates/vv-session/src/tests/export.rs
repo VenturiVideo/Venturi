@@ -1618,12 +1618,20 @@ fn bench_export_copies() {
     let decoders = decoders
         .into_iter()
         .filter(|d| d.as_ref().is_none_or(vv_media::hw::available));
-    for decoder in decoders {
+    let runs = decoders.flat_map(|decoder| {
+        let zero_copy: &[bool] = match decoder {
+            Some(vv_media::HwDevice::Vulkan(_)) => &[false, true],
+            _ => &[false],
+        };
+        zero_copy.iter().map(move |&z| (decoder.clone(), z))
+    });
+    for (decoder, zero_copy) in runs {
         for &codec in vv_media::VideoCodec::choices() {
             let mut settings = ExportSettings::new(dir.join("out.mp4"));
             settings.audio = None;
             settings.video = vv_media::VideoSettings::for_codec(codec);
             settings.hw_decode = decoder.clone().into_iter().collect();
+            settings.zero_copy = zero_copy;
             let progress = Mutex::new(ExportProgress::default());
             let exported = export_timeline(
                 &project,
@@ -1660,6 +1668,100 @@ fn bench_export_copies() {
             );
         }
     }
+}
+
+/// Vulkan frames composed straight from the GPU match the same frames
+/// downloaded and uploaded. Skipped where the device allows no zero-copy
+/// (no Vulkan video decode; on Intel it needs `ANV_DEBUG=video-decode`).
+#[test]
+fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 12);
+    let timeline = &project.timelines[timeline_id];
+    let vulkan = [vv_media::HwDevice::Vulkan(None)];
+    let Some((compositor, importer, hw)) =
+        zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard)
+    else {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    };
+    let output = vv_render::OutputFrame::exact(1920, 1080);
+    let render = |provider: &mut StreamingFrameProvider| -> Vec<Vec<u8>> {
+        (0..12)
+            .map(|frame| {
+                let layers = decode_video_frame(
+                    &project,
+                    timeline,
+                    provider,
+                    &compositor,
+                    frame,
+                    (1920, 1080),
+                )
+                .unwrap();
+                compose_video_frame(&compositor, &layers, output)
+            })
+            .collect()
+    };
+    let mut downloaded = StreamingFrameProvider {
+        hw: hw.clone(),
+        ..Default::default()
+    };
+    let mut zero_copy = StreamingFrameProvider {
+        hw,
+        importer: Some(importer),
+        ..Default::default()
+    };
+    let expected = render(&mut downloaded);
+    assert!(downloaded.take_transfer_time() > std::time::Duration::ZERO);
+    let got = render(&mut zero_copy);
+    assert_eq!(zero_copy.take_transfer_time(), std::time::Duration::ZERO);
+    for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {
+        assert!(got == expected, "frame {i} differs");
+    }
+}
+
+/// The whole export, its threads included, writes the same video with
+/// zero-copy decode as without. Skipped as the test above.
+#[test]
+fn zero_copy_export_writes_the_same_video() {
+    let vulkan = vec![vv_media::HwDevice::Vulkan(None)];
+    if zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard).is_none() {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    }
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 60);
+    let dir = TempDir::new("vv-zero-copy-export");
+    let export = |zero_copy: bool| {
+        let mut settings = ExportSettings::new(dir.join(format!("zero-copy-{zero_copy}.mp4")));
+        settings.audio = None;
+        settings.hw_decode = vulkan.clone();
+        settings.zero_copy = zero_copy;
+        let progress = Mutex::new(ExportProgress::default());
+        export_timeline(
+            &project,
+            timeline_id,
+            &settings,
+            0..60,
+            &progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let used = progress.into_inner().unwrap().decoders;
+        assert_eq!(
+            matches!(used.as_slice(), [Some(vv_media::HwDevice::VulkanShared(_))]),
+            zero_copy
+        );
+        let mut decoder = vv_media::Decoder::open(&settings.output_path).unwrap();
+        std::iter::from_fn(|| decoder.next_frame().unwrap())
+            .map(|(_, frame)| frame.y.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = export(false);
+    let got = export(true);
+    assert!(expected.len() >= 59);
+    assert_eq!(got.len(), expected.len());
+    assert!(got == expected, "the videos differ");
 }
 
 fn timeline_with_plugin(enabled: bool, audio_clip: bool) -> Timeline {
