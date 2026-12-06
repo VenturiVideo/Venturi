@@ -44,6 +44,9 @@ pub struct VulkanHandles {
     pub graphics_family: u32,
     pub decode_family: u32,
     pub encode_family: Option<u32>,
+    /// `VkVideoCodecOperationFlagsKHR` of the decode and encode families.
+    pub decode_video_caps: u32,
+    pub encode_video_caps: u32,
 }
 
 // SAFETY: plain handles and a function pointer, valid on any thread.
@@ -195,6 +198,10 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         return unavailable("no VK_KHR_video_decode_queue");
     }
     let encode_family = family_with(vk::QueueFlags::VIDEO_ENCODE_KHR);
+    let video_caps = video_caps(raw_instance, physical, families.len());
+    let caps_of = |family: Option<u32>| family.map_or(0, |f| video_caps[f as usize]);
+    let decode_video_caps = caps_of(Some(decode_family));
+    let encode_video_caps = caps_of(encode_family);
     // wgpu always creates its queue on family 0.
     let graphics_family = 0;
 
@@ -283,8 +290,26 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
             graphics_family,
             decode_family,
             encode_family,
+            decode_video_caps,
+            encode_video_caps,
         },
     })
+}
+
+/// The video codec operations of each queue family.
+fn video_caps(instance: &ash::Instance, physical: vk::PhysicalDevice, count: usize) -> Vec<u32> {
+    let mut video = vec![vk::QueueFamilyVideoPropertiesKHR::default(); count];
+    let mut props: Vec<vk::QueueFamilyProperties2> = video
+        .iter_mut()
+        .map(|v| vk::QueueFamilyProperties2::default().push_next(v))
+        .collect();
+    // SAFETY: a physical device of this instance, `props` sized to its families.
+    unsafe { instance.get_physical_device_queue_family_properties2(physical, &mut props) };
+    drop(props);
+    video
+        .iter()
+        .map(|v| v.video_codec_operations.as_raw())
+        .collect()
 }
 
 /// The 8-bit NV12 planes of a decoded frame, on the GPU: Y in `R8Unorm`,
@@ -329,8 +354,8 @@ pub struct ExternalImage<'a> {
     pub image: u64,
     /// `VkImageLayout`.
     pub layout: &'a mut i32,
-    /// `VkAccessFlags`.
-    pub access: &'a mut i32,
+    /// Records the `VkAccessFlags` the image is left with.
+    pub set_access: Box<dyn FnMut(u64) + 'a>,
     pub queue_family: &'a mut u32,
     /// Timeline semaphore: wait for `semaphore_value`, then signal it + 1.
     pub semaphore: u64,
@@ -426,7 +451,7 @@ impl FrameImporter {
     /// stay alive until the copy is done (its semaphore says when).
     pub unsafe fn import(
         &self,
-        image: ExternalImage,
+        mut image: ExternalImage,
         width: u32,
         height: u32,
         matrix: vv_core::ColorMatrix,
@@ -513,7 +538,7 @@ impl FrameImporter {
             });
         }
         *image.layout = src_layout.as_raw();
-        *image.access = vk::AccessFlags::TRANSFER_READ.as_raw() as i32;
+        (image.set_access)(vk::AccessFlags::TRANSFER_READ.as_raw().into());
         if dst_family != vk::QUEUE_FAMILY_IGNORED {
             *image.queue_family = dst_family;
         }

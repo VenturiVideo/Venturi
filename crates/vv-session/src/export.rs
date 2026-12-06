@@ -308,7 +308,7 @@ fn import(
     let image = vv_render::video_interop::ExternalImage {
         image: state.image,
         layout: state.layout,
-        access: state.access,
+        set_access: state.set_access,
         queue_family: state.queue_family,
         semaphore: state.semaphore,
         semaphore_value: state.semaphore_value,
@@ -362,6 +362,8 @@ fn zero_copy_setup(
         graphics_family: handles.graphics_family,
         decode_family: handles.decode_family,
         encode_family: handles.encode_family,
+        decode_video_caps: handles.decode_video_caps,
+        encode_video_caps: handles.encode_video_caps,
         lock_queue: {
             let locks = importer.queue_locks.clone();
             Box::new(move |family, index| locks.lock(family, index))

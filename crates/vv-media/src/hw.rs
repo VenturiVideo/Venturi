@@ -348,6 +348,9 @@ pub struct ExternalVulkanDevice {
     pub graphics_family: u32,
     pub decode_family: u32,
     pub encode_family: Option<u32>,
+    /// `VkVideoCodecOperationFlagsKHR` of the decode and encode families.
+    pub decode_video_caps: u32,
+    pub encode_video_caps: u32,
     /// `(family, index)`: FFmpeg takes it around each submit, so whoever
     /// else submits to the same queue can hold it too.
     pub lock_queue: Box<dyn Fn(u32, u32) + Send + Sync>,
@@ -425,17 +428,31 @@ pub unsafe fn wrap_vulkan_device(
         vk.nb_enabled_inst_extensions = keepalive._instance_extensions.len() as i32;
         vk.enabled_dev_extensions = keepalive._device_extensions.as_ptr();
         vk.nb_enabled_dev_extensions = keepalive._device_extensions.len() as i32;
-        let graphics = device.graphics_family as i32;
-        vk.queue_family_index = graphics;
-        vk.nb_graphics_queues = 1;
-        vk.queue_family_comp_index = graphics;
-        vk.nb_comp_queues = 1;
-        vk.queue_family_tx_index = graphics;
-        vk.nb_tx_queues = 1;
-        vk.queue_family_decode_index = device.decode_family as i32;
-        vk.nb_decode_queues = 1;
-        vk.queue_family_encode_index = device.encode_family.map_or(-1, |f| f as i32);
-        vk.nb_encode_queues = device.encode_family.is_some() as i32;
+        const GRAPHICS_COMPUTE_TRANSFER: u32 = 0x1 | 0x2 | 0x4;
+        const VIDEO_DECODE: u32 = 0x20;
+        const VIDEO_ENCODE: u32 = 0x40;
+        let families = [
+            Some((device.graphics_family, GRAPHICS_COMPUTE_TRANSFER, 0)),
+            Some((device.decode_family, VIDEO_DECODE, device.decode_video_caps)),
+            device
+                .encode_family
+                .map(|f| (f, VIDEO_ENCODE, device.encode_video_caps)),
+        ];
+        for (index, flags, video_caps) in families.into_iter().flatten() {
+            let used = &mut vk.qf[..vk.nb_qf as usize];
+            let qf = match used.iter_mut().position(|qf| qf.idx == index as i32) {
+                Some(i) => &mut used[i],
+                None => {
+                    vk.nb_qf += 1;
+                    let qf = &mut vk.qf[vk.nb_qf as usize - 1];
+                    qf.idx = index as i32;
+                    qf.num = 1;
+                    qf
+                }
+            };
+            qf.flags = (qf.flags as u32 | flags) as _;
+            qf.video_caps = (qf.video_caps as u32 | video_caps) as _;
+        }
         ctx.user_opaque = Box::into_raw(keepalive) as *mut _;
         ctx.free = Some(free_keepalive);
         vk.lock_queue = Some(lock_queue);
@@ -537,7 +554,11 @@ impl VulkanImageLock<'_> {
         VulkanImageState {
             image: vkf.img[0],
             layout: &mut vkf.layout[0],
-            access: &mut vkf.access[0],
+            set_access: {
+                let access = &mut vkf.access[0];
+                // `VkAccessFlags` before FFmpeg 9, `VkAccessFlags2` since.
+                Box::new(move |flags| *access = flags as _)
+            },
             queue_family: &mut vkf.queue_family[0],
             semaphore: vkf.sem[0],
             semaphore_value: &mut vkf.sem_value[0],
@@ -550,8 +571,8 @@ pub struct VulkanImageState<'a> {
     pub image: u64,
     /// `VkImageLayout`.
     pub layout: &'a mut i32,
-    /// `VkAccessFlags`.
-    pub access: &'a mut i32,
+    /// Records the `VkAccessFlags` the image is left with.
+    pub set_access: Box<dyn FnMut(u64) + 'a>,
     /// `VK_QUEUE_FAMILY_IGNORED` for an image shared by all families.
     pub queue_family: &'a mut u32,
     pub semaphore: u64,
