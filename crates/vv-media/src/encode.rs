@@ -658,6 +658,11 @@ unsafe fn attach_vulkan_frames(
         frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
         frames_ctx.width = (*ctx).width;
         frames_ctx.height = (*ctx).height;
+        // Extra image usages can exclude NV12 from the H.264 encode profile.
+        use ash::vk::ImageUsageFlags;
+        let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
+        vulkan.usage =
+            (ImageUsageFlags::TRANSFER_DST | ImageUsageFlags::VIDEO_ENCODE_SRC_KHR).as_raw() as _;
         if let Err(e) = check(ffi::av_hwframe_ctx_init(frames)) {
             ffi::av_buffer_unref(&mut frames);
             return Err(e);
