@@ -2,7 +2,8 @@
 //! encode on one VkDevice shared by wgpu and FFmpeg, once through system
 //! memory as the export does today and once with GPU-side copies only.
 //!
-//! `cargo run --release -p vv-session --example vk_zero_copy -- <clip> [frames]`
+//! `cargo run --release -p vv-session --example vk_zero_copy -- <clip> [frames] [out_dir]`
+//! (with `out_dir`, the encoded H.264 of each mode is written there).
 //! (on Intel: `ANV_DEBUG=video-decode,video-encode`).
 
 use ash::vk;
@@ -509,7 +510,13 @@ struct Run {
     output_hash: u64,
 }
 
-fn run(shared: &Shared, path: &str, max_frames: usize, mode: Mode) -> Run {
+fn run(
+    shared: &Shared,
+    path: &str,
+    max_frames: usize,
+    mode: Mode,
+    mut out: Option<std::fs::File>,
+) -> Run {
     let mut input = ffmpeg::format::input(path).unwrap();
     let stream = input.streams().best(ffmpeg::media::Type::Video).unwrap();
     let index = stream.index();
@@ -534,10 +541,15 @@ fn run(shared: &Shared, path: &str, max_frames: usize, mode: Mode) -> Run {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut frames = 0;
 
-    let drain = |encoder: &mut ffmpeg::encoder::Video, hasher: &mut std::collections::hash_map::DefaultHasher| {
+    let mut drain = |encoder: &mut ffmpeg::encoder::Video,
+                     hasher: &mut std::collections::hash_map::DefaultHasher| {
         let mut packet = ffmpeg::Packet::empty();
         while encoder.receive_packet(&mut packet).is_ok() {
-            packet.data().unwrap_or_default().hash(hasher);
+            let data = packet.data().unwrap_or_default();
+            data.hash(hasher);
+            if let Some(out) = &mut out {
+                std::io::Write::write_all(out, data).unwrap();
+            }
         }
     };
     let mut handle = |decoded: &ffmpeg::frame::Video, frames: &mut usize| {
@@ -603,17 +615,22 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("usage: vk_zero_copy <clip> [frames]");
     let max_frames: usize = args.next().map_or(300, |n| n.parse().unwrap());
+    let out_dir = args.next().map(std::path::PathBuf::from);
     ffmpeg::init().unwrap();
     let shared = open_shared();
 
     // The first run pays for the pools and the driver's warm-up.
-    run(&shared, &path, 30, Mode::ZeroCopy);
+    run(&shared, &path, 30, Mode::ZeroCopy, None);
     for (name, mode) in [
         ("decode only", Mode::DecodeOnly),
         ("round trip", Mode::RoundTrip),
         ("zero copy", Mode::ZeroCopy),
     ] {
-        let r = run(&shared, &path, max_frames, mode);
+        let out = out_dir
+            .as_ref()
+            .filter(|_| mode != Mode::DecodeOnly)
+            .map(|dir| std::fs::File::create(dir.join(format!("{}.h264", name.replace(' ', "-")))).unwrap());
+        let r = run(&shared, &path, max_frames, mode, out);
         println!(
             "{name:12} {} frames in {:.2} s: {:.0} fps, output {:016x}",
             r.frames,
