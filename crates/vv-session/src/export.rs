@@ -192,6 +192,9 @@ pub struct StageStats {
     /// Of `busy`, moving frames between system and GPU memory: what
     /// zero-copy would save (issue #124).
     pub copy: std::time::Duration,
+    /// The stage copies where it cannot be timed (inside NVENC or
+    /// VideoToolbox): `copy_share` is `None`, not a misleading zero.
+    pub copy_unmeasured: bool,
 }
 
 impl StageStats {
@@ -200,7 +203,7 @@ impl StageStats {
     }
 
     pub fn copy_share(&self) -> Option<f64> {
-        (!self.busy.is_zero())
+        (!self.busy.is_zero() && !self.copy_unmeasured)
             .then(|| (self.copy.as_secs_f64() / self.busy.as_secs_f64()).min(1.0))
     }
 
@@ -448,6 +451,10 @@ pub fn export_timeline(
         p.output_path = settings.output_path.clone();
         p.compositor = Some(compositor.adapter_name().to_owned());
         p.encoder = Some(settings.video.codec);
+        p.encode.copy_unmeasured = matches!(
+            settings.video.codec,
+            vv_media::VideoCodec::Nvenc | vv_media::VideoCodec::VideoToolbox
+        );
     }
     let compositor = &compositor;
     std::thread::scope(|scope| {
