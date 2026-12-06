@@ -506,6 +506,19 @@ impl Encoder {
         self.octx.write_trailer()?;
         Ok(())
     }
+
+    /// Releases the pending video packets after a failed export.
+    pub fn discard_video_tail(mut self) -> Result<(), crate::MediaError> {
+        self.video.encoder.send_eof()?;
+        let mut packet = ffmpeg::Packet::empty();
+        loop {
+            match self.video.encoder.receive_packet(&mut packet) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 }
 
 fn write_audio_chunk(
