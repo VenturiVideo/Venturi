@@ -90,10 +90,10 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let x = f32((vertex_index << 1u) & 2u);
     let y = f32(vertex_index & 2u);
 
-    var out: VertexOutput;
-    out.clip_position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    out.uv = vec2<f32>(x, y);
-    return out;
+    return VertexOutput(
+        vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0),
+        vec2<f32>(x, y),
+    );
 }
 
 // Kr/Kb coefficients for the requested matrix (plans/REFACTOR_PIPELINE.md B3,
@@ -106,18 +106,6 @@ fn kr_kb(matrix_id: i32) -> vec2<f32> {
         return vec2<f32>(0.2627, 0.0593); // BT.2020
     }
     return vec2<f32>(0.299, 0.114); // BT.601 (also the fallback for unhandled matrices)
-}
-
-// Slot `i` (0..8) inside the two vec4s of `TransformUniform.filters` (or
-// `filter_params`): an
-// array<vec4,2> cannot be indexed linearly in WGSL, it must be unpacked.
-fn filter_id_at(filters: array<vec4<f32>, 2>, i: i32) -> f32 {
-    let group = filters[i / 4];
-    let lane = i % 4;
-    if (lane == 0) { return group.x; }
-    if (lane == 1) { return group.y; }
-    if (lane == 2) { return group.z; }
-    return group.w;
 }
 
 // Applies a filter in sequence to `rgb`; the call order (see the
@@ -410,8 +398,10 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         }
     }
     for (var slot = 0; slot < 8; slot = slot + 1) {
-        let id = filter_id_at(transform.filters, slot);
-        let param = filter_id_at(transform.filter_params, slot);
+        let group = slot / 4;
+        let lane = slot % 4;
+        let id = transform.filters[group][lane];
+        let param = transform.filter_params[group][lane];
         if (id > 2.5 && id < 3.5) {
             let keyed = chroma_key(rgb, param, transform.filter_extra[slot]);
             rgb = keyed.rgb;
