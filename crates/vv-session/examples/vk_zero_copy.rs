@@ -75,6 +75,9 @@ fn open_shared() -> Shared {
     };
     let decode_family = family_with(vk::QueueFlags::VIDEO_DECODE_KHR).expect("no decode queue");
     let encode_family = family_with(vk::QueueFlags::VIDEO_ENCODE_KHR);
+    for (i, f) in families.iter().enumerate() {
+        println!("queue family {i}: {} queues, {:?}", f.queue_count, f.queue_flags);
+    }
     println!("queue families: decode {decode_family}, encode {encode_family:?}");
 
     let supported: Vec<String> =
@@ -84,6 +87,12 @@ fn open_shared() -> Shared {
             .filter_map(|e| e.extension_name_as_c_str().ok())
             .map(|n| n.to_string_lossy().into_owned())
             .collect();
+    for ext in [
+        "VK_KHR_internally_synchronized_queues",
+        "VK_EXT_memory_budget",
+    ] {
+        println!("{ext}: {}", supported.iter().any(|s| s == ext));
+    }
     let extra: Vec<&'static CStr> = WANTED_EXTENSIONS
         .into_iter()
         .filter(|e| supported.iter().any(|s| s.as_str() == e.to_str().unwrap()))
