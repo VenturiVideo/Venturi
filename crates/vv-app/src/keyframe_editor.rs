@@ -113,6 +113,14 @@ impl KeyframeEditorState {
             self.view = None;
         }
     }
+
+    pub(crate) fn remap_track(&mut self, movement: vv_core::command::MoveTrack) {
+        if let Some((timeline, track, _)) = &mut self.clip
+            && *timeline == movement.timeline
+        {
+            *track = movement.map_index(*track);
+        }
+    }
 }
 
 /// The rows to show: the parameters with at least one keyframe.

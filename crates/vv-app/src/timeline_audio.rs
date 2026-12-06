@@ -366,6 +366,10 @@ impl TimelineAudio {
         self.synced = None;
     }
 
+    pub fn invalidate_track_levels(&mut self, timeline: TimelineId) {
+        self.buffers.invalidate_track_levels(timeline);
+    }
+
     pub fn is_playing(&self) -> bool {
         self.playing
     }

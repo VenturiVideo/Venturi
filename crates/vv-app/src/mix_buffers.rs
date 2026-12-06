@@ -81,6 +81,7 @@ enum Stretch {
 struct OwnedAnalysis {
     key: u64,
     slot: Option<AnalysisSlot>,
+    slot_generation: u64,
     timeline: Timeline,
     measured: Measured,
     mode: NormalizeMode,
@@ -91,6 +92,11 @@ struct OwnedAnalysis {
 }
 
 impl OwnedAnalysis {
+    fn result(&self, outcome: LevelOutcome, degraded: Option<u64>) -> LevelResult {
+        let slot = self.slot.map(|slot| (slot, self.slot_generation));
+        (self.key, slot, outcome, degraded)
+    }
+
     fn analysis<'a>(&'a self, project: &'a Project) -> LevelAnalysis<'a> {
         LevelAnalysis {
             slot: self.slot,
@@ -126,7 +132,7 @@ enum LevelOutcome {
 
 /// Last: measured while an installed plugin was not made, with the `retry`
 /// generation it ran under.
-type LevelResult = (u64, Option<AnalysisSlot>, LevelOutcome, Option<u64>);
+type LevelResult = (u64, Option<(AnalysisSlot, u64)>, LevelOutcome, Option<u64>);
 
 /// Blocks kept on each side of what the clips read: a trim into them
 /// decodes nothing.
@@ -332,6 +338,7 @@ pub struct MixBufferCache {
     /// Measures that failed, not asked again until their backoff elapsed.
     level_failures: HashMap<u64, FailedLevel>,
     last_level: HashMap<AnalysisSlot, f32>,
+    level_slot_generations: HashMap<TimelineId, u64>,
     level_used: HashSet<u64>,
     queued_levels: Vec<OwnedAnalysis>,
     level_busy: Arc<AtomicUsize>,
@@ -442,7 +449,7 @@ impl MixBufferCache {
                     if let Some(older) = older {
                         let dropped = std::mem::replace(&mut batch[older], job).analysis;
                         worker_level_busy.fetch_sub(1, Ordering::Relaxed);
-                        let superseded = (dropped.key, slot, LevelOutcome::Superseded, None);
+                        let superseded = dropped.result(LevelOutcome::Superseded, None);
                         if level_tx.send(superseded).is_err() {
                             return;
                         }
@@ -494,12 +501,7 @@ impl MixBufferCache {
                         }
                     };
                     if level_tx
-                        .send((
-                            analysis.key,
-                            analysis.slot,
-                            outcome,
-                            cache.degraded.then_some(retried),
-                        ))
+                        .send(analysis.result(outcome, cache.degraded.then_some(retried)))
                         .is_err()
                     {
                         return;
@@ -532,6 +534,7 @@ impl MixBufferCache {
             levels: HashMap::new(),
             level_failures: HashMap::new(),
             last_level: HashMap::new(),
+            level_slot_generations: HashMap::new(),
             level_used: HashSet::new(),
             queued_levels: Vec::new(),
             level_busy,
@@ -1016,7 +1019,9 @@ impl MixBufferCache {
                         }
                         changed = true;
                     }
-                    if let Some(slot) = slot {
+                    if let Some((slot, generation)) = slot
+                        && generation == self.level_slot_generation(Some(slot))
+                    {
                         self.last_level.insert(slot, level);
                     }
                 }
@@ -1027,11 +1032,17 @@ impl MixBufferCache {
                 }
                 LevelOutcome::Failed { error, measured } => {
                     if self.levels.remove(&key).is_some() {
+                        if slot.is_some_and(|(slot, generation)| {
+                            generation != self.level_slot_generation(Some(slot))
+                        }) {
+                            changed = true;
+                            continue;
+                        }
                         let previous = self.level_failures.get(&key).map(|f| &f.backoff);
                         let failed = FailedLevel {
                             backoff: Backoff::after(previous),
                             error,
-                            timeline: slot.map(|(timeline, ..)| timeline),
+                            timeline: slot.map(|((timeline, ..), _)| timeline),
                             measured,
                         };
                         self.level_failures.insert(key, failed);
@@ -1121,6 +1132,18 @@ impl MixBufferCache {
                 .stretched
                 .values()
                 .any(|stretch| matches!(stretch, Stretch::Pending(_)))
+    }
+
+    pub fn invalidate_track_levels(&mut self, timeline: TimelineId) {
+        self.last_level.retain(|(id, ..), _| *id != timeline);
+        self.level_failures
+            .retain(|_, failure| failure.timeline != Some(timeline));
+        *self.level_slot_generations.entry(timeline).or_default() += 1;
+    }
+
+    fn level_slot_generation(&self, slot: Option<AnalysisSlot>) -> u64 {
+        slot.and_then(|(id, ..)| self.level_slot_generations.get(&id).copied())
+            .unwrap_or_default()
     }
 }
 
@@ -1219,7 +1242,13 @@ impl AudioSource for MixBufferCache {
             .slot
             .and_then(|slot| self.last_level.get(&slot).copied());
         match self.levels.get(&key) {
-            Some(Some(level)) => LevelReading::Ready(*level),
+            Some(Some(level)) => {
+                let level = *level;
+                if let Some(slot) = analysis.slot {
+                    self.last_level.insert(slot, level);
+                }
+                LevelReading::Ready(level)
+            }
             Some(None) => LevelReading::Pending(last),
             None => {
                 if self
@@ -1232,6 +1261,7 @@ impl AudioSource for MixBufferCache {
                 self.queued_levels.push(OwnedAnalysis {
                     key,
                     slot: analysis.slot,
+                    slot_generation: self.level_slot_generation(analysis.slot),
                     timeline: analysis.timeline.clone(),
                     measured: analysis.measured,
                     mode: analysis.mode,

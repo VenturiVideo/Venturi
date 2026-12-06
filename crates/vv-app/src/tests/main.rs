@@ -41,7 +41,7 @@ fn switching_between_project_timelines_does_not_nest_them() {
     assert!(app.timeline_stack.is_empty());
 }
 
-fn make_timeline_with_clip(
+pub(super) fn make_timeline_with_clip(
     app: &mut VenturiApp,
     track_index: usize,
     start: FrameIdx,
