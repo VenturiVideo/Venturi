@@ -1592,6 +1592,8 @@ fn bench_processing_precision() {
 /// Export of the first `VV_BENCH_CLIPS` clip (`VV_BENCH_FRAMES` frames) for
 /// each available decoder and encoder: per stage, its fps and the share of
 /// it spent copying frames between system and GPU memory (issue #124).
+/// Encoders with wrong colors are measured too (ANV's experimental encode
+/// on Gen9): only their speed matters here.
 /// `cargo test --release -p vv-session bench_export_copies -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual measurement, not a correctness assertion"]
@@ -1618,23 +1620,23 @@ fn bench_export_copies() {
         .filter(|d| d.as_ref().is_none_or(vv_media::hw::available));
     for decoder in decoders {
         for &codec in vv_media::VideoCodec::choices() {
-            if !codec.is_available() {
-                continue;
-            }
             let mut settings = ExportSettings::new(dir.join("out.mp4"));
             settings.audio = None;
             settings.video = vv_media::VideoSettings::for_codec(codec);
             settings.hw_decode = decoder.clone().into_iter().collect();
             let progress = Mutex::new(ExportProgress::default());
-            export_timeline(
+            let exported = export_timeline(
                 &project,
                 timeline_id,
                 &settings,
                 0..frames,
                 &progress,
                 &AtomicBool::new(false),
-            )
-            .unwrap();
+            );
+            if let Err(e) = exported {
+                println!("SKIP decode {decoder:?} encode {codec:?}: {e}");
+                continue;
+            }
             let p = progress.into_inner().unwrap();
             let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.0}"));
             let stage = |stats: &StageStats| {
