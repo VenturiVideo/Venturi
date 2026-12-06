@@ -627,7 +627,7 @@ fn open_video_encoder(
 unsafe fn attach_vulkan_frames(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
 ) -> Result<(), crate::MediaError> {
-    use ash::vk::ImageUsageFlags;
+    use ash::vk;
     use ffmpeg::ffi;
     let check = |ret: i32| {
         if ret < 0 {
@@ -659,10 +659,24 @@ unsafe fn attach_vulkan_frames(
         frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
         frames_ctx.width = (*ctx).width;
         frames_ctx.height = (*ctx).height;
-        // Extra image usages can exclude NV12 from the H.264 encode profile.
         let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
-        vulkan.usage =
-            (ImageUsageFlags::TRANSFER_DST | ImageUsageFlags::VIDEO_ENCODE_SRC_KHR).as_raw() as _;
+        let device = &*(*frames_ctx.device_ctx)
+            .hwctx
+            .cast::<ffi::AVVulkanDeviceContext>();
+        if device.nb_enabled_dev_extensions > 0
+            && !device.enabled_dev_extensions.is_null()
+            && std::slice::from_raw_parts(
+                device.enabled_dev_extensions,
+                device.nb_enabled_dev_extensions as usize,
+            )
+            .iter()
+            .any(|name| std::ffi::CStr::from_ptr(*name) == ash::khr::video_maintenance1::NAME)
+        {
+            // Mutable-format images can be incompatible with the H.264 encode profile.
+            let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
+            vulkan.usage = usage.as_raw() as _;
+            vulkan.img_flags = vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR.as_raw();
+        }
         if let Err(e) = check(ffi::av_hwframe_ctx_init(frames)) {
             ffi::av_buffer_unref(&mut frames);
             return Err(e);
