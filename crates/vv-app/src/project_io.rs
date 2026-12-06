@@ -957,6 +957,7 @@ impl VenturiApp {
                 accelerator,
                 fps: export::StageStats::fps(stats),
                 busy_share: p.busy_share(stats),
+                copy_share: stats.copy_share(),
             };
             let pipeline = PipelineRows {
                 stages: [
@@ -1303,6 +1304,8 @@ struct StageRow {
     accelerator: Option<String>,
     fps: Option<f64>,
     busy_share: Option<f64>,
+    /// Of the busy time.
+    copy_share: Option<f64>,
 }
 
 /// The "pipeline speed" details of the export window.
@@ -1344,12 +1347,17 @@ impl PipelineRows {
                             ui.weak(format!("({accelerator})"));
                         }
                     });
-                    // One monospace label, so the two figures line up in columns.
-                    let share = stage
-                        .busy_share
-                        .map_or_else(String::new, |share| format!("{:.0}%", share * 100.0));
-                    let mut text =
-                        egui::RichText::new(format!("{}  {share:>4}", fps_text(stage.fps)));
+                    // One monospace label, so the figures line up in columns.
+                    let percent = |share: Option<f64>| {
+                        share.map_or_else(String::new, |share| format!("{:.0}%", share * 100.0))
+                    };
+                    let share = percent(stage.busy_share);
+                    let copy = percent(stage.copy_share);
+                    let mut text = egui::RichText::new(format!(
+                        "{}  {share:>4}  {} {copy:>4}",
+                        fps_text(stage.fps),
+                        t!("project.export_copy"),
+                    ));
                     if bottleneck == Some(i) {
                         text = text.color(ui.visuals().warn_fg_color);
                     }

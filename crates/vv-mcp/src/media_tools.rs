@@ -277,6 +277,11 @@ pub(crate) fn export_status(session: &Session, args: JobArgs) -> ToolResult {
             "compose": p.compose.fps(),
             "encode": p.encode.fps(),
         },
+        "stage_copy_share": {
+            "decode": p.decode.copy_share(),
+            "compose": p.compose.copy_share(),
+            "encode": p.encode.copy_share(),
+        },
         "error": p.error.as_ref().map(ToString::to_string),
     })))
 }

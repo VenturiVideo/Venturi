@@ -189,6 +189,9 @@ impl ExportProgress {
 pub struct StageStats {
     pub frames: FrameIdx,
     pub busy: std::time::Duration,
+    /// Of `busy`, moving frames between system and GPU memory: what
+    /// zero-copy would save (issue #124).
+    pub copy: std::time::Duration,
 }
 
 impl StageStats {
@@ -196,9 +199,15 @@ impl StageStats {
         rate(self.frames, self.busy)
     }
 
-    fn add(&mut self, busy: std::time::Duration) {
+    pub fn copy_share(&self) -> Option<f64> {
+        (!self.busy.is_zero())
+            .then(|| (self.copy.as_secs_f64() / self.busy.as_secs_f64()).min(1.0))
+    }
+
+    fn add(&mut self, busy: std::time::Duration, copy: std::time::Duration) {
         self.frames += 1;
         self.busy += busy;
+        self.copy += copy;
     }
 }
 
@@ -276,6 +285,8 @@ struct StreamingFrameProvider {
     hw: Vec<vv_media::HwDevice>,
     /// As `ExportProgress::decoders`.
     used: Vec<Option<vv_media::HwDevice>>,
+    /// HW frames downloaded since the last `take_transfer_time`.
+    transfer_time: std::time::Duration,
 }
 
 impl StreamingFrameProvider {
@@ -285,6 +296,10 @@ impl StreamingFrameProvider {
     fn sweep(&mut self) {
         let touched = std::mem::take(&mut self.touched);
         self.active.retain(|id, _| touched.contains(id));
+    }
+
+    fn take_transfer_time(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.transfer_time)
     }
 }
 
@@ -315,6 +330,10 @@ impl FrameProvider for StreamingFrameProvider {
         let path = item.path.clone();
         let is_image = item.meta.is_image();
 
+        let transferred = self
+            .active
+            .get(&clip.id)
+            .map_or(std::time::Duration::ZERO, |d| d.decoder.transfer_time());
         let decoder = match self.active.entry(clip.id) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(ActiveClipDecoder::open_for(
@@ -325,6 +344,7 @@ impl FrameProvider for StreamingFrameProvider {
             )?),
         };
         let frame = decoder.advance_to(source_frame)?;
+        self.transfer_time += decoder.decoder.transfer_time().saturating_sub(transferred);
         let device = decoder.decoder.hw_device();
         if !is_image && !self.used.iter().any(|used| used.as_ref() == device) {
             self.used.push(device.cloned());
@@ -465,8 +485,10 @@ pub fn export_timeline(
                     frame,
                     resolution,
                 );
+                // Compound clips compose on this thread: their uploads count here.
+                let copy = provider.take_transfer_time() + vv_render::take_copy_time();
                 let mut p = progress.lock().unwrap();
-                p.decode.add(t.elapsed());
+                p.decode.add(t.elapsed(), copy);
                 if p.decoders != provider.used {
                     p.decoders.clone_from(&provider.used);
                 }
@@ -484,7 +506,8 @@ pub fn export_timeline(
                 let t = std::time::Instant::now();
                 let composed = decoded
                     .map(|layers| compose_export_frame(compositor, &layers, output, settings));
-                progress.lock().unwrap().compose.add(t.elapsed());
+                let copy = vv_render::take_copy_time();
+                progress.lock().unwrap().compose.add(t.elapsed(), copy);
                 let failed = composed.is_err();
                 if composed_tx.send(composed).is_err() || failed {
                     return;
@@ -510,6 +533,7 @@ pub fn export_timeline(
                 Err(_) => return Err(ExportError::Cancelled),
             };
             let t = std::time::Instant::now();
+            let uploaded = encoder.upload_time();
             encoder
                 .write_video_frame(&frame_i420)
                 .map_err(ExportError::failed)?;
@@ -517,8 +541,9 @@ pub fn export_timeline(
                 audio.write_until(&mut encoder, frame + 1)?;
             }
 
+            let copy = encoder.upload_time() - uploaded;
             let mut p = progress.lock().unwrap();
-            p.encode.add(t.elapsed());
+            p.encode.add(t.elapsed(), copy);
             p.current_frame = frame - range.start + 1;
             p.elapsed = started.elapsed();
             if p.startup.is_none() {
