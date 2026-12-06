@@ -673,7 +673,8 @@ unsafe fn attach_vulkan_frames(
             .any(|name| std::ffi::CStr::from_ptr(*name) == ash::khr::video_maintenance1::NAME)
         {
             // Mutable-format images can be incompatible with the H.264 encode profile.
-            let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
+            let usage =
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
             vulkan.usage = usage.as_raw() as _;
             vulkan.img_flags = vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR.as_raw();
         }
