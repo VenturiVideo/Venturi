@@ -17,3 +17,7 @@ serde_json = "1.0.151"
 
 [dev-dependencies]
 vv-plugin = { path = "../vv-plugin", features = ["testing"] }
+# examples/vk_zero_copy.rs only.
+ash = "0.38"
+ffmpeg-next = "9.0.0"
+pollster = "1.0.1"

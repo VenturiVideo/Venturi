@@ -4765,6 +4765,9 @@ dependencies = [
 name = "vv-session"
 version = "0.8.5"
 dependencies = [
+ "ash",
+ "ffmpeg-next",
+ "pollster 1.0.1",
  "serde_json",
  "vv-audio",
  "vv-core",
