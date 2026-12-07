@@ -74,6 +74,8 @@ pub enum TimelineTool {
     Select,
     /// Slides the media under the clip, which keeps its place and length.
     Slip,
+    /// A click cuts the clip under the pointer; with Shift, every track.
+    Razor,
 }
 
 pub struct TimelineState {
@@ -711,6 +713,11 @@ enum PendingAction {
     /// Timeline color of the listed clips; `None` goes back to the default one.
     SetDisplayColor(Vec<ClipKey>, Option<vv_core::ClipColor>),
     /// Constant speed of the listed clips (see `vv_core::SetClipSpeed`).
+    /// Cuts at `frame` the listed clips, or every unlocked track if `None`.
+    Razor {
+        frame: FrameIdx,
+        clips: Option<Vec<ClipKey>>,
+    },
     /// Slides the content of the listed clips (see `vv_core::SlipClip`).
     Slip {
         clips: Vec<ClipKey>,
@@ -2750,6 +2757,7 @@ pub fn show_timeline(
                 // position.
                 let mut gesture_finished = false;
                 let mut edge_cursor: Option<(egui::Pos2, EdgeCursor)> = None;
+                let mut razor_hover: Option<FrameIdx> = None;
                 // The mirror marker on the neighbor must be drawn after the whole loop,
                 // not during the iteration of the clip under the pointer: if the
                 // neighbor comes later in `draw_order` (the common case, more recent
@@ -3312,8 +3320,28 @@ pub fn show_timeline(
                     };
                     let idle_hover = resp.hovered() && state.gesture.is_none();
                     let slip_tool = state.tool == TimelineTool::Slip;
-                    let select_hover = idle_hover && !slip_tool;
+                    let razor_tool = state.tool == TimelineTool::Razor;
+                    let select_hover = idle_hover && !slip_tool && !razor_tool;
+                    let razor_frame = |pos: egui::Pos2| {
+                        let raw = (((pos.x - origin.x) / px_per_frame).round() as FrameIdx).max(0);
+                        snap_frame(
+                            raw,
+                            0,
+                            &visuals,
+                            &[],
+                            &[state.playhead],
+                            px_per_frame,
+                            snapping_enabled,
+                        )
+                    };
                     if idle_hover
+                        && razor_tool
+                        && !visual.locked
+                        && let Some(pos) = resp.hover_pos()
+                    {
+                        razor_hover = Some(razor_frame(pos));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    } else if idle_hover
                         && slip_tool
                         && !visual.locked
                         && matches!(visual.clip.source, ClipSource::Media(_))
@@ -3364,7 +3392,25 @@ pub fn show_timeline(
                                     == TransitionSelection::Crossing(d.track_index, d.left_clip)
                             })
                     };
-                    if resp.drag_started() && slip_tool {
+                    if razor_tool {
+                        if resp.clicked()
+                            && !visual.locked
+                            && let Some(pos) = resp.interact_pointer_pos()
+                        {
+                            let clips = (!ui.input(|i| i.modifiers.shift)).then(|| {
+                                expand_to_linked_groups(
+                                    &visuals,
+                                    [(visual.track_index, visual.clip.id)],
+                                )
+                                .into_iter()
+                                .collect()
+                            });
+                            pending = Some(PendingAction::Razor {
+                                frame: razor_frame(pos),
+                                clips,
+                            });
+                        }
+                    } else if resp.drag_started() && slip_tool {
                         begin_slip(state, &visuals, project, &track_kinds, visual);
                     } else if resp.drag_started() {
                         // `press_origin` and not the current position: egui declares the drag after a
@@ -3848,6 +3894,27 @@ pub fn show_timeline(
                             ui.ctx(),
                             pos,
                             format!("{sign}{}", format_duration(shift.abs(), fps)),
+                        );
+                    }
+                }
+                if let Some(frame) = razor_hover {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let x = origin.x + frame as f32 * px_per_frame;
+                    let hovered = ui.input(|i| i.pointer.latest_pos());
+                    for v in visuals.iter().filter(|v| {
+                        !v.locked
+                            && frame > v.clip.timeline_start
+                            && frame < v.clip.timeline_end()
+                            && (shift
+                                || hovered.is_some_and(|p| {
+                                    let top = origin.y + row_y[v.track_index];
+                                    p.y >= top && p.y < top + row_height
+                                }))
+                    }) {
+                        let y = origin.y + row_y[v.track_index];
+                        painter.line_segment(
+                            [egui::pos2(x, y), egui::pos2(x, y + row_height)],
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 80, 80)),
                         );
                     }
                 }
@@ -5566,6 +5633,10 @@ fn apply_pending_action(
                 return;
             }
             vv_core::edit::move_clips(project, history, timeline_id, moves);
+        }
+        PendingAction::Razor { frame, clips } => {
+            let only: Option<BTreeSet<ClipKey>> = clips.map(|clips| clips.into_iter().collect());
+            vv_core::edit::split_clips(project, history, timeline_id, frame, only.as_ref());
         }
         PendingAction::Slip { clips, delta } => {
             vv_core::edit::slip_clips(project, history, timeline_id, &clips, delta);

@@ -52,12 +52,13 @@ pub enum Action {
     AddMarker,
     SelectTool,
     SlipTool,
+    RazorTool,
     OpenCompound,
     ExitCompound,
 }
 
 impl Action {
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 41] = [
         Action::TogglePlayback,
         Action::FastPlayback,
         Action::StepBackward,
@@ -96,6 +97,7 @@ impl Action {
         Action::AddMarker,
         Action::SelectTool,
         Action::SlipTool,
+        Action::RazorTool,
         Action::OpenCompound,
         Action::ExitCompound,
     ];
@@ -141,6 +143,7 @@ impl Action {
             Action::AddMarker => "add_marker",
             Action::SelectTool => "select_tool",
             Action::SlipTool => "slip_tool",
+            Action::RazorTool => "razor_tool",
             Action::OpenCompound => "open_compound",
             Action::ExitCompound => "exit_compound",
         }
@@ -193,6 +196,7 @@ impl Action {
             | Action::AddMarker
             | Action::SelectTool
             | Action::SlipTool
+            | Action::RazorTool
             | Action::OpenCompound
             | Action::ExitCompound => {
                 t!("action_category.timeline")
@@ -268,7 +272,8 @@ impl Action {
             Action::ZoomOut => vec![ctrl(Key::Minus)],
             Action::AddMarker => vec![plain(Key::M)],
             Action::SelectTool => vec![plain(Key::V)],
-            Action::SlipTool => vec![plain(Key::B)],
+            Action::SlipTool => vec![plain(Key::C)],
+            Action::RazorTool => vec![plain(Key::B)],
             Action::OpenCompound => vec![plain(Key::Enter)],
             Action::ExitCompound => vec![Shortcut {
                 alt: true,

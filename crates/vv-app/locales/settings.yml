@@ -336,3 +336,6 @@ action.select_tool:
 action.slip_tool:
   en: Slip tool
   it: Strumento slip
+action.razor_tool:
+  en: Razor tool
+  it: Strumento lametta

@@ -58,6 +58,19 @@ fn clear_mark_shortcuts_use_alt_i_o_and_x() {
 }
 
 #[test]
+fn the_razor_tool_is_on_b_and_slip_on_c() {
+    let keymap = Keymap::default();
+    assert_eq!(
+        keymap.shortcuts(Action::RazorTool),
+        &[Shortcut::plain(egui::Key::B)]
+    );
+    assert_eq!(
+        keymap.shortcuts(Action::SlipTool),
+        &[Shortcut::plain(egui::Key::C)]
+    );
+}
+
+#[test]
 fn assigning_a_shortcut_takes_it_away_from_other_actions() {
     let mut keymap = Keymap::default();
     let stolen = keymap.assign(Action::Split, Some(0), Shortcut::plain(egui::Key::D));

@@ -4004,6 +4004,24 @@ fn timeline_tool_button(
                     ));
                 }
             }
+            // A blade over the line it cuts.
+            timeline_ui::TimelineTool::Razor => {
+                let blade = [
+                    (-8.0, -2.0),
+                    (-5.0, -7.0),
+                    (8.0, -7.0),
+                    (8.0, 0.0),
+                    (-8.0, 0.0),
+                ]
+                .map(|(x, y)| c + egui::vec2(x, y));
+                painter.add(egui::Shape::closed_line(blade.to_vec(), stroke));
+                painter.add(egui::Shape::dashed_line(
+                    &[c + egui::vec2(0.0, 2.0), c + egui::vec2(0.0, 8.0)],
+                    stroke,
+                    2.0,
+                    1.5,
+                ));
+            }
         }
     }
     response
@@ -4879,6 +4897,10 @@ impl VenturiApp {
                         timeline_tool_button(ui, tool, timeline_ui::TimelineTool::Slip)
                             .on_hover_text(
                                 keymap.menu_label(&t!("toolbar.slip_tool"), Action::SlipTool),
+                            );
+                        timeline_tool_button(ui, tool, timeline_ui::TimelineTool::Razor)
+                            .on_hover_text(
+                                keymap.menu_label(&t!("toolbar.razor_tool"), Action::RazorTool),
                             );
                     });
                 });

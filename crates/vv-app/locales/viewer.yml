@@ -42,6 +42,10 @@ toolbar.select_tool:
   en: "Selection: drag clips to move them, their edges to trim"
   it: "Selezione: trascina le clip per spostarle, i bordi per rifilarle"
 
+toolbar.razor_tool:
+  en: "Razor: click a clip to cut it there (Shift: all tracks)"
+  it: "Lametta: clicca una clip per tagliarla in quel punto (Maiusc: tutte le tracce)"
+
 toolbar.slip_tool:
   en: "Slip: drag a clip to slide its content, keeping its place and length"
   it: "Slip: trascina una clip per far scorrere il contenuto, senza cambiarne posizione e durata"

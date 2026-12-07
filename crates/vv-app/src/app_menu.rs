@@ -78,6 +78,9 @@ impl VenturiApp {
             if pressed(Action::SlipTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Slip;
             }
+            if pressed(Action::RazorTool) {
+                self.timeline_state.tool = timeline_ui::TimelineTool::Razor;
+            }
             if pressed(Action::ToggleDisabled) {
                 self.toggle_disabled_selected();
             }
