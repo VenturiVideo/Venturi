@@ -16,6 +16,9 @@ use crate::i18n::Language;
 pub enum Action {
     TogglePlayback,
     FastPlayback,
+    ShuttleReverse,
+    ShuttlePause,
+    ShuttleForward,
     StepBackward,
     StepForward,
     MarkIn,
@@ -35,6 +38,7 @@ pub enum Action {
     Delete,
     RippleDelete,
     Split,
+    SplitAll,
     ToggleDisabled,
     RetimeControls,
     SelectAll,
@@ -52,14 +56,18 @@ pub enum Action {
     AddMarker,
     SelectTool,
     SlipTool,
+    RazorTool,
     OpenCompound,
     ExitCompound,
 }
 
 impl Action {
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 45] = [
         Action::TogglePlayback,
         Action::FastPlayback,
+        Action::ShuttleReverse,
+        Action::ShuttlePause,
+        Action::ShuttleForward,
         Action::StepBackward,
         Action::StepForward,
         Action::MarkIn,
@@ -79,6 +87,7 @@ impl Action {
         Action::Delete,
         Action::RippleDelete,
         Action::Split,
+        Action::SplitAll,
         Action::ToggleDisabled,
         Action::RetimeControls,
         Action::SelectAll,
@@ -96,6 +105,7 @@ impl Action {
         Action::AddMarker,
         Action::SelectTool,
         Action::SlipTool,
+        Action::RazorTool,
         Action::OpenCompound,
         Action::ExitCompound,
     ];
@@ -105,6 +115,9 @@ impl Action {
         match self {
             Action::TogglePlayback => "toggle_playback",
             Action::FastPlayback => "fast_playback",
+            Action::ShuttleReverse => "shuttle_reverse",
+            Action::ShuttlePause => "shuttle_pause",
+            Action::ShuttleForward => "shuttle_forward",
             Action::StepBackward => "step_backward",
             Action::StepForward => "step_forward",
             Action::MarkIn => "mark_in",
@@ -124,6 +137,7 @@ impl Action {
             Action::Delete => "delete",
             Action::RippleDelete => "ripple_delete",
             Action::Split => "split",
+            Action::SplitAll => "split_all",
             Action::ToggleDisabled => "toggle_disabled",
             Action::RetimeControls => "retime_controls",
             Action::SelectAll => "select_all",
@@ -141,6 +155,7 @@ impl Action {
             Action::AddMarker => "add_marker",
             Action::SelectTool => "select_tool",
             Action::SlipTool => "slip_tool",
+            Action::RazorTool => "razor_tool",
             Action::OpenCompound => "open_compound",
             Action::ExitCompound => "exit_compound",
         }
@@ -157,6 +172,9 @@ impl Action {
         match self {
             Action::TogglePlayback
             | Action::FastPlayback
+            | Action::ShuttleReverse
+            | Action::ShuttlePause
+            | Action::ShuttleForward
             | Action::StepBackward
             | Action::StepForward
             | Action::MarkIn
@@ -176,6 +194,7 @@ impl Action {
             | Action::Delete
             | Action::RippleDelete
             | Action::Split
+            | Action::SplitAll
             | Action::ToggleDisabled
             | Action::RetimeControls
             | Action::SelectAll
@@ -193,6 +212,7 @@ impl Action {
             | Action::AddMarker
             | Action::SelectTool
             | Action::SlipTool
+            | Action::RazorTool
             | Action::OpenCompound
             | Action::ExitCompound => {
                 t!("action_category.timeline")
@@ -212,6 +232,9 @@ impl Action {
         match self {
             Action::TogglePlayback => vec![plain(Key::Space)],
             Action::FastPlayback => vec![plain(Key::A)],
+            Action::ShuttleReverse => vec![plain(Key::J)],
+            Action::ShuttlePause => vec![plain(Key::K)],
+            Action::ShuttleForward => vec![plain(Key::L)],
             Action::StepBackward => vec![plain(Key::ArrowLeft)],
             Action::StepForward => vec![plain(Key::ArrowRight)],
             Action::MarkIn => vec![plain(Key::I)],
@@ -248,6 +271,7 @@ impl Action {
             // ISO key between left Shift and Z ("<" on Italian layouts).
             Action::RippleDelete => vec![plain(Key::IntlBackslash)],
             Action::Split => vec![plain(Key::T)],
+            Action::SplitAll => vec![ctrl_shift(Key::B)],
             Action::ToggleDisabled => vec![plain(Key::D)],
             Action::RetimeControls => vec![ctrl(Key::R)],
             Action::SelectAll => vec![ctrl(Key::A)],
@@ -268,7 +292,8 @@ impl Action {
             Action::ZoomOut => vec![ctrl(Key::Minus)],
             Action::AddMarker => vec![plain(Key::M)],
             Action::SelectTool => vec![plain(Key::V)],
-            Action::SlipTool => vec![plain(Key::B)],
+            Action::SlipTool => vec![plain(Key::C)],
+            Action::RazorTool => vec![plain(Key::B)],
             Action::OpenCompound => vec![plain(Key::Enter)],
             Action::ExitCompound => vec![Shortcut {
                 alt: true,

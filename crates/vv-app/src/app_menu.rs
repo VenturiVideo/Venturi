@@ -69,6 +69,9 @@ impl VenturiApp {
             if pressed(Action::Split) {
                 self.split_at_playhead();
             }
+            if pressed(Action::SplitAll) {
+                self.split_all_at_playhead();
+            }
             if pressed(Action::SelectTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Select;
             }
@@ -77,6 +80,9 @@ impl VenturiApp {
             exit_compound |= pressed(Action::ExitCompound);
             if pressed(Action::SlipTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Slip;
+            }
+            if pressed(Action::RazorTool) {
+                self.timeline_state.tool = timeline_ui::TimelineTool::Razor;
             }
             if pressed(Action::ToggleDisabled) {
                 self.toggle_disabled_selected();
@@ -110,6 +116,25 @@ impl VenturiApp {
             }
             if pressed(Action::FastPlayback) {
                 self.handle_fast_playback_key();
+            }
+            // "k" held turns "j" / "l" into frame steps, repeating with the key.
+            let k_held = keymap.down(Action::ShuttlePause, i);
+            if pressed(Action::ShuttleReverse) {
+                if k_held {
+                    self.step_frames(-1);
+                } else {
+                    self.handle_shuttle(false);
+                }
+            }
+            if pressed(Action::ShuttleForward) {
+                if k_held {
+                    self.step_frames(1);
+                } else {
+                    self.handle_shuttle(true);
+                }
+            }
+            if pressed(Action::ShuttlePause) {
+                self.handle_pause_key();
             }
             if pressed(Action::SelectAll) {
                 // Same rule as Del: the panel with the last click
@@ -456,6 +481,14 @@ impl VenturiApp {
                             .clicked()
                         {
                             self.split_at_playhead();
+                            ui.close();
+                        }
+                        if ui
+                            .button(keymap.menu_label(&t!("menu.split_all"), Action::SplitAll))
+                            .on_hover_text(t!("menu.split_all_hint"))
+                            .clicked()
+                        {
+                            self.split_all_at_playhead();
                             ui.close();
                         }
                     })

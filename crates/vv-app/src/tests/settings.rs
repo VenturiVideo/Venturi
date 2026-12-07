@@ -58,6 +58,31 @@ fn clear_mark_shortcuts_use_alt_i_o_and_x() {
 }
 
 #[test]
+fn the_razor_tool_is_on_b_and_slip_on_c() {
+    let keymap = Keymap::default();
+    assert_eq!(
+        keymap.shortcuts(Action::RazorTool),
+        &[Shortcut::plain(egui::Key::B)]
+    );
+    assert_eq!(
+        keymap.shortcuts(Action::SlipTool),
+        &[Shortcut::plain(egui::Key::C)]
+    );
+}
+
+#[test]
+fn the_shuttle_keys_are_j_k_l() {
+    let keymap = Keymap::default();
+    for (action, key) in [
+        (Action::ShuttleReverse, egui::Key::J),
+        (Action::ShuttlePause, egui::Key::K),
+        (Action::ShuttleForward, egui::Key::L),
+    ] {
+        assert_eq!(keymap.shortcuts(action), &[Shortcut::plain(key)]);
+    }
+}
+
+#[test]
 fn assigning_a_shortcut_takes_it_away_from_other_actions() {
     let mut keymap = Keymap::default();
     let stolen = keymap.assign(Action::Split, Some(0), Shortcut::plain(egui::Key::D));
@@ -553,5 +578,16 @@ fn the_scanned_state_is_written_as_before() {
     assert_eq!(
         written(Some(Vec::new())),
         (serde_json::json!([]), serde_json::json!(true))
+    );
+}
+
+#[test]
+fn split_all_is_ctrl_shift_b() {
+    assert_eq!(
+        Keymap::default().shortcuts(Action::SplitAll),
+        &[Shortcut {
+            shift: true,
+            ..Shortcut::ctrl(egui::Key::B)
+        }]
     );
 }
