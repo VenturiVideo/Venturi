@@ -69,6 +69,9 @@ impl VenturiApp {
             if pressed(Action::Split) {
                 self.split_at_playhead();
             }
+            if pressed(Action::SplitAll) {
+                self.split_all_at_playhead();
+            }
             if pressed(Action::SelectTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Select;
             }
@@ -456,6 +459,14 @@ impl VenturiApp {
                             .clicked()
                         {
                             self.split_at_playhead();
+                            ui.close();
+                        }
+                        if ui
+                            .button(keymap.menu_label(&t!("menu.split_all"), Action::SplitAll))
+                            .on_hover_text(t!("menu.split_all_hint"))
+                            .clicked()
+                        {
+                            self.split_all_at_playhead();
                             ui.close();
                         }
                     })

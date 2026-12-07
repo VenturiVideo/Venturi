@@ -35,6 +35,7 @@ pub enum Action {
     Delete,
     RippleDelete,
     Split,
+    SplitAll,
     ToggleDisabled,
     RetimeControls,
     SelectAll,
@@ -57,7 +58,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 41] = [
         Action::TogglePlayback,
         Action::FastPlayback,
         Action::StepBackward,
@@ -79,6 +80,7 @@ impl Action {
         Action::Delete,
         Action::RippleDelete,
         Action::Split,
+        Action::SplitAll,
         Action::ToggleDisabled,
         Action::RetimeControls,
         Action::SelectAll,
@@ -124,6 +126,7 @@ impl Action {
             Action::Delete => "delete",
             Action::RippleDelete => "ripple_delete",
             Action::Split => "split",
+            Action::SplitAll => "split_all",
             Action::ToggleDisabled => "toggle_disabled",
             Action::RetimeControls => "retime_controls",
             Action::SelectAll => "select_all",
@@ -176,6 +179,7 @@ impl Action {
             | Action::Delete
             | Action::RippleDelete
             | Action::Split
+            | Action::SplitAll
             | Action::ToggleDisabled
             | Action::RetimeControls
             | Action::SelectAll
@@ -248,6 +252,7 @@ impl Action {
             // ISO key between left Shift and Z ("<" on Italian layouts).
             Action::RippleDelete => vec![plain(Key::IntlBackslash)],
             Action::Split => vec![plain(Key::T)],
+            Action::SplitAll => vec![ctrl_shift(Key::B)],
             Action::ToggleDisabled => vec![plain(Key::D)],
             Action::RetimeControls => vec![ctrl(Key::R)],
             Action::SelectAll => vec![ctrl(Key::A)],

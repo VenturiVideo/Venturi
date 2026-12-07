@@ -279,6 +279,9 @@ action.ripple_delete:
 action.split:
   en: Split at playhead
   it: Dividi al playhead
+action.split_all:
+  en: Split all tracks at the playhead
+  it: Dividi tutte le tracce al playhead
 action.toggle_disabled:
   en: Disable/enable clip
   it: Disattiva/attiva clip

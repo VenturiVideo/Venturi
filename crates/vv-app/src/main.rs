@@ -3518,6 +3518,21 @@ impl VenturiApp {
         }
     }
 
+    /// Cuts every clip under the playhead on the unlocked tracks,
+    /// whatever is selected.
+    fn split_all_at_playhead(&mut self) {
+        let Some(timeline_id) = self.timeline_id else {
+            return;
+        };
+        vv_core::edit::split_clips(
+            &mut self.session.project,
+            &mut self.session.history,
+            timeline_id,
+            self.timeline_state.playhead,
+            None,
+        );
+    }
+
     /// Cuts at the playhead the selected clips covering it or, without a
     /// selection, all of them. When the selection is already cut there,
     /// cuts every other clip under the playhead instead.
