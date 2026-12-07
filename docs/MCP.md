@@ -151,6 +151,7 @@ Every call below is one undo step.
 |---|---|
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
+| `transcribe(media_id, stream?, start?, end?)` | The words spoken in a range of media frames (default the whole media), verbatim, each with its frames: see [Transcribing](#transcribing) |
 
 ### Export
 
@@ -207,69 +208,50 @@ transcribes the audio and cuts by timestamps the same way (see below).
 
 ## Transcribing
 
-Venturi does not transcribe yet, so an agent that needs the words (repeated
-takes, cutting by script) runs a speech-to-text tool of its own, such as
-whisper.cpp or faster-whisper. To keep that fast and cheap:
+`transcribe` gives the words spoken in one audio stream of a media, so an
+agent can cut by words: repeated takes, false starts, a script.
 
-- **Install it once**, not in a throwaway environment for every session.
-  The repository has one ready in `container/whisper/` (faster-whisper,
-  word timestamps), built once and reused:
+```json
+{"media_id": "1", "stream": 0, "fps": {"num": 60, "den": 1, "value": 60.0},
+ "start": 1500, "end": 3000,
+ "words": [{"s": 1678, "e": 1688, "w": "più", "c": 1.0}, ...]}
+```
 
-  ```sh
-  mkdir -p ~/.cache/whisper-models   # model cache, downloaded on first use
-  cd container/whisper
-  MEDIA_DIR=/path/to/media podman compose run --rm whisper piece.wav --language it
-  ```
+`s` is the word's first media frame, `e` the frame after its last, `w` the
+word, `c` its confidence (0-1; low on mumbled or cut-off words). A word
+belongs to the range its middle falls in.
 
-  With an NVIDIA GPU and the NVIDIA Container Toolkit (CDI), run the
-  `whisper-gpu` service instead of `whisper`: same arguments, much
-  faster (under a minute for 3 minutes of audio with `crisper`).
+- **Verbatim, with times to about 20 ms.** The model is a CTC one
+  ([wav2vec2-large-xlsr-53-italian](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian)):
+  it writes what it hears, frame by frame, without rewriting it into fluent
+  text. False starts, repeated takes and cut-off words (`l'alt`, `interval`)
+  stay. Hesitations (eh, ehm) come out as `e`/`ee`, usually long and with low
+  confidence. Spelling is phonetic and words are sometimes glued or split;
+  foreign and technical words come out garbled (`tamnail`). It is trained on
+  Italian.
+- **Cut between words.** A word's `e` tends to fall early (the model marks a
+  character where it is clearest), so put each cut edge in the gap between
+  two words, e.g. its middle, not on a word's frames.
+- **Transcribe only what the timeline uses.** Pass the clips'
+  `source_in`/`source_out` as `start`/`end`, merged per media; the edges are
+  heard with a second of margin, so words there come out whole.
+- **It is cached.** Per media file (by content) and stream, in
+  `$XDG_CACHE_HOME/venturi/transcripts`: asking again for a range already
+  transcribed answers at once, and a range overlapping one transcribed only
+  transcribes the rest. The media's frames do not change when the timeline
+  does, so there is no need to transcribe again after editing.
+- **Cost.** The first call downloads the model from Hugging Face (1.3 GB,
+  once, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
+  at about 5× real time on a desktop machine; loading the model takes a few
+  seconds per call.
+- **Cut with media frames.** `delete_ranges` with `media_id` takes those
+  frames as they are and finds the material on the timeline, even after
+  earlier cuts.
 
-  The file path is relative to `MEDIA_DIR`; `--stream N` picks an audio
-  stream of a video, `--model` the model (default `crisper`, below). It
-  writes `piece.wav.transcript.json` next to the input:
-  `segments` with `start`/`end`/`text` in seconds and `words` as
-  `{s, e, w}`, plus `pauses` (`{s, e}`, stretches quieter than `--pause-db`,
-  default −45 dBFS, lasting at least `--min-pause`, default 0.3 s). The
-  audio is transcribed in independent pieces of about `--chunk` seconds
-  (default 10), split at those pauses: decoding long windows, each
-  conditioned on the text before, merges retakes into one sentence, loops
-  on a word or drops whole passages. A whisper.cpp or
-  `pipx install faster-whisper` already on the system works as well, with
-  those problems.
-- **`crisper` finds repeated takes.**
-  [CrisperWhisper](https://huggingface.co/nyrahealth/faster_CrisperWhisper)
-  (about 3 GB) transcribes verbatim, keeping false starts and retakes; plain
-  Whisper writes clean text and merges them into one fluent sentence
-  (stretching a word over a second or more), so they vanish from the
-  transcript. Trained on English and German, `crisper` spells other
-  languages badly (glued words, `blocked_out_string…` tokens) and its word
-  times drift by a few tenths of a second: use it to find which takes
-  repeat, keep the last complete one, and put each cut edge inside one of
-  the `pauses` rather than on a word time. When readable text matters more
-  than every retake (cutting by a script in another language),
-  `--model medium` (about 1.5 GB) spells it properly.
-- **Don't analyse audio on the host**: its Python may lack numpy. The
-  transcript's `pauses` and `get_audio_levels` cover the cut edges; any
-  other script runs in the container, where numpy is installed and
-  `MEDIA_DIR` is `/work`:
-  `podman compose run --rm --entrypoint python whisper script.py`.
-- **Transcribe only what the timeline uses.** A timeline often takes a few
-  seconds out of a long recording. `get_timeline` gives each clip's media
-  and `source_in`/`source_out` (media frames): merge the ranges per media,
-  widen each by about 2 seconds on both sides (clamped to the media) so the
-  words at the edges are not cut, and extract just those pieces into
-  `MEDIA_DIR`, e.g.
-  `ffmpeg -ss <start s> -to <end s> -i media.mp4 -map 0:a:<stream> -ac 1 -ar 16000 piece.wav`
-  (seconds = frame ÷ the media's fps, from `get_project`). Transcribe the
-  pieces, not the whole file.
-- **Keep the times in the media's frames**: add each piece's start back to
-  the word times, then frame = seconds × media fps. Cut with
-  `delete_ranges` and `media_id`, which takes exactly those frames and finds
-  them on the timeline, even after earlier cuts.
-- **Keep the transcript** of a media for the rest of the session instead of
-  transcribing it again after every edit: the media's frames do not change
-  when the timeline does.
+For readable text in another language, a Whisper container is in
+`container/whisper/` (faster-whisper, word timestamps): its text reads
+better, but it merges retakes into one fluent sentence and its word times
+are off by a few tenths of a second.
 
 ## Screenshots of web pages
 

@@ -23,11 +23,10 @@ with ripple keeps audio and video in sync. \
 Every result describing a timeline carries its `revision`; pass it back as `if_revision` \
 when editing, so an edit computed on a timeline that changed meanwhile (the user may be \
 editing it too) is refused instead of landing in the wrong place. \
-Venturi does not transcribe. To cut by words (repeated takes, a script), use a \
-speech-to-text tool installed once (Venturi's repository has one in container/whisper/), \
-transcribe only the media ranges the timeline uses (clips' source_in/source_out, about \
-2 s of margin each side), not whole files, keep the times as media frames and cut with \
-delete_ranges and media_id. Details in docs/MCP.md, section Transcribing.";
+To cut by words (repeated takes, a script), `transcribe` the media ranges the timeline \
+uses (clips' source_in/source_out), not whole files: the words come with their media \
+frames, so cut with delete_ranges and media_id, each edge in the gap between two words. \
+Details in docs/MCP.md, section Transcribing.";
 
 type ToolReturn = Result<CallToolResult, ErrorData>;
 
@@ -280,6 +279,13 @@ impl VenturiServer {
     )]
     async fn get_audio_levels(&self, Parameters(args): Parameters<AudioLevelsArgs>) -> ToolReturn {
         self.call(ToolCall::GetAudioLevels(args)).await
+    }
+
+    #[tool(
+        description = "Words spoken in an audio stream of a media, with their media frames: `s` first frame, `e` frame after the last, `w` the word, `c` confidence 0-1. Verbatim (Italian model): false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. The first call downloads the model (1.3 GB, once); it runs at about 5x real time on the CPU and is cached per media, so asking again for a range already transcribed is instant."
+    )]
+    async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
+        self.call(ToolCall::Transcribe(args)).await
     }
 
     #[tool(

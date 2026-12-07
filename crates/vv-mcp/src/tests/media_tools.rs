@@ -298,3 +298,38 @@ fn export_runs_in_the_background_and_reports_its_state() {
         crate::Dispatch::Handled(Ok(_))
     ));
 }
+
+#[test]
+fn transcribe_refuses_what_it_cannot_transcribe() {
+    let dir = test_dir("transcribe-args");
+    let mut session = Session::default();
+    let audio = media_id(&import(&mut session, &[&silence_then_tone(&dir)]));
+    let video = media_id(&import(&mut session, &[&numbered_frames(&dir)]));
+    let args = |media: &str, stream, start, end| TranscribeArgs {
+        media_id: media.into(),
+        stream,
+        start,
+        end,
+    };
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&audio, Some(1), None, None))
+        ),
+        "the media has 1 audio streams"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&video, None, None, None))
+        ),
+        "the media has 0 audio streams"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&audio, None, Some(10), Some(10)))
+        ),
+        "empty range 10..10"
+    );
+}

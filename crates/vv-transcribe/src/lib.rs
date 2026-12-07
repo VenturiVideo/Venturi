@@ -1,0 +1,118 @@
+//! Speech to text with word times, verbatim: a CTC model (wav2vec2 XLSR-53
+//! fine-tuned on Italian) writes what it hears, false starts and cut-off
+//! words included, and places each word within a frame (20 ms). Run by
+//! tract, like the VAD.
+
+mod chunks;
+mod ctc;
+pub mod download;
+mod model;
+
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+
+use serde::{Deserialize, Serialize};
+
+pub use model::Model;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+/// Names the model in caches: a transcript made by another is stale.
+pub const MODEL_ID: &str = "wav2vec2-large-xlsr-53-italian";
+/// Pieces run at once: past a few, they slow each other down (memory
+/// bandwidth), and each holds its activations.
+const MAX_THREADS: usize = 6;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Word {
+    /// Seconds from the first sample given.
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Mean probability of its characters, in [0, 1]: low on mumbled or
+    /// cut-off words.
+    pub confidence: f32,
+}
+
+fn normalized(samples: &[f32]) -> Vec<f32> {
+    let n = samples.len().max(1) as f32;
+    let mean = samples.iter().sum::<f32>() / n;
+    let variance = samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n;
+    let scale = 1.0 / (variance + 1e-7).sqrt();
+    samples.iter().map(|s| (s - mean) * scale).collect()
+}
+
+/// Words of mono 16 kHz `samples`. `on_progress` gets the seconds done so
+/// far, in no particular order of the pieces, and can stop the work.
+pub fn transcribe(
+    model: &Model,
+    samples: &[f32],
+    mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
+) -> Result<Vec<Word>, String> {
+    let pieces = chunks::split(samples);
+    let results: Vec<Mutex<Option<Vec<Word>>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_THREADS)
+        .min(pieces.len().max(1));
+    let (done_tx, done_rx) = mpsc::channel::<Result<usize, String>>();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let done_tx = done_tx.clone();
+            let (pieces, results, next, stop) = (&pieces, &results, &next, &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(from, to)) = pieces.get(i) else {
+                        break;
+                    };
+                    let words = model.logits(normalized(&samples[from..to])).map(|logits| {
+                        let offset = from as f64 / SAMPLE_RATE as f64;
+                        let secs_per_frame = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
+                        ctc::decode(&logits)
+                            .into_iter()
+                            .map(|w| Word {
+                                start: offset + w.start as f64 * secs_per_frame,
+                                end: offset + w.end as f64 * secs_per_frame,
+                                text: w.text,
+                                confidence: w.confidence,
+                            })
+                            .collect()
+                    });
+                    let report = words.map(|words| {
+                        *results[i].lock().unwrap() = Some(words);
+                        to - from
+                    });
+                    if done_tx.send(report).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done_tx);
+        let mut done = 0usize;
+        let mut outcome = Ok(());
+        for report in done_rx {
+            match report {
+                Ok(samples_done) => {
+                    done += samples_done;
+                    if on_progress(done as f64 / SAMPLE_RATE as f64).is_break() {
+                        outcome = Err("cancelled".to_string());
+                    }
+                }
+                Err(e) => outcome = Err(e),
+            }
+            if outcome.is_err() {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        outcome
+    })?;
+    Ok(results
+        .into_iter()
+        .flat_map(|r| r.into_inner().unwrap().unwrap_or_default())
+        .collect())
+}

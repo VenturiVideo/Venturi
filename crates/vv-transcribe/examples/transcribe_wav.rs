@@ -1,0 +1,49 @@
+//! `cargo run --release -p vv-transcribe --example transcribe_wav -- speech.wav [weights dir]`
+//! with a 16-bit mono 16 kHz WAV: prints one word per line.
+
+use std::ops::ControlFlow;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let wav = args
+        .next()
+        .ok_or("usage: transcribe_wav speech.wav [weights dir]")?;
+    let dir = args.next().map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/venturi/models")
+    });
+    let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
+    let data = bytes
+        .windows(4)
+        .position(|w| w == b"data")
+        .ok_or("not a WAV file")?
+        + 8;
+    let samples: Vec<f32> = bytes[data..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
+        .collect();
+    let started = Instant::now();
+    let weights = vv_transcribe::download::ensure_weights(&dir, |done, total| {
+        eprint!("\rdownloading {}/{} MB", done >> 20, total >> 20);
+        ControlFlow::Continue(())
+    })?;
+    let model = vv_transcribe::Model::load(&weights)?;
+    eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
+    let started = Instant::now();
+    let words = vv_transcribe::transcribe(&model, &samples, |_| ControlFlow::Continue(()))?;
+    let secs = samples.len() as f64 / vv_transcribe::SAMPLE_RATE as f64;
+    eprintln!(
+        "{secs:.0}s of audio in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    for w in words {
+        println!(
+            "{:8.2} {:8.2} {:.2} {}",
+            w.start, w.end, w.confidence, w.text
+        );
+    }
+    Ok(())
+}

@@ -195,6 +195,58 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
     }
 }
 
+pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
+    let project = &session.project;
+    let media = match ids::media_id(project, &args.media_id) {
+        Ok(id) => id,
+        Err(e) => return Dispatch::Handled(Err(e)),
+    };
+    let item = &project.media_pool[media];
+    if item.compound.is_some() {
+        return fail("that media is a timeline: transcribe the media its clips use");
+    }
+    let stream = args.stream.unwrap_or(0);
+    let streams = item.meta.audio_stream_count();
+    if stream >= streams {
+        return fail(format!("the media has {streams} audio streams"));
+    }
+    let duration = item.meta.duration_frames;
+    let start = args.start.unwrap_or(0).max(0);
+    let end = args.end.unwrap_or(duration).min(duration);
+    if end <= start {
+        return fail(format!("empty range {start}..{end}"));
+    }
+    let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
+    let media_id = args.media_id;
+    on_worker(session, move || {
+        let rate = fps.as_f64();
+        let range = start as f64 / rate..end as f64 / rate;
+        let words = vv_session::transcript::media_transcript(&path, hash, stream, range, |_| {
+            std::ops::ControlFlow::Continue(())
+        })
+        .map_err(ToolError)?;
+        let words: Vec<_> = words
+            .iter()
+            .map(|w| {
+                json!({
+                    "s": (w.start * rate).floor() as i64,
+                    "e": (w.end * rate).ceil() as i64,
+                    "w": w.text,
+                    "c": (w.confidence * 100.0).round() / 100.0,
+                })
+            })
+            .collect();
+        Ok(ToolOutput::json(json!({
+            "media_id": media_id,
+            "stream": stream,
+            "fps": crate::json::fps_json(fps),
+            "start": start,
+            "end": end,
+            "words": words,
+        })))
+    })
+}
+
 fn export_range(
     project: &Project,
     timeline: TimelineId,
