@@ -78,6 +78,14 @@ transport.play_hint:
   en: "Play/pause (Space) · I/O: mark in/out"
   it: "Play/pausa (Spazio) · I/O: punto di inizio/fine"
 
+transport.slower_hint:
+  en: "Slower or backwards (J) · hold K: step back a frame"
+  it: "Più lento o indietro (J) · tieni K: un frame indietro"
+
+transport.faster_hint:
+  en: "Faster (L) · hold K: step forward a frame"
+  it: "Più veloce (L) · tieni K: un frame avanti"
+
 toolbar.keyframe_editor:
   en: "Curves"
   it: "Curve"

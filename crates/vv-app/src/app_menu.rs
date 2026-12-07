@@ -111,6 +111,25 @@ impl VenturiApp {
             if pressed(Action::FastPlayback) {
                 self.handle_fast_playback_key();
             }
+            // "k" held turns "j" / "l" into frame steps, repeating with the key.
+            let k_held = keymap.down(Action::ShuttlePause, i);
+            if pressed(Action::ShuttleReverse) {
+                if k_held {
+                    self.step_frames(-1);
+                } else {
+                    self.handle_shuttle(false);
+                }
+            }
+            if pressed(Action::ShuttleForward) {
+                if k_held {
+                    self.step_frames(1);
+                } else {
+                    self.handle_shuttle(true);
+                }
+            }
+            if pressed(Action::ShuttlePause) {
+                self.handle_pause_key();
+            }
             if pressed(Action::SelectAll) {
                 // Same rule as Del: the panel with the last click
                 // decides what Ctrl+A selects.

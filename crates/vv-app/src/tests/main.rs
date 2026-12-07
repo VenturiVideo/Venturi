@@ -5721,3 +5721,20 @@ fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
     let tl = &app.session.project.timelines[timeline_id];
     assert_eq!(tl.tracks[3].kind, TrackKind::Video);
 }
+
+#[test]
+fn the_shuttle_ladder_goes_through_every_speed_and_stops_at_the_ends() {
+    let forward: Vec<f64> = std::iter::successors(Some(0.0), |&l| Some(shuttle_next(l, true)))
+        .take(8)
+        .collect();
+    assert_eq!(forward, [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 32.0]);
+    let backward: Vec<f64> = std::iter::successors(Some(0.0), |&l| Some(shuttle_next(l, false)))
+        .take(8)
+        .collect();
+    assert_eq!(backward, [0.0, -1.0, -2.0, -4.0, -8.0, -16.0, -32.0, -32.0]);
+    // Each opposite key slows down; from 1x it crosses to 1x backwards.
+    assert_eq!(shuttle_next(4.0, false), 2.0);
+    assert_eq!(shuttle_next(1.0, false), -1.0);
+    assert_eq!(shuttle_next(-4.0, true), -2.0);
+    assert_eq!(shuttle_next(-1.0, true), 1.0);
+}
