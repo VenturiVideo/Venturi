@@ -1225,6 +1225,20 @@ impl VenturiApp {
             None => SpeedTier::X2.tempo(),
         };
         self.request_playback_speed(next_speed);
+        self.forward_target = next_speed;
+    }
+
+    /// Takes the speed playback really has when the audio gave up on the
+    /// one asked for ("l"/"j" set it ahead of the stretch that confirms it).
+    fn reconcile_forward_target(&mut self) {
+        if self.forward_target > 0.0
+            && self
+                .timeline_audio
+                .as_ref()
+                .is_some_and(TimelineAudio::stretch_failed)
+        {
+            self.forward_target = self.playback_speed;
+        }
     }
 
     /// Signed speed of the shuttle: negative walks back, 0 is stopped.
@@ -1312,6 +1326,7 @@ impl VenturiApp {
     }
 
     fn drive_reverse_shuttle(&mut self) {
+        self.reconcile_forward_target();
         let Some(timeline_id) = self.timeline_id else {
             self.reverse_shuttle = None;
             return;
@@ -4992,6 +5007,8 @@ impl VenturiApp {
             // take it away on the next frame.
             self.active_clip = None;
             self.browsing = Some(browsed);
+            self.reverse_shuttle = None;
+            self.forward_target = 0.0;
         }
         if let Some(frame) = pending_playhead {
             self.timeline_state.playhead = frame.max(0);

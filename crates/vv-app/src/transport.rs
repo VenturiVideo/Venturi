@@ -198,6 +198,8 @@ pub fn show_transport(
         }
 
         let visuals = ui.style().interact(&button_resp);
+        // Walking back is playing too, though the mixer is paused.
+        let playing = playing || level < 0.0;
         let (fill, color) = if playing {
             (crate::theme::ACCENT_FILL, egui::Color32::WHITE)
         } else {

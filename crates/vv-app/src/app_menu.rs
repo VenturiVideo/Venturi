@@ -113,17 +113,26 @@ impl VenturiApp {
             }
             // "k" held turns "j" / "l" into frame steps, repeating with the key.
             let k_held = keymap.down(Action::ShuttlePause, i);
-            if pressed(Action::ShuttleReverse) {
-                if k_held {
+            // The modifiers of a "k" bound with one (Shift+K) are held too:
+            // the step keys are matched by key alone then.
+            let step_pressed = |action| {
+                keymap
+                    .shortcuts(action)
+                    .iter()
+                    .any(|s| i.key_pressed(s.key))
+            };
+            if k_held {
+                if step_pressed(Action::ShuttleReverse) {
                     self.step_frames(-1);
-                } else {
+                }
+                if step_pressed(Action::ShuttleForward) {
+                    self.step_frames(1);
+                }
+            } else {
+                if pressed(Action::ShuttleReverse) {
                     self.handle_shuttle(false);
                 }
-            }
-            if pressed(Action::ShuttleForward) {
-                if k_held {
-                    self.step_frames(1);
-                } else {
+                if pressed(Action::ShuttleForward) {
                     self.handle_shuttle(true);
                 }
             }
