@@ -1,4 +1,4 @@
-//! The weights, downloaded once from Hugging Face.
+//! The weights of each language, downloaded once from Hugging Face.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -7,46 +7,44 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-pub struct Weights {
-    pub url: &'static str,
-    pub file_name: &'static str,
-    pub size: u64,
-    pub sha256: &'static str,
-}
+use crate::languages::Language;
 
-/// refs/pr/1 of the model, the only revision with a safetensors file.
-pub const WEIGHTS: Weights = Weights {
-    url: "https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian/resolve/de6aed5a086b6713798c76a93bc53c73ca1e02b6/model.safetensors",
-    file_name: "wav2vec2-large-xlsr-53-italian.safetensors",
-    size: 1_261_987_832,
-    sha256: "775e0eb418da3cba91a0ba3b499b22448b784c604c571bfeefe2c2a73c6bd6f5",
-};
-
-/// Where the weights are, or go, in `dir`.
-pub fn weights_path(dir: &Path) -> PathBuf {
-    dir.join(WEIGHTS.file_name)
+/// Where the weights of `language` are, or go, in `dir`.
+pub fn weights_path(dir: &Path, language: &Language) -> PathBuf {
+    dir.join(language.weights_file_name())
 }
 
 /// The file is only renamed into place once its hash checks out, so its
 /// size is enough to tell it is complete.
-pub fn weights_present(dir: &Path) -> bool {
-    fs::metadata(weights_path(dir)).is_ok_and(|m| m.len() == WEIGHTS.size)
+pub fn weights_present(dir: &Path, language: &Language) -> bool {
+    fs::metadata(weights_path(dir, language)).is_ok_and(|m| m.len() == language.size)
 }
 
-/// Downloads the weights into `dir` unless they are there;
+pub fn remove_weights(dir: &Path, language: &Language) -> Result<(), String> {
+    let path = weights_path(dir, language);
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Downloads the weights of `language` into `dir` unless they are there;
 /// `on_progress(bytes, total)` can stop the download.
 pub fn ensure_weights(
     dir: &Path,
+    language: &Language,
     mut on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
 ) -> Result<PathBuf, String> {
-    let path = weights_path(dir);
-    if weights_present(dir) {
+    let path = weights_path(dir, language);
+    if weights_present(dir, language) {
         return Ok(path);
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let partial = path.with_extension("part");
     let result = (|| {
-        let response = ureq::get(WEIGHTS.url)
+        let response = ureq::get(&language.weights_url())
             .call()
             .map_err(|e| format!("downloading the transcription model: {e}"))?;
         let mut body = response.into_body().into_reader();
@@ -62,7 +60,7 @@ pub fn ensure_weights(
             hasher.update(&buffer[..read]);
             file.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
             done += read as u64;
-            if on_progress(done, WEIGHTS.size).is_break() {
+            if on_progress(done, language.size).is_break() {
                 return Err("cancelled".to_string());
             }
         }
@@ -72,7 +70,7 @@ pub fn ensure_weights(
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        if done != WEIGHTS.size || hash != WEIGHTS.sha256 {
+        if done != language.size || hash != language.sha256 {
             return Err(format!(
                 "the transcription model downloaded is corrupt ({done} bytes, sha256 {hash})"
             ));

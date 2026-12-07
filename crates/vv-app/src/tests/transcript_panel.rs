@@ -70,8 +70,14 @@ fn app_with_words(secs: f64, words: Vec<Word>) -> VenturiApp {
             ..Default::default()
         },
     );
+    app.langpacks = crate::langpacks::Langpacks::with(vec![italian()]);
+    app.transcript_panel.streams_language = Some("it");
     app.properties_tab = PropertiesTab::Transcript;
     app
+}
+
+fn italian() -> &'static Language {
+    transcript::language("it").unwrap()
 }
 
 struct Driver {
@@ -407,6 +413,42 @@ fn the_cross_in_the_search_field_clears_it() {
     let cross = egui::pos2(field.right() - CLEAR_BUTTON_WIDTH / 2.0, field.center().y);
     driver.click(&mut app, cross, egui::Modifiers::NONE);
     assert_eq!(app.transcript_panel.search, "");
+}
+
+#[test]
+fn with_no_language_installed_the_panel_sends_to_the_settings() {
+    let mut app = app_with_spoken_clip();
+    app.langpacks = crate::langpacks::Langpacks::with(Vec::new());
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    assert!(app.transcript_panel.streams.is_empty());
+    let text = transcript_text(&output);
+    assert!(!text.contains("due"), "{text}");
+    driver.click(
+        &mut app,
+        center_of(&output, &t!("transcript.get_language")),
+        egui::Modifiers::NONE,
+    );
+    assert!(app.settings_dialog.is_some());
+}
+
+#[test]
+fn each_language_has_its_own_transcript() {
+    let mut app = app_with_spoken_clip();
+    let english = transcript::language("en").unwrap();
+    app.langpacks = crate::langpacks::Langpacks::with(vec![italian(), english]);
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    assert!(transcript_text(&output).contains("Italiano"));
+    app.transcript_panel.language = Some(english);
+    driver.settle(&mut app);
+    assert_eq!(app.transcript_panel.streams_language, Some("en"));
+    assert!(
+        app.transcript_panel
+            .streams
+            .values()
+            .all(|c| c.model == english.repo)
+    );
 }
 
 /// `cargo test --release -p vv-app transcript_frame_cost -- --ignored --nocapture`

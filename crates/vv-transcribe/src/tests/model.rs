@@ -9,9 +9,8 @@ fn weight_norm_scales_each_slice_of_the_last_axis_to_g() {
 }
 
 #[test]
-fn the_vocab_matches_the_graph_output() {
-    assert_eq!(VOCAB[BLANK], "");
-    assert_eq!(VOCAB[DELIMITER], "|");
+fn the_graph_was_exported_for_the_italian_vocab() {
+    let italian = crate::languages::language("it").unwrap().vocab().unwrap();
     let proto = tract_onnx::onnx()
         .proto_model_for_read(&mut &*GRAPH)
         .unwrap();
@@ -19,7 +18,7 @@ fn the_vocab_matches_the_graph_output() {
     let head = graph
         .initializer
         .iter()
-        .find(|t| t.name == "lm_head.bias")
+        .find(|t| t.name == HEAD_BIAS)
         .unwrap();
-    assert_eq!(head.dims, [VOCAB.len() as i64]);
+    assert_eq!(head.dims, [italian.tokens.len() as i64]);
 }

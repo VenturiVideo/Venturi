@@ -216,15 +216,20 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
     if end <= start {
         return fail(format!("empty range {start}..{end}"));
     }
+    let language = match transcript_language(args.language.as_deref()) {
+        Ok(language) => language,
+        Err(e) => return fail(e),
+    };
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
     let media_id = args.media_id;
     on_worker(session, move || {
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
-        let words = vv_session::transcript::media_transcript(&path, hash, stream, range, |_| {
-            std::ops::ControlFlow::Continue(())
-        })
-        .map_err(ToolError)?;
+        let words =
+            vv_session::transcript::media_transcript(&path, hash, stream, language, range, |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .map_err(ToolError)?;
         let words: Vec<_> = words
             .iter()
             .map(|w| {
@@ -239,12 +244,38 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
         Ok(ToolOutput::json(json!({
             "media_id": media_id,
             "stream": stream,
+            "language": language.code,
             "fps": crate::json::fps_json(fps),
             "start": start,
             "end": end,
             "words": words,
         })))
     })
+}
+
+fn transcript_language(
+    code: Option<&str>,
+) -> Result<&'static vv_session::transcript::Language, String> {
+    use vv_session::transcript::{LANGUAGES, default_language, language};
+    let codes = || {
+        LANGUAGES
+            .iter()
+            .map(|l| l.code)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match code {
+        Some(code) => {
+            language(code).ok_or_else(|| format!("no model for `{code}`: pass one of {}", codes()))
+        }
+        None => default_language().ok_or_else(|| {
+            format!(
+                "no transcription language is installed: pass `language` (one of {}) to \
+                 download it (1.2 GB), or install one in Venturi's settings",
+                codes()
+            )
+        }),
+    }
 }
 
 fn export_range(

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::*;
 use crate::settings::TranscriptProgress;
 use vv_core::{Clip, Timeline};
-use vv_session::transcript::{self, Cache, Progress, TimelineWord, Token};
+use vv_session::transcript::{self, Cache, Language, Progress, TimelineWord, Token};
 
 /// `(content_hash, audio stream)`.
 type StreamKey = (u64, usize);
@@ -35,6 +35,7 @@ struct Job {
     events: mpsc::Receiver<JobEvent>,
     progress: Option<Progress>,
     keys: Vec<StreamKey>,
+    language: &'static Language,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +92,7 @@ struct HeaderAction {
     transcribe: bool,
     cut: bool,
     persist: bool,
+    open_settings: bool,
 }
 
 /// What a stream needs transcribed: the media ranges its clips play.
@@ -103,7 +105,11 @@ struct Need {
 #[derive(Default)]
 pub(crate) struct TranscriptPanel {
     track: Option<usize>,
-    /// Each stream's cache, as last read from disk.
+    /// Picked here; else the default of the settings.
+    language: Option<&'static Language>,
+    /// The language of `streams`.
+    streams_language: Option<&'static str>,
+    /// Each stream's cache in `streams_language`, as last read from disk.
     streams: HashMap<StreamKey, Cache>,
     job: Option<Job>,
     error: Option<String>,
@@ -231,7 +237,20 @@ impl VenturiApp {
             .collect()
     }
 
-    fn start_transcription(&mut self, ctx: &egui::Context, needs: Vec<Need>) {
+    /// The language picked in the panel while installed, else the default.
+    fn transcript_language(&mut self) -> Option<&'static Language> {
+        match self.transcript_panel.language {
+            Some(language) if self.langpacks.is_installed(language) => Some(language),
+            _ => self.langpacks.default_language(),
+        }
+    }
+
+    fn start_transcription(
+        &mut self,
+        ctx: &egui::Context,
+        language: &'static Language,
+        needs: Vec<Need>,
+    ) {
         let (tx, events) = mpsc::channel();
         let keys = needs.iter().map(|n| n.key).collect();
         let ctx = ctx.clone();
@@ -243,6 +262,7 @@ impl VenturiApp {
                         &need.path,
                         need.key.0,
                         need.key.1,
+                        language,
                         range.clone(),
                         |progress| {
                             // Stops when the panel drops the receiver.
@@ -267,6 +287,7 @@ impl VenturiApp {
             events,
             progress: None,
             keys,
+            language,
         });
         self.transcript_panel.error = None;
     }
@@ -284,9 +305,14 @@ impl VenturiApp {
             }
         }
         if let Some(result) = finished {
-            for &key in &job.keys {
-                panel.streams.insert(key, transcript::cached(key.0, key.1));
-                panel.streams_revision += 1;
+            // Of another language if it was switched meanwhile: read when
+            // switched back.
+            if panel.streams_language == Some(job.language.code) {
+                for &key in &job.keys {
+                    let cache = transcript::cached(key.0, key.1, job.language);
+                    panel.streams.insert(key, cache);
+                    panel.streams_revision += 1;
+                }
             }
             if let Err(e) = result {
                 panel.error = Some(e);
@@ -364,12 +390,29 @@ impl VenturiApp {
             ui.label(t!("transcript.no_audio"));
             return None;
         };
+        let language = self.transcript_language();
+        let panel = &mut self.transcript_panel;
+        if panel.streams_language != language.map(|l| l.code) {
+            panel.streams_language = language.map(|l| l.code);
+            panel.streams.clear();
+            panel.streams_revision += 1;
+            panel.selection = None;
+        }
+        let Some(language) = language else {
+            let action = self.transcript_header(ui, timeline_id, track, None, 0.0);
+            if action.open_settings {
+                self.open_settings(settings_dialog::Section::Transcript);
+            }
+            ui.separator();
+            ui.label(t!("transcript.no_language"));
+            return None;
+        };
         let needs = self.transcript_needs(timeline_id, track);
         let panel = &mut self.transcript_panel;
         for need in &needs {
             if let std::collections::hash_map::Entry::Vacant(entry) = panel.streams.entry(need.key)
             {
-                entry.insert(transcript::cached(need.key.0, need.key.1));
+                entry.insert(transcript::cached(need.key.0, need.key.1, language));
                 panel.streams_revision += 1;
             }
         }
@@ -397,12 +440,13 @@ impl VenturiApp {
             .sum();
         let panel = &self.transcript_panel;
         if !missing.is_empty() && panel.job.is_none() && panel.auto {
-            self.start_transcription(ui.ctx(), missing);
+            self.start_transcription(ui.ctx(), language, missing);
         } else {
-            let action = self.transcript_header(ui, timeline_id, track, missing_secs);
+            let action =
+                self.transcript_header(ui, timeline_id, track, Some(language), missing_secs);
             if action.transcribe {
                 self.transcript_panel.auto = true;
-                self.start_transcription(ui.ctx(), missing);
+                self.start_transcription(ui.ctx(), language, missing);
             }
             if action.cut {
                 self.cut_transcript_selection();
@@ -420,9 +464,11 @@ impl VenturiApp {
         ui: &mut egui::Ui,
         timeline_id: TimelineId,
         track: usize,
+        language: Option<&'static Language>,
         missing_secs: f64,
     ) -> HeaderAction {
         let mut action = HeaderAction::default();
+        let installed = self.langpacks.installed().to_vec();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
         let panel = &mut self.transcript_panel;
@@ -439,6 +485,24 @@ impl VenturiApp {
             if chosen != track {
                 panel.track = Some(chosen);
                 panel.selection = None;
+            }
+            if let Some(current) = language
+                && installed.len() > 1
+            {
+                egui::ComboBox::from_id_salt("transcript_language")
+                    .selected_text(current.name)
+                    .show_ui(ui, |ui| {
+                        for &l in &installed {
+                            if ui
+                                .selectable_label(l.code == current.code, l.name)
+                                .clicked()
+                            {
+                                panel.language = Some(l);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(t!("transcript.language_hint"));
             }
             ui.menu_button("Aa", |ui| {
                 ui.label(egui::RichText::new(t!("transcript.progress")).weak());
@@ -471,6 +535,13 @@ impl VenturiApp {
                 )
                 .on_hover_text(t!("transcript.cut_hint"))
                 .clicked();
+            if language.is_none() {
+                action.open_settings = ui
+                    .button(t!("transcript.get_language"))
+                    .on_hover_text(t!("transcript.get_language_hint"))
+                    .clicked();
+                return;
+            }
             match (&panel.job, &panel.error) {
                 (Some(job), _) => {
                     let (fraction, text) = match job.progress {
@@ -501,13 +572,11 @@ impl VenturiApp {
                     if missing_secs <= 0.0 {
                         return;
                     }
-                    let hint = if transcript::model_present() {
-                        t!("transcript.transcribe_hint")
-                    } else {
-                        t!("transcript.download_hint")
-                    };
                     let label = t!("transcript.transcribe", secs = format!("{missing_secs:.0}"));
-                    action.transcribe = ui.button(label).on_hover_text(hint).clicked();
+                    action.transcribe = ui
+                        .button(label)
+                        .on_hover_text(t!("transcript.transcribe_hint"))
+                        .clicked();
                 }
             }
         });

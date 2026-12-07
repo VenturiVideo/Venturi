@@ -1,7 +1,7 @@
 //! Greedy CTC decoding: the most likely token of each frame, repeats
 //! collapsed, blanks dropped.
 
-use crate::model::{BLANK, DELIMITER, VOCAB};
+use crate::languages::Vocab;
 
 /// A word in output frames, `[start, end)`.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +27,8 @@ fn softmax_max(logits: &[f32]) -> (usize, f32) {
     (best, 1.0 / sum)
 }
 
-pub(crate) fn decode(logits: &[Vec<f32>]) -> Vec<FrameWord> {
+pub(crate) fn decode(logits: &[Vec<f32>], vocab: &Vocab) -> Vec<FrameWord> {
+    let (blank, delimiter) = (vocab.blank, vocab.delimiter);
     let mut words = Vec::new();
     let mut current: Option<(FrameWord, Vec<f32>)> = None;
     let mut finish = |current: &mut Option<(FrameWord, Vec<f32>)>| {
@@ -42,7 +43,7 @@ pub(crate) fn decode(logits: &[Vec<f32>]) -> Vec<FrameWord> {
         if previous == Some(token) {
             if let Some((word, _)) = current
                 .as_mut()
-                .filter(|_| token != BLANK && token != DELIMITER)
+                .filter(|_| token != blank && token != delimiter)
             {
                 word.end = frame + 1;
             }
@@ -50,9 +51,9 @@ pub(crate) fn decode(logits: &[Vec<f32>]) -> Vec<FrameWord> {
         }
         previous = Some(token);
         match token {
-            BLANK => {}
-            DELIMITER => finish(&mut current),
-            _ if VOCAB[token].is_empty() => {}
+            _ if token == blank => {}
+            _ if token == delimiter => finish(&mut current),
+            _ if vocab.tokens.get(token).is_none_or(String::is_empty) => {}
             _ => {
                 if current
                     .as_ref()
@@ -69,7 +70,7 @@ pub(crate) fn decode(logits: &[Vec<f32>]) -> Vec<FrameWord> {
                     };
                     (word, Vec::new())
                 });
-                word.text.push_str(VOCAB[token]);
+                word.text.push_str(&vocab.tokens[token]);
                 word.end = frame + 1;
                 probabilities.push(probability);
             }

@@ -1,11 +1,12 @@
 //! Speech to text with word times, verbatim: a CTC model (wav2vec2 XLSR-53
-//! fine-tuned on Italian) writes what it hears, false starts and cut-off
-//! words included, and places each word within a frame (20 ms). Run by
-//! tract, like the VAD.
+//! fine-tuned on one language) writes what it hears, false starts and
+//! cut-off words included, and places each word within a frame (20 ms). Run
+//! by tract, like the VAD.
 
 mod chunks;
 mod ctc;
 pub mod download;
+pub mod languages;
 mod model;
 
 use std::ops::ControlFlow;
@@ -14,11 +15,10 @@ use std::sync::{Mutex, mpsc};
 
 use serde::{Deserialize, Serialize};
 
+pub use languages::{LANGUAGES, Language, language};
 pub use model::Model;
 
 pub const SAMPLE_RATE: u32 = 16_000;
-/// Names the model in caches: a transcript made by another is stale.
-pub const MODEL_ID: &str = "wav2vec2-large-xlsr-53-italian";
 /// Pieces run at once: past a few, they slow each other down (memory
 /// bandwidth), and each holds its activations.
 const MAX_THREADS: usize = 6;
@@ -71,7 +71,7 @@ pub fn transcribe(
                     let words = model.logits(normalized(&samples[from..to])).map(|logits| {
                         let offset = from as f64 / SAMPLE_RATE as f64;
                         let secs_per_frame = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
-                        ctc::decode(&logits)
+                        ctc::decode(&logits, &model.vocab)
                             .into_iter()
                             .map(|w| Word {
                                 start: offset + w.start as f64 * secs_per_frame,

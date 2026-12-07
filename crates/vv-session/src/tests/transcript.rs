@@ -66,14 +66,15 @@ fn a_cache_of_another_model_is_discarded() {
         spans: vec![(0.0, 1.0)],
         words: Vec::new(),
     };
+    let italian = language("it").unwrap();
     save_cache(&path, &stale).unwrap();
-    assert!(load_cache(&path).spans.is_empty());
+    assert!(load_cache(&path, italian).spans.is_empty());
     let current = Cache {
-        model: MODEL_ID.into(),
+        model: italian.repo.into(),
         ..stale
     };
     save_cache(&path, &current).unwrap();
-    assert_eq!(load_cache(&path).spans, [(0.0, 1.0)]);
+    assert_eq!(load_cache(&path, italian).spans, [(0.0, 1.0)]);
 }
 
 #[test]

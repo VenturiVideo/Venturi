@@ -1,5 +1,6 @@
 //! The model: the graph in `model/`, its weights from the downloaded
-//! safetensors file.
+//! safetensors file of a language. The graph was exported from the Italian
+//! model: the output layer is resized to each language's vocab on loading.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -7,21 +8,18 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::languages::{Language, Vocab};
+
 use serde::Deserialize;
 use tract_onnx::pb::TensorProto;
 use tract_onnx::prelude::*;
 
 const GRAPH: &[u8] = include_bytes!("../model/xlsr-53-italian.onnx");
 
-/// `<pad>`, `<s>`, `</s>`, `<unk>`, then the word delimiter `|`: the model's
-/// vocab.json in id order.
-pub(crate) const VOCAB: [&str; 44] = [
-    "", "", "", "", "|", "'", "-", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
-    "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "à", "á", "è", "é", "ì", "í",
-    "ò", "ó", "ù", "ú", "š",
-];
-pub(crate) const BLANK: usize = 0;
-pub(crate) const DELIMITER: usize = 4;
+/// Too small for the export to leave empty (see `scripts/export_ctc_graph.py`),
+/// it holds the Italian values: refilled for every language.
+pub(crate) const HEAD_BIAS: &str = "lm_head.bias";
+const HEAD_WEIGHT: &str = "lm_head.weight";
 /// Input samples per output frame: the strides of the feature encoder.
 pub const SAMPLES_PER_FRAME: usize = 320;
 
@@ -140,25 +138,36 @@ pub(crate) type Plan = Arc<TypedSimplePlan>;
 #[derive(Clone)]
 pub struct Model {
     pub(crate) plan: Plan,
+    pub(crate) vocab: Arc<Vocab>,
 }
 
 impl Model {
-    /// `weights`: the model.safetensors of `crate::download::WEIGHTS`.
-    pub fn load(weights: &Path) -> Result<Self, String> {
+    /// `weights`: the model.safetensors of `language`.
+    pub fn load(weights: &Path, language: &Language) -> Result<Self, String> {
+        let vocab = language.vocab()?;
         let onnx = tract_onnx::onnx();
         let mut proto = onnx
             .proto_model_for_read(&mut &*GRAPH)
             .map_err(|e| e.to_string())?;
         let mut weights = Weights::open(weights)?;
+        let head_rows = weights.entries.get(HEAD_WEIGHT).map(|e| e.shape[0]);
+        if head_rows != Some(vocab.tokens.len()) {
+            return Err(format!(
+                "the weights have {head_rows:?} outputs, the vocab {}",
+                vocab.tokens.len()
+            ));
+        }
         let graph = proto.graph.as_mut().ok_or("the graph is missing")?;
-        for tensor in graph
-            .initializer
-            .iter_mut()
-            .filter(|t| !t.doc_string.is_empty())
-        {
-            fill(tensor, &mut weights)?;
+        for tensor in &mut graph.initializer {
+            if tensor.name == HEAD_BIAS {
+                tensor.doc_string = HEAD_BIAS.into();
+            }
+            if !tensor.doc_string.is_empty() {
+                fill(tensor, &mut weights)?;
+            }
         }
         drop(weights);
+        resize_output(graph, vocab.tokens.len());
         let plan = onnx
             .model_for_proto_model(&proto)
             .and_then(|model| {
@@ -170,23 +179,31 @@ impl Model {
                     .into_runnable()
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { plan })
+        Ok(Self {
+            plan,
+            vocab: Arc::new(vocab),
+        })
     }
 
-    /// The model loaded by an earlier call if still in use: it holds over a
-    /// gigabyte, so it is not kept once every user is done.
-    pub fn shared(weights: &Path) -> Result<Arc<Self>, String> {
-        static LOADED: Mutex<Weak<Model>> = Mutex::new(Weak::new());
+    /// The model of `language` loaded by an earlier call if still in use:
+    /// it holds over a gigabyte, so it is not kept once every user is done.
+    pub fn shared(weights: &Path, language: &'static Language) -> Result<Arc<Self>, String> {
+        static LOADED: Mutex<Vec<(&'static str, Weak<Model>)>> = Mutex::new(Vec::new());
         let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(model) = loaded.upgrade() {
+        loaded.retain(|(_, model)| model.strong_count() > 0);
+        if let Some(model) = loaded
+            .iter()
+            .find(|(code, _)| *code == language.code)
+            .and_then(|(_, model)| model.upgrade())
+        {
             return Ok(model);
         }
-        let model = Arc::new(Self::load(weights)?);
-        *loaded = Arc::downgrade(&model);
+        let model = Arc::new(Self::load(weights, language)?);
+        loaded.push((language.code, Arc::downgrade(&model)));
         Ok(model)
     }
 
-    /// Logits `[frames][VOCAB.len()]` of normalized 16 kHz samples.
+    /// Logits `[frames][vocab]` of normalized 16 kHz samples.
     pub(crate) fn logits(&self, samples: Vec<f32>) -> Result<Vec<Vec<f32>>, String> {
         let len = samples.len();
         let run = || -> TractResult<Vec<Vec<f32>>> {
@@ -209,6 +226,9 @@ impl Model {
 
 fn fill(tensor: &mut TensorProto, weights: &mut Weights) -> Result<(), String> {
     let (shape, values) = weights.rebuild(&tensor.doc_string)?;
+    if tensor.doc_string.contains("lm_head") && tensor.dims.len() == shape.len() {
+        tensor.dims = shape.iter().map(|&d| d as i64).collect();
+    }
     let dims: Vec<usize> = tensor.dims.iter().map(|&d| d as usize).collect();
     if dims != shape || tensor.data_type != FLOAT {
         return Err(format!(
@@ -218,6 +238,20 @@ fn fill(tensor: &mut TensorProto, weights: &mut Weights) -> Result<(), String> {
     }
     tensor.raw_data = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     Ok(())
+}
+
+/// The logits' last axis, declared as wide as the Italian vocab.
+fn resize_output(graph: &mut tract_onnx::pb::GraphProto, vocab: usize) {
+    use tract_onnx::pb::tensor_shape_proto::dimension::Value;
+    use tract_onnx::pb::type_proto::Value as Type;
+    for output in &mut graph.output {
+        if let Some(Type::TensorType(tensor)) =
+            output.r#type.as_mut().and_then(|t| t.value.as_mut())
+            && let Some(last) = tensor.shape.as_mut().and_then(|s| s.dim.last_mut())
+        {
+            last.value = Some(Value::DimValue(vocab as i64));
+        }
+    }
 }
 
 #[cfg(test)]

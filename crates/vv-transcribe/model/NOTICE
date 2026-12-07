@@ -1,5 +1,10 @@
 xlsr-53-italian.onnx is the graph, without weights, of
 jonatasgrosman/wav2vec2-large-xlsr-53-italian (Apache-2.0,
 https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian),
-exported by scripts/export_ctc_graph.py. The weights are downloaded from
-that repository at run time.
+exported by scripts/export_ctc_graph.py. The other languages are the same
+network but for the output layer, resized on loading.
+
+vocab/<code>.json is the vocab.json of
+jonatasgrosman/wav2vec2-large-xlsr-53-<language> (Apache-2.0), at the
+revision named in src/languages.rs. The weights are downloaded from those
+repositories at run time.

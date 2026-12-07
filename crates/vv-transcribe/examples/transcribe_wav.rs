@@ -1,5 +1,6 @@
 //! `cargo run --release -p vv-transcribe --example transcribe_wav -- speech.wav [weights dir]`
-//! with a 16-bit mono 16 kHz WAV: prints one word per line.
+//! with a 16-bit mono 16 kHz WAV: prints one word per line. `VV_LANGUAGE`
+//! picks the model, default `it`.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -26,11 +27,14 @@ fn main() -> Result<(), String> {
         .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
         .collect();
     let started = Instant::now();
-    let weights = vv_transcribe::download::ensure_weights(&dir, |done, total| {
+    let language =
+        vv_transcribe::language(&std::env::var("VV_LANGUAGE").unwrap_or_else(|_| "it".into()))
+            .ok_or("unknown VV_LANGUAGE")?;
+    let weights = vv_transcribe::download::ensure_weights(&dir, language, |done, total| {
         eprint!("\rdownloading {}/{} MB", done >> 20, total >> 20);
         ControlFlow::Continue(())
     })?;
-    let model = vv_transcribe::Model::load(&weights)?;
+    let model = vv_transcribe::Model::load(&weights, language)?;
     eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
     let started = Instant::now();
     let words = vv_transcribe::transcribe(&model, &samples, |_| ControlFlow::Continue(()))?;

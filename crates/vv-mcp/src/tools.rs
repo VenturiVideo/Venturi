@@ -785,6 +785,10 @@ pub struct TranscribeArgs {
     /// Media frame after the last one, default the end of the media.
     #[serde(default)]
     pub end: Option<i64>,
+    /// ISO 639-1 code of the language spoken, default the one picked in
+    /// Venturi's settings. One not installed yet is downloaded (1.2 GB).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]

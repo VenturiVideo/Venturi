@@ -28,10 +28,6 @@ transcript.transcribe_hint:
   en: "Transcribes the audio of the clips on this track, word by word, on this computer. Then what the track gains is transcribed as it appears."
   it: "Trascrive l'audio delle clip di questa traccia, parola per parola, su questo computer. Poi ciò che la traccia acquisisce viene trascritto man mano."
 
-transcript.download_hint:
-  en: "Transcribes the audio of the clips on this track, word by word, on this computer. The first time it downloads the speech model from Hugging Face (1.3 GB)."
-  it: "Trascrive l'audio delle clip di questa traccia, parola per parola, su questo computer. La prima volta scarica il modello vocale da Hugging Face (1,3 GB)."
-
 transcript.starting:
   en: "Starting…"
   it: "Avvio…"
@@ -107,3 +103,19 @@ transcript.next_match:
 transcript.clear_search:
   en: "Clear the search"
   it: "Cancella la ricerca"
+
+transcript.language_hint:
+  en: "The language spoken: each has its own transcript"
+  it: "La lingua parlata: ognuna ha la sua trascrizione"
+
+transcript.no_language:
+  en: "To transcribe, download the speech model of the language spoken, in Settings → Transcript."
+  it: "Per trascrivere, scarica il modello vocale della lingua parlata, in Impostazioni → Trascrizione."
+
+transcript.get_language:
+  en: "Download a language…"
+  it: "Scarica una lingua…"
+
+transcript.get_language_hint:
+  en: "Opens Settings → Transcript"
+  it: "Apre Impostazioni → Trascrizione"

@@ -151,7 +151,7 @@ Every call below is one undo step.
 |---|---|
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
-| `transcribe(media_id, stream?, start?, end?)` | The words spoken in a range of media frames (default the whole media), verbatim, each with its frames: see [Transcribing](#transcribing) |
+| `transcribe(media_id, stream?, start?, end?, language?)` | The words spoken in a range of media frames (default the whole media), verbatim, each with its frames: see [Transcribing](#transcribing) |
 
 ### Export
 
@@ -212,7 +212,7 @@ transcribes the audio and cuts by timestamps the same way (see below).
 agent can cut by words: repeated takes, false starts, a script.
 
 ```json
-{"media_id": "1", "stream": 0, "fps": {"num": 60, "den": 1, "value": 60.0},
+{"media_id": "1", "stream": 0, "language": "it", "fps": {"num": 60, "den": 1, "value": 60.0},
  "start": 1500, "end": 3000,
  "words": [{"s": 1678, "e": 1688, "w": "più", "c": 1.0}, ...]}
 ```
@@ -221,34 +221,40 @@ agent can cut by words: repeated takes, false starts, a script.
 word, `c` its confidence (0-1; low on mumbled or cut-off words). A word
 belongs to the range its middle falls in.
 
-- **Verbatim, with times to about 20 ms.** The model is a CTC one
-  ([wav2vec2-large-xlsr-53-italian](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian)):
+`language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,
+`de`, `it`, `pt`, `nl`, `pl`, `ru`, `hu` or `el`. Without it, the default
+picked in Venturi's settings (Transcript), or the only language installed.
+A language not installed yet is downloaded first.
+
+- **Verbatim, with times to about 20 ms.** The model is a CTC one, one per
+  language (for Italian
+  [wav2vec2-large-xlsr-53-italian](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian)):
   it writes what it hears, frame by frame, without rewriting it into fluent
   text. False starts, repeated takes and cut-off words (`l'alt`, `interval`)
   stay. Hesitations (eh, ehm) come out as `e`/`ee`, usually long and with low
   confidence. Spelling is phonetic and words are sometimes glued or split;
-  foreign and technical words come out garbled (`tamnail`). It is trained on
-  Italian.
+  foreign and technical words come out garbled (`tamnail`). Each model
+  knows one language: speech in another comes out as phonetic nonsense.
 - **Cut between words.** A word's `e` tends to fall early (the model marks a
   character where it is clearest), so put each cut edge in the gap between
   two words, e.g. its middle, not on a word's frames.
 - **Transcribe only what the timeline uses.** Pass the clips'
   `source_in`/`source_out` as `start`/`end`, merged per media; the edges are
   heard with a second of margin, so words there come out whole.
-- **It is cached.** Per media file (by content) and stream, in
+- **It is cached.** Per media file (by content), stream and language, in
   `$XDG_CACHE_HOME/venturi/transcripts`: asking again for a range already
   transcribed answers at once, and a range overlapping one transcribed only
   transcribes the rest. The media's frames do not change when the timeline
   does, so there is no need to transcribe again after editing.
-- **Cost.** The first call downloads the model from Hugging Face (1.3 GB,
-  once, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
+- **Cost.** Each language's model is downloaded once from Hugging Face
+  (1.2 GB, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
   at about 5× real time on a desktop machine; loading the model takes a few
   seconds per call.
 - **Cut with media frames.** `delete_ranges` with `media_id` takes those
   frames as they are and finds the material on the timeline, even after
   earlier cuts.
 
-For readable text in another language, a Whisper container is in
+For readable text, or a language with no model above, a Whisper container is in
 `container/whisper/` (faster-whisper, word timestamps): its text reads
 better, but it merges retakes into one fluent sentence and its word times
 are off by a few tenths of a second.

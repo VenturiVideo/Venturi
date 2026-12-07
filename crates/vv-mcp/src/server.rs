@@ -282,7 +282,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "Words spoken in an audio stream of a media, with their media frames: `s` first frame, `e` frame after the last, `w` the word, `c` confidence 0-1. Verbatim (Italian model): false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. The first call downloads the model (1.3 GB, once); it runs at about 5x real time on the CPU and is cached per media, so asking again for a range already transcribed is instant."
+        description = "Words spoken in an audio stream of a media, with their media frames: `s` first frame, `e` frame after the last, `w` the word, `c` confidence 0-1. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU and is cached per media and language, so asking again for a range already transcribed is instant."
     )]
     async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
         self.call(ToolCall::Transcribe(args)).await

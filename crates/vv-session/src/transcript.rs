@@ -1,13 +1,14 @@
 //! Transcripts of media streams, word by word with their times. Cached per
-//! file and stream: a request transcribes only what no earlier one did.
+//! file, stream and language: a request transcribes only what no earlier one
+//! did.
 
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use vv_core::{Clip, ClipId, FrameIdx};
-pub use vv_transcribe::Word;
-use vv_transcribe::{MODEL_ID, SAMPLE_RATE};
+use vv_transcribe::SAMPLE_RATE;
+pub use vv_transcribe::{LANGUAGES, Language, Word, language};
 
 /// Audio transcribed beyond each side of a range, so the words at its
 /// edges are heard whole; only the words inside are kept.
@@ -28,27 +29,76 @@ pub struct Cache {
     pub words: Vec<Word>,
 }
 
-/// What is transcribed of a stream so far, without transcribing anything.
-pub fn cached(content_hash: u64, stream: usize) -> Cache {
-    load_cache(&cache_path(content_hash, stream))
+/// What is transcribed of a stream so far in `language`, without
+/// transcribing anything.
+pub fn cached(content_hash: u64, stream: usize, language: &Language) -> Cache {
+    load_cache(&cache_path(content_hash, stream, language), language)
 }
 
-/// Whether the weights are downloaded: transcribing needs no network.
-pub fn model_present() -> bool {
-    vv_transcribe::download::weights_present(&vv_media::cache_dir("models"))
+fn models_dir() -> PathBuf {
+    vv_media::cache_dir("models")
 }
 
-fn cache_path(content_hash: u64, stream: usize) -> PathBuf {
-    vv_media::cache_dir("transcripts").join(format!("{content_hash:016x}_{stream}.json"))
+/// Whether the weights of `language` are downloaded: transcribing in it
+/// needs no network.
+pub fn installed(language: &Language) -> bool {
+    vv_transcribe::download::weights_present(&models_dir(), language)
 }
 
-fn load_cache(path: &Path) -> Cache {
+pub fn installed_languages() -> Vec<&'static Language> {
+    LANGUAGES.iter().filter(|l| installed(l)).collect()
+}
+
+/// Downloads the weights of `language` unless they are there;
+/// `on_progress(bytes, total)` can stop the download.
+pub fn install(
+    language: &Language,
+    on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<(), String> {
+    vv_transcribe::download::ensure_weights(&models_dir(), language, on_progress).map(drop)
+}
+
+/// Next to the weights rather than in the app's settings: an MCP server
+/// without the app transcribes in it too.
+fn default_language_path() -> PathBuf {
+    models_dir().join("default-language")
+}
+
+/// The language picked as default if installed, else the first installed.
+pub fn default_language() -> Option<&'static Language> {
+    let picked = std::fs::read_to_string(default_language_path())
+        .ok()
+        .and_then(|code| language(code.trim()))
+        .filter(|l| installed(l));
+    picked.or_else(|| installed_languages().first().copied())
+}
+
+pub fn set_default_language(language: &Language) -> Result<(), String> {
+    let path = default_language_path();
+    std::fs::create_dir_all(models_dir())
+        .and_then(|()| std::fs::write(&path, language.code))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Deletes the weights of `language`; its transcripts stay cached.
+pub fn uninstall(language: &Language) -> Result<(), String> {
+    vv_transcribe::download::remove_weights(&models_dir(), language)
+}
+
+fn cache_path(content_hash: u64, stream: usize, language: &Language) -> PathBuf {
+    vv_media::cache_dir("transcripts").join(format!(
+        "{content_hash:016x}_{stream}_{}.json",
+        language.code
+    ))
+}
+
+fn load_cache(path: &Path, language: &Language) -> Cache {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
-        .filter(|cache| cache.model == MODEL_ID)
+        .filter(|cache| cache.model == language.repo)
         .unwrap_or_else(|| Cache {
-            model: MODEL_ID.into(),
+            model: language.repo.into(),
             ..Cache::default()
         })
 }
@@ -134,24 +184,25 @@ fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, Str
     Ok(samples)
 }
 
-/// The words of `range` (seconds of the stream), those whose middle falls in
-/// it. Downloads the model on first use.
+/// The words of `range` (seconds of the stream) in `language`, those whose
+/// middle falls in it. Downloads the language's model if needed.
 pub fn media_transcript(
     path: &Path,
     content_hash: u64,
     stream: usize,
+    language: &'static Language,
     range: Range<f64>,
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let cache_file = cache_path(content_hash, stream);
-    let mut cache = load_cache(&cache_file);
+    let cache_file = cache_path(content_hash, stream, language);
+    let mut cache = load_cache(&cache_file, language);
     let todo = gaps(&cache.spans, range.clone());
     if !todo.is_empty() {
-        let weights = vv_transcribe::download::ensure_weights(
-            &vv_media::cache_dir("models"),
-            |bytes, total| on_progress(Progress::Downloading { bytes, total }),
-        )?;
-        let model = vv_transcribe::Model::shared(&weights)?;
+        let weights =
+            vv_transcribe::download::ensure_weights(&models_dir(), language, |bytes, total| {
+                on_progress(Progress::Downloading { bytes, total })
+            })?;
+        let model = vv_transcribe::Model::shared(&weights, language)?;
         let total: f64 = todo.iter().map(|(start, end)| end - start).sum();
         let mut done = 0.0;
         for &(start, end) in &todo {
