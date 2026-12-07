@@ -580,3 +580,14 @@ fn the_scanned_state_is_written_as_before() {
         (serde_json::json!([]), serde_json::json!(true))
     );
 }
+
+#[test]
+fn split_all_is_ctrl_shift_b() {
+    assert_eq!(
+        Keymap::default().shortcuts(Action::SplitAll),
+        &[Shortcut {
+            shift: true,
+            ..Shortcut::ctrl(egui::Key::B)
+        }]
+    );
+}
