@@ -173,7 +173,6 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
         keyframe_editor_open: true,
         mixer_open: true,
         color_window_open: true,
-        transcript_open: true,
         transcript_font_size: 18.0,
         transcript_progress: Some(TranscriptProgress::Word),
         color_scopes: [

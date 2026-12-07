@@ -61,7 +61,7 @@ fn app_with_spoken_clip() -> VenturiApp {
             ..Default::default()
         },
     );
-    app.settings.panels.transcript_open = true;
+    app.properties_tab = PropertiesTab::Transcript;
     app
 }
 
@@ -92,7 +92,7 @@ impl Driver {
         // In the order the app runs them.
         let mut output = self.ctx.run_ui(input, |ui| {
             app.handle_shortcuts(ui);
-            seek = app.show_transcript_panel(ui.ctx());
+            seek = app.show_properties_panel(ui, &[], &[]).1;
         });
         output.textures_delta.clear();
         (output, seek)
@@ -245,7 +245,7 @@ fn del_deletes_clips_once_the_transcript_loses_the_focus() {
     let mut driver = driver();
     let output = driver.settle(&mut app);
     driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
-    driver.click(&mut app, egui::pos2(790.0, 590.0), egui::Modifiers::NONE);
+    driver.click(&mut app, egui::pos2(10.0, 590.0), egui::Modifiers::NONE);
     app.timeline_state.selected.insert((1, clip_id));
     driver.frame(&mut app, vec![DELETE], egui::Modifiers::NONE);
     assert_eq!(clips(&app), []);
@@ -308,7 +308,7 @@ fn clicking_elsewhere_takes_the_focus_from_the_transcript() {
     driver.click(&mut app, due, egui::Modifiers::NONE);
     driver.click(&mut app, tre, egui::Modifiers::SHIFT);
     assert!(app.transcript_panel.text_focused && app.transcript_panel.selection.is_some());
-    driver.click(&mut app, egui::pos2(790.0, 590.0), egui::Modifiers::NONE);
+    driver.click(&mut app, egui::pos2(10.0, 590.0), egui::Modifiers::NONE);
     assert!(!app.transcript_panel.text_focused);
 }
 

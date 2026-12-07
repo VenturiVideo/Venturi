@@ -162,11 +162,13 @@ struct PanelTarget {
 }
 
 /// Tab of the properties panel: the parameters of a video clip, those
-/// of its audio part, or the list of everything that is selected.
+/// of its audio part, the transcript of an audio track, or the list of
+/// everything that is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PropertiesTab {
     Video,
     Audio,
+    Transcript,
     Selection,
 }
 
@@ -3705,7 +3707,6 @@ enum ToolbarIcon {
     Curves,
     Mixer,
     Color,
-    Transcript,
     Properties,
     Eyedropper,
 }
@@ -3835,21 +3836,6 @@ fn paint_toolbar_icon(
             painter.line_segment([c - egui::vec2(6.0, 0.0), c + egui::vec2(6.0, 0.0)], stroke);
             painter.line_segment([c - egui::vec2(0.0, 6.0), c + egui::vec2(0.0, 6.0)], stroke);
             painter.circle_filled(c + egui::vec2(2.6, -2.6), 2.0, color);
-        }
-        // Lines of text, the second one marked as selected.
-        ToolbarIcon::Transcript => {
-            for (dy, width) in [(-4.5, 12.0), (0.0, 9.0), (4.5, 11.0)] {
-                let y = c.y + dy;
-                painter.line_segment(
-                    [egui::pos2(c.x - 6.0, y), egui::pos2(c.x - 6.0 + width, y)],
-                    stroke,
-                );
-            }
-            painter.rect_filled(
-                egui::Rect::from_min_size(c + egui::vec2(-3.0, -1.5), egui::vec2(5.0, 3.0)),
-                0.5,
-                color,
-            );
         }
         // Three slider tracks with their knobs.
         ToolbarIcon::Properties => {
@@ -4389,12 +4375,6 @@ impl VenturiApp {
                     ToolbarIcon::Color,
                     &t!("toolbar.color"),
                 );
-                toolbar_toggle(
-                    ui,
-                    &mut self.settings.panels.transcript_open,
-                    ToolbarIcon::Transcript,
-                    &t!("toolbar.transcript"),
-                );
                 if let Some(err) = &self.project_error {
                     ui.separator();
                     ui.colored_label(theme::ERROR, err);
@@ -4806,12 +4786,6 @@ impl VenturiApp {
             {
                 self.persist_settings();
             }
-        }
-
-        if self.settings.panels.transcript_open {
-            pending_playhead = self.show_transcript_panel(ui.ctx()).or(pending_playhead);
-        } else {
-            self.transcript_panel.text_focused = false;
         }
 
         if self.settings.panels.color_window_open {

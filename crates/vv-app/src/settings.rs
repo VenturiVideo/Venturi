@@ -587,7 +587,6 @@ pub struct PanelLayout {
     pub keyframe_editor_open: bool,
     pub mixer_open: bool,
     pub color_window_open: bool,
-    pub transcript_open: bool,
     pub transcript_font_size: f32,
     /// `None` until the user picks one: the default may still change.
     pub transcript_progress: Option<TranscriptProgress>,
@@ -612,7 +611,6 @@ impl Default for PanelLayout {
             keyframe_editor_open: false,
             mixer_open: false,
             color_window_open: false,
-            transcript_open: false,
             transcript_font_size: 15.0,
             transcript_progress: None,
             color_scopes: [
@@ -863,8 +861,6 @@ struct PanelLayoutFile {
     #[serde(default)]
     color_window_open: Option<bool>,
     #[serde(default)]
-    transcript_open: Option<bool>,
-    #[serde(default)]
     transcript_font_size: Option<f32>,
     // Not `transcript_progress`: development builds saved the old default
     // under that key without the user picking it.
@@ -1070,10 +1066,6 @@ impl Settings {
                 .panels
                 .color_window_open
                 .unwrap_or(defaults.color_window_open),
-            transcript_open: file
-                .panels
-                .transcript_open
-                .unwrap_or(defaults.transcript_open),
             transcript_font_size: file
                 .panels
                 .transcript_font_size
@@ -1165,7 +1157,6 @@ impl Settings {
                 keyframe_editor_open: Some(self.panels.keyframe_editor_open),
                 mixer_open: Some(self.panels.mixer_open),
                 color_window_open: Some(self.panels.color_window_open),
-                transcript_open: Some(self.panels.transcript_open),
                 transcript_font_size: Some(self.panels.transcript_font_size),
                 transcript_style: self.panels.transcript_progress,
                 color_scopes: Some(self.panels.color_scopes),

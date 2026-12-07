@@ -1,5 +1,5 @@
-//! Transcript panel: the words an audio track of the timeline plays, in
-//! order. Deleting words cuts them out of the timeline, with ripple.
+//! Transcript tab of the properties panel: the words an audio track of the
+//! timeline plays, in order. Deleting words cuts them out, with ripple.
 
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
@@ -338,31 +338,20 @@ impl VenturiApp {
         self.timeline_state.playhead = cut.0;
     }
 
-    /// Returns where to move the playhead, if a word was clicked.
-    pub(crate) fn show_transcript_panel(&mut self, ctx: &egui::Context) -> Option<FrameIdx> {
+    /// The Transcript tab of the properties panel. Returns where to move
+    /// the playhead, if a word was clicked.
+    pub(crate) fn show_transcript_tab(&mut self, ui: &mut egui::Ui) -> Option<FrameIdx> {
         self.poll_transcription();
-        let mut open = true;
-        let mut seek = None;
-        let window = egui::Window::new(t!("transcript.title"))
-            .id(egui::Id::new("transcript_panel"))
-            .open(&mut open)
-            .default_size([340.0, 460.0])
-            .min_width(240.0)
-            .show(ctx, |ui| seek = self.transcript_contents(ui));
-        if let Some(pos) = ctx.input(|i| {
+        let scope = ui.scope(|ui| self.transcript_contents(ui));
+        if let Some(pos) = ui.input(|i| {
             i.pointer
                 .any_pressed()
                 .then(|| i.pointer.interact_pos())
                 .flatten()
         }) {
-            self.transcript_panel.focused = window.is_some_and(|w| w.response.rect.contains(pos));
+            self.transcript_panel.focused = scope.response.rect.contains(pos);
         }
-        if !open {
-            self.settings.panels.transcript_open = false;
-            self.transcript_panel.focused = false;
-            self.transcript_panel.text_focused = false;
-        }
-        seek
+        scope.inner
     }
 
     fn transcript_contents(&mut self, ui: &mut egui::Ui) -> Option<FrameIdx> {

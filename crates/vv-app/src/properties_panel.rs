@@ -1,31 +1,51 @@
-//! Properties panel: Video/Audio tabs, parameter rows with keyframes,
+//! Properties panel: Video/Audio/Transcript tabs, parameter rows with keyframes,
 //! title editor.
 
 use std::borrow::Cow;
 
 use super::*;
 
-/// Panel tabs: icon and label, the active one underlined.
+/// Panel tabs: icon and label, the active one underlined. In a narrow
+/// panel the inactive tabs show only their icon.
 pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab) {
     let tabs = [
         (PropertiesTab::Video, t!("props.tab_video")),
         (PropertiesTab::Audio, t!("props.tab_audio")),
+        (PropertiesTab::Transcript, t!("props.tab_transcript")),
         (PropertiesTab::Selection, t!("props.tab_selection")),
     ];
     const TAB_HEIGHT: f32 = 26.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (tab, label) in tabs {
-            let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(
+    const TAB_PADDING: f32 = 24.0;
+    let galleys: Vec<_> = tabs
+        .iter()
+        .map(|(_, label)| {
+            ui.painter().layout_no_wrap(
                 label.to_string(),
                 egui::FontId::proportional(13.0),
                 egui::Color32::PLACEHOLDER,
-            );
+            )
+        })
+        .collect();
+    let full_width: f32 = galleys
+        .iter()
+        .map(|g| TAB_ICON_WIDTH + g.size().x + TAB_PADDING)
+        .sum();
+    let compact = full_width > ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for ((tab, label), galley) in tabs.into_iter().zip(galleys) {
+            let active = *current == tab;
+            let show_label = active || !compact;
+            let label_width = if show_label { galley.size().x } else { 0.0 };
             let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(TAB_ICON_WIDTH + galley.size().x + 24.0, TAB_HEIGHT),
+                egui::vec2(TAB_ICON_WIDTH + label_width + TAB_PADDING, TAB_HEIGHT),
                 egui::Sense::click(),
             );
+            let response = if show_label {
+                response
+            } else {
+                response.on_hover_text(label)
+            };
             if response.clicked() {
                 *current = tab;
             }
@@ -36,7 +56,7 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
             } else {
                 ui.visuals().weak_text_color()
             };
-            let content_left = rect.center().x - (TAB_ICON_WIDTH + galley.size().x) / 2.0;
+            let content_left = rect.center().x - (TAB_ICON_WIDTH + label_width) / 2.0;
             paint_tab_icon(
                 ui.painter(),
                 tab,
@@ -47,7 +67,9 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
                 content_left + TAB_ICON_WIDTH,
                 rect.center().y - galley.size().y / 2.0,
             );
-            ui.painter().galley(text_pos, galley, color);
+            if show_label {
+                ui.painter().galley(text_pos, galley, color);
+            }
             if active {
                 let y = rect.bottom() - 1.0;
                 ui.painter().line_segment(
@@ -61,7 +83,8 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
 
 const TAB_ICON_WIDTH: f32 = 18.0;
 
-/// Film frame, waveform or list, drawn by hand like the other icons.
+/// Film frame, waveform, lines of text or list, drawn by hand like the
+/// other icons.
 fn paint_tab_icon(
     painter: &egui::Painter,
     tab: PropertiesTab,
@@ -87,6 +110,18 @@ fn paint_tab_icon(
                     [
                         egui::pos2(x, center.y - height / 2.0),
                         egui::pos2(x, center.y + height / 2.0),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        PropertiesTab::Transcript => {
+            for (dy, width) in [(-3.5, 11.0), (0.0, 8.0), (3.5, 10.0)] {
+                let y = center.y + dy;
+                painter.line_segment(
+                    [
+                        egui::pos2(center.x - 5.5, y),
+                        egui::pos2(center.x - 5.5 + width, y),
                     ],
                     stroke,
                 );
@@ -1871,6 +1906,13 @@ impl VenturiApp {
         // The panel's keyframe navigation arrows move the
         // playhead: applied after the drawing, like the effect changes.
         let mut pending_playhead: Option<FrameIdx> = None;
+        let transcript_shown = self.settings.panels.inspector_open
+            && self.timeline_state.selected_transition.is_none()
+            && self.properties_tab == PropertiesTab::Transcript;
+        if !transcript_shown {
+            self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
+        }
 
         if self.settings.panels.inspector_open {
             egui::Panel::right("properties")
@@ -1880,6 +1922,14 @@ impl VenturiApp {
                     // Without it, the panel would shrink to its content and its resize
                     // would spring back.
                     ui.set_min_width(ui.available_width());
+
+                    // Outside the scroll area: the text scrolls on its own.
+                    if transcript_shown {
+                        properties_tab_bar(ui, &mut self.properties_tab);
+                        ui.separator();
+                        pending_playhead = self.show_transcript_tab(ui);
+                        return;
+                    }
 
                     // Fixed bar: a floating one would cover the resets on the right.
                     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -1985,9 +2035,9 @@ impl VenturiApp {
                                             ui.add_space(6.0);
                                     }
                                     match self.properties_tab {
-                                        // The Selection tab does not get here:
-                                        // it was served earlier, without a primary clip.
-                                        PropertiesTab::Selection => {}
+                                        // Selection and Transcript do not get here:
+                                        // they were served earlier, without a primary clip.
+                                        PropertiesTab::Selection | PropertiesTab::Transcript => {}
                                         PropertiesTab::Video => {
                                             use vv_core::TransformParam as P;
                                             let (source_w, source_h) =
@@ -2835,6 +2885,9 @@ impl VenturiApp {
                             }
                             }
                         } else if let Some(timeline_id) = self.timeline_id {
+                            // Also with no clip selected: the transcript is a tab.
+                            properties_tab_bar(ui, &mut self.properties_tab);
+                            ui.separator();
                             let tl = &self.session.project.timelines[timeline_id];
                             ui.heading(t!("props.timeline"));
                             ui.label(tl.name.clone());

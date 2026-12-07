@@ -8,6 +8,10 @@ props.tab_audio:
   en: "Audio"
   it: "Audio"
 
+props.tab_transcript:
+  en: "Transcript"
+  it: "Trascrizione"
+
 props.tab_selection:
   en: "Selection"
   it: "Selezione"
