@@ -77,7 +77,7 @@ impl Langpacks {
     pub(crate) fn progress(&self, language: &Language) -> Option<(u64, u64)> {
         self.downloads
             .iter()
-            .find(|d| d.language.code == language.code)
+            .find(|d| d.language.code == language.code && !d.cancel.load(Ordering::Relaxed))
             .map(|d| (d.bytes.load(Ordering::Relaxed), language.size))
     }
 
@@ -115,16 +115,15 @@ impl Langpacks {
         });
     }
 
-    /// At once, even while a stalled read holds the thread: it ends on its
-    /// read timeout and deletes its partial file.
+    /// Hidden at once, even while a stalled read holds the thread: it ends
+    /// on its read timeout, and `poll` still hears of it, in case it had
+    /// just finished.
     pub(crate) fn cancel(&mut self, language: &Language) {
-        self.downloads.retain(|download| {
-            let this = download.language.code == language.code;
-            if this {
+        for download in &self.downloads {
+            if download.language.code == language.code {
                 download.cancel.store(true, Ordering::Relaxed);
             }
-            !this
-        });
+        }
     }
 
     pub(crate) fn remove(&mut self, language: &Language) {

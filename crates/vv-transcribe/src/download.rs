@@ -22,7 +22,34 @@ pub fn weights_present(dir: &Path, language: &Language) -> bool {
     fs::metadata(weights_path(dir, language)).is_ok_and(|m| m.len() == language.size)
 }
 
+/// The partial files of downloads that a quit or a crash left behind: no
+/// longer locked by their download, nor written for a while.
+fn remove_abandoned_partials(dir: &Path, language: &Language) {
+    let prefix = format!("{}.", language.repo);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(&prefix) && name.ends_with(".part")) {
+            continue;
+        }
+        let idle = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|idle| idle > Duration::from_secs(300));
+        let unlocked = fs::File::open(entry.path()).is_ok_and(|f| f.try_lock().is_ok());
+        if idle && unlocked {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn remove_weights(dir: &Path, language: &Language) -> Result<(), String> {
+    remove_abandoned_partials(dir, language);
     let path = weights_path(dir, language);
     match fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -40,6 +67,7 @@ pub fn ensure_weights(
     mut on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
 ) -> Result<PathBuf, String> {
     let path = weights_path(dir, language);
+    remove_abandoned_partials(dir, language);
     if weights_present(dir, language) {
         return Ok(path);
     }
@@ -65,6 +93,8 @@ pub fn ensure_weights(
             .map_err(|e| format!("downloading the transcription model: {e}"))?;
         let mut body = response.into_body().into_reader();
         let mut file = fs::File::create(&partial).map_err(|e| e.to_string())?;
+        // Tells `remove_abandoned_partials` the file is not abandoned.
+        file.lock().map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 1 << 20];
         let mut done = 0u64;
@@ -98,3 +128,7 @@ pub fn ensure_weights(
     }
     result.map(|()| path)
 }
+
+#[cfg(test)]
+#[path = "tests/download.rs"]
+mod tests;
