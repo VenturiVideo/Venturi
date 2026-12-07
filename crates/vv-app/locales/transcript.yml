@@ -103,3 +103,7 @@ transcript.previous_match:
 transcript.next_match:
   en: "Next match (Enter, ↓)"
   it: "Risultato successivo (Invio, ↓)"
+
+transcript.clear_search:
+  en: "Clear the search"
+  it: "Cancella la ricerca"

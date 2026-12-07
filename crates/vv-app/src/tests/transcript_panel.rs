@@ -5,11 +5,31 @@ const HASH: u64 = 42;
 
 /// 10 s of speech on A1 at 25 fps, its words already transcribed.
 fn app_with_spoken_clip() -> VenturiApp {
+    let word = |start, end, text: &str| Word {
+        start,
+        end,
+        text: text.into(),
+        confidence: 1.0,
+    };
+    app_with_words(
+        10.0,
+        vec![
+            word(1.0, 1.4, "uno"),
+            word(2.0, 2.4, "due"),
+            word(3.0, 3.4, "tre"),
+            word(5.0, 5.6, "quattro"),
+        ],
+    )
+}
+
+/// `secs` of speech on A1 at 25 fps, its words already transcribed.
+fn app_with_words(secs: f64, words: Vec<Word>) -> VenturiApp {
+    let frames = (secs * 25.0) as FrameIdx;
     let mut app = VenturiApp::default();
     let media = app.session.project.media_pool.insert(vv_core::MediaItem {
         path: "/tmp/vv-transcript-test.wav".into(),
         meta: vv_core::MediaMeta {
-            duration_frames: 250,
+            duration_frames: frames,
             fps: vv_core::Rational::new(25, 1),
             width: 0,
             height: 0,
@@ -29,7 +49,7 @@ fn app_with_spoken_clip() -> VenturiApp {
         app.session.project.alloc_clip_id(),
         vv_core::ClipSource::Media(media),
         0,
-        250,
+        frames,
         0,
         vv_core::Rational::one(),
     ));
@@ -42,22 +62,11 @@ fn app_with_spoken_clip() -> VenturiApp {
         master: Default::default(),
     });
     app.timeline_id = Some(timeline_id);
-    let word = |start, end, text: &str| Word {
-        start,
-        end,
-        text: text.into(),
-        confidence: 1.0,
-    };
     app.transcript_panel.streams.insert(
         (HASH, 0),
         Cache {
-            spans: vec![(0.0, 10.0)],
-            words: vec![
-                word(1.0, 1.4, "uno"),
-                word(2.0, 2.4, "due"),
-                word(3.0, 3.4, "tre"),
-                word(5.0, 5.6, "quattro"),
-            ],
+            spans: vec![(0.0, secs)],
+            words,
             ..Default::default()
         },
     );
@@ -362,4 +371,134 @@ fn ctrl_wheel_over_the_text_changes_its_size() {
     );
     driver.frame(&mut app, vec![wheel], egui::Modifiers::COMMAND);
     assert!(app.settings.panels.transcript_font_size > size);
+}
+
+#[test]
+fn keys_typed_into_the_text_leave_the_selection_alone() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    let (due, tre) = (center_of(&output, "due"), center_of(&output, "tre"));
+    driver.click(&mut app, due, egui::Modifiers::NONE);
+    driver.click(&mut app, tre, egui::Modifiers::SHIFT);
+    let selected = app.transcript_panel.selection.map(|s| (s.first, s.last));
+    driver.frame(
+        &mut app,
+        vec![egui::Event::Text(" ".into())],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(
+        app.transcript_panel.selection.map(|s| (s.first, s.last)),
+        selected
+    );
+}
+
+#[test]
+fn the_cross_in_the_search_field_clears_it() {
+    let mut app = app_with_spoken_clip();
+    app.transcript_panel.search = "tre".into();
+    let mut driver = driver();
+    driver.settle(&mut app);
+    let field = driver
+        .ctx
+        .read_response(egui::Id::new("transcript_search"))
+        .unwrap()
+        .rect;
+    let cross = egui::pos2(field.right() - CLEAR_BUTTON_WIDTH / 2.0, field.center().y);
+    driver.click(&mut app, cross, egui::Modifiers::NONE);
+    assert_eq!(app.transcript_panel.search, "");
+}
+
+/// `cargo test --release -p vv-app transcript_frame_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn transcript_frame_cost() {
+    const SYLLABLES: [&str; 12] = [
+        "ra", "to", "ve", "chi", "an", "do", "per", "si", "lo", "men", "ta", "re",
+    ];
+    for minutes in [10.0, 30.0, 60.0, 120.0] {
+        let secs: f64 = minutes * 60.0;
+        let mut seed = 7u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        let (mut words, mut at) = (Vec::new(), 0.5);
+        while at < secs - 3.0 {
+            let text: String = (0..1 + next() % 3)
+                .map(|_| SYLLABLES[next() % 12])
+                .collect();
+            words.push(Word {
+                start: at,
+                end: at + 0.3,
+                text,
+                confidence: if next() % 10 == 0 { 0.4 } else { 0.95 },
+            });
+            at += 0.3 + [0.08, 0.08, 0.1, 0.12, 0.08, 0.8, 0.1, 2.0][next() % 8];
+        }
+        let count = words.len();
+        let mut app = app_with_words(secs, words);
+        let mut driver = driver();
+        let measure = |driver: &mut Driver,
+                       app: &mut VenturiApp,
+                       name: &str,
+                       step: &mut dyn FnMut(&mut VenturiApp)| {
+            let (mut ui_ms, mut tess_ms) = (Vec::new(), Vec::new());
+            for _ in 0..40 {
+                step(app);
+                let started = std::time::Instant::now();
+                let (output, _) = driver.frame(app, vec![], egui::Modifiers::NONE);
+                ui_ms.push(started.elapsed().as_secs_f64() * 1e3);
+                let started = std::time::Instant::now();
+                driver.ctx.tessellate(output.shapes, 1.0);
+                tess_ms.push(started.elapsed().as_secs_f64() * 1e3);
+            }
+            let stats = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                (v.iter().sum::<f64>() / v.len() as f64, v[v.len() - 1])
+            };
+            let (ui, ui_max) = stats(&mut ui_ms);
+            let (tess, tess_max) = stats(&mut tess_ms);
+            println!(
+                "{minutes:>4} min {count:>6} words | {name:<26} ui {ui:7.2} ms (max {ui_max:7.2}) | tessellate {tess:6.2} ms (max {tess_max:6.2})"
+            );
+        };
+        app.properties_tab = PropertiesTab::Audio;
+        driver.settle(&mut app);
+        measure(&mut driver, &mut app, "tab hidden", &mut |_| {});
+        app.properties_tab = PropertiesTab::Transcript;
+        driver.settle(&mut app);
+        measure(&mut driver, &mut app, "static", &mut |_| {});
+        measure(
+            &mut driver,
+            &mut app,
+            "playing (word changes)",
+            &mut |app| {
+                app.timeline_state.playhead += 3;
+            },
+        );
+        measure(
+            &mut driver,
+            &mut app,
+            "doc rebuilt every frame",
+            &mut |app| {
+                app.transcript_panel.streams_revision += 1;
+            },
+        );
+        app.transcript_panel.search = "ra".into();
+        measure(&mut driver, &mut app, "search \"ra\", static", &mut |_| {});
+        app.transcript_panel.search.clear();
+        let text_id = egui::Id::new("transcript_text");
+        let mut state = egui::TextEdit::load_state(&driver.ctx, text_id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(10),
+                egui::text::CCursor::new(400),
+            )));
+        state.store(&driver.ctx, text_id);
+        driver.ctx.memory_mut(|m| m.request_focus(text_id));
+        measure(&mut driver, &mut app, "selection, static", &mut |_| {});
+        println!();
+    }
 }

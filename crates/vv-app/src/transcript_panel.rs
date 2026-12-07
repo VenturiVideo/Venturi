@@ -21,6 +21,7 @@ const PAUSE_MARK: &str = "····";
 const LINE_SPACING: f32 = 1.6;
 /// Dim, but still easy to read.
 const UPCOMING_OPACITY: f32 = 0.6;
+const CLEAR_BUTTON_WIDTH: f32 = 18.0;
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 9.0..=40.0;
 const MATCH_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(70, 56, 0, 70);
 const ACTIVE_MATCH_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(170, 120, 0, 170);
@@ -590,6 +591,28 @@ impl VenturiApp {
                     job.wrap.max_width = wrap_width;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                if ui.memory(|m| m.has_focus(text_id)) {
+                    // The text is read-only, yet egui would still collapse
+                    // the selection on these and scroll to the caret, away
+                    // from where playback stopped.
+                    ui.input_mut(|i| {
+                        i.events.retain(|e| {
+                            !matches!(
+                                e,
+                                egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Cut
+                                    | egui::Event::Key {
+                                        key: egui::Key::Enter
+                                            | egui::Key::Backspace
+                                            | egui::Key::Delete
+                                            | egui::Key::Tab,
+                                        ..
+                                    }
+                            )
+                        })
+                    });
+                }
                 let mut text = doc.text.as_str();
                 let output = egui::TextEdit::multiline(&mut text)
                     .id(text_id)
@@ -727,12 +750,43 @@ impl VenturiApp {
                 (false, 0) => t!("transcript.no_matches").into_owned(),
                 (false, n) => format!("{}/{n}", panel.active_match.min(n - 1) + 1),
             };
+            let before = panel.search.trim().to_owned();
             let output = egui::TextEdit::singleline(&mut panel.search)
                 .id(search_id)
                 .hint_text(t!("transcript.search"))
+                .margin(egui::Margin {
+                    right: CLEAR_BUTTON_WIDTH as i8,
+                    ..egui::Margin::symmetric(4, 2)
+                })
                 .desired_width((ui.available_width() - buttons - 60.0).max(80.0))
                 .show(ui);
-            changed = output.response.response.changed();
+            let field = output.response.response.rect;
+            if !panel.search.is_empty() {
+                let button = egui::Rect::from_min_max(
+                    egui::pos2(field.right() - CLEAR_BUTTON_WIDTH, field.top()),
+                    field.right_bottom(),
+                );
+                // Drawn: the UI font has no "✕".
+                let response = ui
+                    .interact(button, search_id.with("clear"), egui::Sense::click())
+                    .on_hover_text(t!("transcript.clear_search"));
+                let color = if response.hovered() {
+                    ui.visuals().strong_text_color()
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                let cross = egui::Rect::from_center_size(button.center(), egui::vec2(7.0, 7.0));
+                let stroke = egui::Stroke::new(1.4, color);
+                ui.painter()
+                    .line_segment([cross.left_top(), cross.right_bottom()], stroke);
+                ui.painter()
+                    .line_segment([cross.right_top(), cross.left_bottom()], stroke);
+                if response.clicked() {
+                    panel.search.clear();
+                }
+            }
+            // Spaces typed around the query find the same: no jump.
+            changed = panel.search.trim() != before;
             if std::mem::take(&mut panel.find_requested) {
                 output.response.response.request_focus();
                 let mut state = output.state;
@@ -912,7 +966,8 @@ fn transcript_job(ui: &egui::Ui, doc: &Doc, look: &Look) -> egui::text::LayoutJo
             }
             _ => {}
         }
-        if let Some(m) = look.matches.iter().position(|m| m.start <= a && a < m.end) {
+        let m = look.matches.partition_point(|m| m.end <= a);
+        if look.matches.get(m).is_some_and(|m| m.start <= a) {
             format.background = if Some(m) == look.active_match {
                 ACTIVE_MATCH_FILL
             } else {

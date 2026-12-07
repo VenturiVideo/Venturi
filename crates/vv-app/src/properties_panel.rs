@@ -83,7 +83,7 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
 
 const TAB_ICON_WIDTH: f32 = 18.0;
 
-/// Film frame, waveform, lines of text or list, drawn by hand like the
+/// Film frame, waveform, speech bubble or list, drawn by hand like the
 /// other icons.
 fn paint_tab_icon(
     painter: &egui::Painter,
@@ -115,17 +115,32 @@ fn paint_tab_icon(
                 );
             }
         }
+        // A speech bubble with a line of text.
         PropertiesTab::Transcript => {
-            for (dy, width) in [(-3.5, 11.0), (0.0, 8.0), (3.5, 10.0)] {
-                let y = center.y + dy;
-                painter.line_segment(
-                    [
-                        egui::pos2(center.x - 5.5, y),
-                        egui::pos2(center.x - 5.5 + width, y),
-                    ],
-                    stroke,
-                );
-            }
+            let bubble =
+                egui::Rect::from_center_size(center + egui::vec2(0.0, -1.0), egui::vec2(12.0, 8.5));
+            painter.rect_stroke(bubble, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 2.5, bubble.bottom() - 0.5),
+                    egui::pos2(bubble.left() + 1.5, bubble.bottom() + 3.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 1.5, bubble.bottom() + 3.0),
+                    egui::pos2(bubble.left() + 5.5, bubble.bottom() - 0.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 3.0, bubble.center().y),
+                    egui::pos2(bubble.right() - 3.0, bubble.center().y),
+                ],
+                stroke,
+            );
         }
         PropertiesTab::Selection => {
             for dy in [-3.5, 0.0, 3.5] {
