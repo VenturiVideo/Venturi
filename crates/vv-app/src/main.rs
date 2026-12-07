@@ -4811,7 +4811,7 @@ impl VenturiApp {
         if self.settings.panels.transcript_open {
             pending_playhead = self.show_transcript_panel(ui.ctx()).or(pending_playhead);
         } else {
-            self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
         }
 
         if self.settings.panels.color_window_open {

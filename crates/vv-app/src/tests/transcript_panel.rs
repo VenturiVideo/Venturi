@@ -89,9 +89,10 @@ impl Driver {
         };
         self.time += 1.0 / 60.0;
         let mut seek = None;
+        // In the order the app runs them.
         let mut output = self.ctx.run_ui(input, |ui| {
-            seek = app.show_transcript_panel(ui.ctx());
             app.handle_shortcuts(ui);
+            seek = app.show_transcript_panel(ui.ctx());
         });
         output.textures_delta.clear();
         (output, seek)
@@ -123,15 +124,55 @@ impl Driver {
     }
 }
 
-fn center_of(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+/// The middle of `word` in the transcript text, the first time it occurs.
+fn center_of(output: &egui::FullOutput, word: &str) -> egui::Pos2 {
+    center_in(output, word, word)
+}
+
+/// The middle of `word` where it occurs first in `context`.
+fn center_in(output: &egui::FullOutput, context: &str, word: &str) -> egui::Pos2 {
     output
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.0),
+            egui::Shape::Text(t) => {
+                let text = t.galley.text();
+                let at = text.find(context)? + context.find(word)?;
+                let first = text[..at].chars().count();
+                let last = first + word.chars().count();
+                let rect = |i| t.galley.pos_from_cursor(egui::text::CCursor::new(i));
+                Some(t.pos + (rect(first).center().to_vec2() + rect(last).center().to_vec2()) / 2.0)
+            }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("{text:?} is not visible"))
+        .unwrap_or_else(|| panic!("{word:?} is not visible"))
+}
+
+fn transcript_text(output: &egui::FullOutput) -> String {
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+const DELETE: egui::Event = egui::Event::Key {
+    key: egui::Key::Delete,
+    physical_key: None,
+    pressed: true,
+    repeat: false,
+    modifiers: egui::Modifiers::NONE,
+};
+
+fn driver() -> Driver {
+    Driver {
+        ctx: egui::Context::default(),
+        time: 0.0,
+    }
 }
 
 fn clips(app: &VenturiApp) -> Vec<(FrameIdx, FrameIdx)> {
@@ -146,55 +187,179 @@ fn clips(app: &VenturiApp) -> Vec<(FrameIdx, FrameIdx)> {
 #[test]
 fn clicking_a_word_jumps_to_it_and_del_cuts_the_selected_words() {
     let mut app = app_with_spoken_clip();
-    let mut driver = Driver {
-        ctx: egui::Context::default(),
-        time: 0.0,
-    };
+    let mut driver = driver();
     let output = driver.settle(&mut app);
     let (due, tre) = (center_of(&output, "due"), center_of(&output, "tre"));
 
     let seek = driver.click(&mut app, due, egui::Modifiers::NONE);
     assert_eq!(seek, Some(50));
     driver.click(&mut app, tre, egui::Modifiers::SHIFT);
-
-    let delete = egui::Event::Key {
-        key: egui::Key::Delete,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    };
-    driver.frame(&mut app, vec![delete], egui::Modifiers::NONE);
+    driver.frame(&mut app, vec![DELETE], egui::Modifiers::NONE);
 
     // From the middle of the pause before "due" (1.7 s) to the middle of
     // the one after "tre" (4.2 s), closed up.
     assert_eq!(clips(&app), [(0, 43), (43, 188)]);
-    let output = driver.settle(&mut app);
-    let texts: Vec<_> = output
-        .shapes
-        .iter()
-        .filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-            _ => None,
-        })
-        .collect();
-    assert!(texts.iter().any(|t| t == "quattro"));
-    assert!(!texts.iter().any(|t| t == "due" || t == "tre"), "{texts:?}");
+    let text = transcript_text(&driver.settle(&mut app));
+    assert!(text.contains("quattro"), "{text}");
+    assert!(!text.contains("due") && !text.contains("tre"), "{text}");
 
     app.undo();
     assert_eq!(clips(&app), [(0, 250)]);
 }
 
 #[test]
-fn del_deletes_clips_when_the_transcript_did_not_get_the_last_click() {
+fn a_selected_pause_is_cut_down_to_a_short_silence() {
     let mut app = app_with_spoken_clip();
-    let mut driver = Driver {
-        ctx: egui::Context::default(),
-        time: 0.0,
-    };
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    // The 1.6 s pause between "tre" and "quattro", on a line of its own.
+    assert!(transcript_text(&output).contains("tre\n····\nquattro"));
+    let pause = center_in(&output, "\n····", "····");
+    let left = pause - egui::vec2(5.0, 0.0);
+    let right = pause + egui::vec2(5.0, 0.0);
+    driver.click(&mut app, left, egui::Modifiers::NONE);
+    driver.click(&mut app, right, egui::Modifiers::SHIFT);
+    driver.frame(&mut app, vec![DELETE], egui::Modifiers::NONE);
+
+    // 3.4 s + 0.15 s to 5.0 s - 0.15 s.
+    assert_eq!(clips(&app), [(0, 89), (89, 218)]);
+}
+
+#[test]
+fn del_in_the_transcript_never_deletes_the_selected_clips() {
+    let mut app = app_with_spoken_clip();
+    let clip_id = app.session.project.timelines[app.timeline_id.unwrap()].tracks[1].clips[0].id;
+    app.timeline_state.selected.insert((1, clip_id));
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    // A caret in the text, nothing selected.
+    driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
+    driver.frame(&mut app, vec![DELETE], egui::Modifiers::NONE);
+    assert_eq!(clips(&app), [(0, 250)]);
+}
+
+#[test]
+fn del_deletes_clips_once_the_transcript_loses_the_focus() {
+    let mut app = app_with_spoken_clip();
+    let clip_id = app.session.project.timelines[app.timeline_id.unwrap()].tracks[1].clips[0].id;
+    let mut driver = driver();
     let output = driver.settle(&mut app);
     driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
-    assert!(app.transcript_panel.owns_delete());
     driver.click(&mut app, egui::pos2(790.0, 590.0), egui::Modifiers::NONE);
-    assert!(!app.transcript_panel.owns_delete());
+    app.timeline_state.selected.insert((1, clip_id));
+    driver.frame(&mut app, vec![DELETE], egui::Modifiers::NONE);
+    assert_eq!(clips(&app), []);
+}
+
+#[test]
+fn ctrl_f_finds_and_enter_jumps_between_matches() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    driver.click(&mut app, center_of(&output, "uno"), egui::Modifiers::NONE);
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    driver.frame(
+        &mut app,
+        vec![key(egui::Key::F, egui::Modifiers::COMMAND)],
+        egui::Modifiers::COMMAND,
+    );
+    driver.frame(&mut app, vec![], egui::Modifiers::NONE);
+    driver.frame(
+        &mut app,
+        vec![egui::Event::Text("TR".into())],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.transcript_panel.search, "TR");
+    assert!(!app.viewer_fullscreen);
+
+    // "tre", then "quattro", then back.
+    let (_, seek) = driver.frame(
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(seek, Some(75));
+    let (_, seek) = driver.frame(
+        &mut app,
+        vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(seek, Some(125));
+    let (_, seek) = driver.frame(
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)],
+        egui::Modifiers::SHIFT,
+    );
+    assert_eq!(seek, Some(75));
+}
+
+#[test]
+fn clicking_elsewhere_takes_the_focus_from_the_transcript() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    let (due, tre) = (center_of(&output, "due"), center_of(&output, "tre"));
+    driver.click(&mut app, due, egui::Modifiers::NONE);
+    driver.click(&mut app, tre, egui::Modifiers::SHIFT);
+    assert!(app.transcript_panel.text_focused && app.transcript_panel.selection.is_some());
+    driver.click(&mut app, egui::pos2(790.0, 590.0), egui::Modifiers::NONE);
+    assert!(!app.transcript_panel.text_focused);
+}
+
+#[test]
+fn the_word_played_stays_lit_through_the_pause_after_it() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    driver.settle(&mut app);
+    // 4.0 s: in the pause between "tre" (3.0-3.4 s) and "quattro".
+    app.timeline_state.playhead = 100;
+    let output = driver.settle(&mut app);
+    let underlined: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| {
+            t.galley
+                .job
+                .sections
+                .iter()
+                .filter(|section| section.format.underline.width >= 2.0)
+                .map(|section| {
+                    t.galley.job.text[section.byte_range.start.0..section.byte_range.end.0]
+                        .to_owned()
+                })
+        })
+        .collect();
+    assert_eq!(underlined, ["tre"]);
+}
+
+#[test]
+fn ctrl_wheel_over_the_text_changes_its_size() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    let size = app.settings.panels.transcript_font_size;
+    let pos = center_of(&output, "due");
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        modifiers: egui::Modifiers::COMMAND,
+        phase: egui::TouchPhase::Move,
+    };
+    driver.frame(
+        &mut app,
+        vec![egui::Event::PointerMoved(pos)],
+        egui::Modifiers::NONE,
+    );
+    driver.frame(&mut app, vec![wheel], egui::Modifiers::COMMAND);
+    assert!(app.settings.panels.transcript_font_size > size);
 }

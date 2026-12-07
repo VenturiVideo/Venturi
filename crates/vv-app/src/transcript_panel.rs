@@ -2,19 +2,28 @@
 //! order. Deleting words cuts them out of the timeline, with ripple.
 
 use std::ops::{ControlFlow, Range};
+use std::rc::Rc;
 
 use super::*;
+use crate::settings::TranscriptProgress;
 use vv_core::{Clip, Timeline};
-use vv_session::transcript::{self, Cache, Progress, TimelineWord};
+use vv_session::transcript::{self, Cache, Progress, TimelineWord, Token};
 
 /// `(content_hash, audio stream)`.
 type StreamKey = (u64, usize);
 
 /// Less than this left to transcribe of a clip is rounding, not speech.
 const MIN_MISSING_SECS: f64 = 0.05;
-/// A pause this long starts a new line.
+/// A pause this long sits on a line of its own.
 const PARAGRAPH_SECS: f64 = 1.5;
 const LOW_CONFIDENCE: f32 = 0.6;
+const PAUSE_MARK: &str = "····";
+const LINE_SPACING: f32 = 1.6;
+/// Dim, but still easy to read.
+const UPCOMING_OPACITY: f32 = 0.6;
+const FONT_SIZES: std::ops::RangeInclusive<f32> = 9.0..=40.0;
+const MATCH_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(70, 56, 0, 70);
+const ACTIVE_MATCH_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(170, 120, 0, 170);
 
 enum JobEvent {
     Progress(Progress),
@@ -31,22 +40,56 @@ struct Job {
 struct Selection {
     timeline: TimelineId,
     /// The history generation the indices were taken at: any edit or undo
-    /// shifts the words under them.
+    /// shifts the tokens under them.
     generation: u64,
-    anchor: usize,
-    cursor: usize,
+    /// Indices of the first and last selected token.
+    first: usize,
+    last: usize,
 }
 
-impl Selection {
-    fn range(&self) -> (usize, usize) {
-        (self.anchor.min(self.cursor), self.anchor.max(self.cursor))
+/// `(timeline, track, history generation, streams revision)`: what the
+/// doc is built from.
+type DocKey = (TimelineId, usize, u64, u64);
+type Matches = Rc<Vec<Range<usize>>>;
+
+/// The transcript as the text the panel shows, rebuilt only when its
+/// `DocKey` changes.
+struct Doc {
+    words: Vec<TimelineWord>,
+    tokens: Vec<Token>,
+    text: String,
+    /// Each token's chars in `text`.
+    ranges: Vec<Range<usize>>,
+    /// Timeline frame each token starts and ends at.
+    spans: Vec<(f64, f64)>,
+    low_confidence: Vec<bool>,
+}
+
+impl Doc {
+    fn token_at(&self, char_index: usize) -> Option<usize> {
+        let t = self.ranges.partition_point(|r| r.end <= char_index);
+        self.ranges
+            .get(t)
+            .is_some_and(|r| r.start <= char_index)
+            .then_some(t)
     }
+}
+
+/// What the layout of the text depends on besides the doc.
+struct Look {
+    font_size: f32,
+    progress: TranscriptProgress,
+    playhead: f64,
+    current: Option<usize>,
+    matches: Matches,
+    active_match: Option<usize>,
 }
 
 #[derive(Default)]
 struct HeaderAction {
     transcribe: bool,
     cut: bool,
+    persist: bool,
 }
 
 /// What a stream needs transcribed: the media ranges its clips play.
@@ -67,18 +110,28 @@ pub(crate) struct TranscriptPanel {
     /// transcribed as it appears.
     auto: bool,
     selection: Option<Selection>,
-    dragging: bool,
-    /// Got the last click: Del cuts the selected words.
-    pub(crate) focused: bool,
+    /// The history generation the text was last shown at: a change clears
+    /// the text selection, whose chars now mean other words.
+    shown_generation: Option<u64>,
+    /// The text has keyboard focus: Del cuts the selection, and the app's
+    /// shortcuts still apply, except those the text uses itself.
+    pub(crate) text_focused: bool,
     /// The word under the playhead last frame, to scroll only when it
     /// changes.
     followed: Option<usize>,
-}
-
-impl TranscriptPanel {
-    pub(crate) fn owns_delete(&self) -> bool {
-        self.focused && self.selection.is_some()
-    }
+    /// Got the last click: Ctrl+F finds in the transcript.
+    pub(crate) focused: bool,
+    pub(crate) find_requested: bool,
+    /// Bumped whenever `streams` changes.
+    streams_revision: u64,
+    doc: Option<(DocKey, Rc<Doc>)>,
+    /// The matches of `search` in `doc`, and the query they are for.
+    matches: Option<(DocKey, String, Matches)>,
+    search: String,
+    active_match: usize,
+    /// The query changed: the next step goes to the match already shown.
+    match_unvisited: bool,
+    scroll_to_match: bool,
 }
 
 fn audio_tracks(tl: &Timeline) -> Vec<usize> {
@@ -95,6 +148,19 @@ fn media_clips(tl: &Timeline, track: usize) -> impl Iterator<Item = (&Clip, Medi
             vv_core::ClipSource::Media(media) => Some((c, media)),
             _ => None,
         })
+}
+
+impl TranscriptPanel {
+    fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
+        match &self.matches {
+            Some((k, query, matches)) if *k == key && *query == self.search => Rc::clone(matches),
+            _ => {
+                let matches = Rc::new(find_all(&doc.text, &self.search));
+                self.matches = Some((key, self.search.clone(), Rc::clone(&matches)));
+                matches
+            }
+        }
+    }
 }
 
 impl VenturiApp {
@@ -219,6 +285,7 @@ impl VenturiApp {
         if let Some(result) = finished {
             for &key in &job.keys {
                 panel.streams.insert(key, transcript::cached(key.0, key.1));
+                panel.streams_revision += 1;
             }
             if let Err(e) = result {
                 panel.error = Some(e);
@@ -249,14 +316,14 @@ impl VenturiApp {
             return;
         }
         let words = self.transcript_words(selection.timeline, track);
-        let (first, last) = selection.range();
-        if last >= words.len() {
-            return;
-        }
         let fps = self.session.project.timelines[selection.timeline]
             .fps
             .as_f64();
-        let cut = transcript::words_cut(&words, first, last, fps);
+        let tokens = transcript::tokens(&words, fps);
+        if selection.last >= tokens.len() {
+            return;
+        }
+        let cut = transcript::tokens_cut(&words, &tokens, selection.first, selection.last, fps);
         let history = &mut self.session.history;
         let mark = history.begin_group();
         vv_core::edit::delete_ranges(
@@ -279,8 +346,8 @@ impl VenturiApp {
         let window = egui::Window::new(t!("transcript.title"))
             .id(egui::Id::new("transcript_panel"))
             .open(&mut open)
-            .default_size([520.0, 420.0])
-            .min_width(320.0)
+            .default_size([340.0, 460.0])
+            .min_width(240.0)
             .show(ctx, |ui| seek = self.transcript_contents(ui));
         if let Some(pos) = ctx.input(|i| {
             i.pointer
@@ -290,12 +357,10 @@ impl VenturiApp {
         }) {
             self.transcript_panel.focused = window.is_some_and(|w| w.response.rect.contains(pos));
         }
-        if self.transcript_panel.focused && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.transcript_panel.selection = None;
-        }
         if !open {
             self.settings.panels.transcript_open = false;
             self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
         }
         seek
     }
@@ -310,11 +375,13 @@ impl VenturiApp {
             return None;
         };
         let needs = self.transcript_needs(timeline_id, track);
+        let panel = &mut self.transcript_panel;
         for need in &needs {
-            self.transcript_panel
-                .streams
-                .entry(need.key)
-                .or_insert_with(|| transcript::cached(need.key.0, need.key.1));
+            if let std::collections::hash_map::Entry::Vacant(entry) = panel.streams.entry(need.key)
+            {
+                entry.insert(transcript::cached(need.key.0, need.key.1));
+                panel.streams_revision += 1;
+            }
         }
         let missing: Vec<Need> = needs
             .into_iter()
@@ -350,6 +417,9 @@ impl VenturiApp {
             if action.cut {
                 self.cut_transcript_selection();
             }
+            if action.persist {
+                self.persist_settings();
+            }
         }
         ui.separator();
         self.transcript_words_view(ui, timeline_id, track)
@@ -366,7 +436,8 @@ impl VenturiApp {
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
         let panel = &mut self.transcript_panel;
-        ui.horizontal(|ui| {
+        let progress = &mut self.settings.panels.transcript_progress;
+        ui.horizontal_wrapped(|ui| {
             let mut chosen = track;
             egui::ComboBox::from_id_salt("transcript_track")
                 .selected_text(tl.track_label(track))
@@ -379,6 +450,30 @@ impl VenturiApp {
                 panel.track = Some(chosen);
                 panel.selection = None;
             }
+            ui.menu_button("Aa", |ui| {
+                ui.label(egui::RichText::new(t!("transcript.progress")).weak());
+                for (style, label) in [
+                    (TranscriptProgress::Word, t!("transcript.progress_word")),
+                    (
+                        TranscriptProgress::UnderlinePlayed,
+                        t!("transcript.progress_underline"),
+                    ),
+                    (
+                        TranscriptProgress::DimUpcoming,
+                        t!("transcript.progress_dim"),
+                    ),
+                ] {
+                    let picked = progress.unwrap_or_default() == style;
+                    if ui.radio(picked, label).clicked() {
+                        *progress = Some(style);
+                        action.persist = true;
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(t!("transcript.font_size_hint")).weak());
+            })
+            .response
+            .on_hover_text(t!("transcript.look"));
             action.cut = ui
                 .add_enabled(
                     panel.selection.is_some(),
@@ -435,103 +530,409 @@ impl VenturiApp {
         timeline_id: TimelineId,
         track: usize,
     ) -> Option<FrameIdx> {
-        let words = self.transcript_words(timeline_id, track);
         let generation = self.session.history.generation();
+        let text_id = egui::Id::new("transcript_text");
         let panel = &mut self.transcript_panel;
-        if panel
-            .selection
-            .is_some_and(|s| s.timeline != timeline_id || s.generation != generation)
-        {
-            panel.selection = None;
+        if panel.shown_generation != Some(generation) {
+            panel.shown_generation = Some(generation);
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), text_id) {
+                state.cursor.set_char_range(None);
+                state.store(ui.ctx(), text_id);
+            }
         }
-        if words.is_empty() {
-            if panel.job.is_none() {
+        panel.selection = None;
+        panel.text_focused = false;
+        let key = (timeline_id, track, generation, panel.streams_revision);
+        let doc = match &panel.doc {
+            Some((k, doc)) if *k == key => Rc::clone(doc),
+            _ => {
+                let words = self.transcript_words(timeline_id, track);
+                let fps = self.session.project.timelines[timeline_id].fps.as_f64();
+                let doc = Rc::new(transcript_doc(words, fps));
+                self.transcript_panel.doc = Some((key, Rc::clone(&doc)));
+                doc
+            }
+        };
+        if doc.words.is_empty() {
+            if self.transcript_panel.job.is_none() {
                 ui.label(t!("transcript.empty"));
             }
             return None;
         }
+        let (words, tokens) = (&doc.words, &doc.tokens);
         let fps = self.session.project.timelines[timeline_id].fps.as_f64();
         let playhead = self.timeline_state.playhead as f64;
-        let current = words
-            .iter()
-            .position(|w| (w.start..w.end.max(w.start + 1.0)).contains(&playhead));
+        // The last word started: it stays lit through the pause after it.
+        let current = doc
+            .spans
+            .partition_point(|s| s.0 <= playhead)
+            .checked_sub(1)
+            .map(|t| match tokens[t] {
+                Token::Pause(_) => t - 1,
+                Token::Word(_) => t,
+            });
         let playing = self.is_timeline_playing();
+
+        let mut seek = None;
+        let (matches, target) = self.transcript_search_bar(ui, key, &doc, current);
+        if let Some(target) = target {
+            seek = Some(doc.spans[target].0.floor() as FrameIdx);
+        }
         let panel = &mut self.transcript_panel;
         let follow = playing && current.is_some() && current != panel.followed;
         panel.followed = current;
-        if !ui.input(|i| i.pointer.primary_down()) {
-            panel.dragging = false;
-        }
-        let pointer = ui.input(|i| i.pointer.interact_pos());
-        let shift = ui.input(|i| i.modifiers.shift);
-        let selected = panel.selection.map(|s| s.range());
-        let mut seek = None;
+        let scroll_to_match = std::mem::take(&mut panel.scroll_to_match);
+        let look = Look {
+            font_size: self.settings.panels.transcript_font_size,
+            progress: self.settings.panels.transcript_progress.unwrap_or_default(),
+            playhead,
+            current,
+            active_match: (!matches.is_empty()).then_some(panel.active_match),
+            matches,
+        };
+        self.transcript_zoom(ui);
         ui.label(egui::RichText::new(t!("transcript.help")).small().weak());
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // Words read as text, not as a row of buttons.
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-                    ui.spacing_mut().button_padding = egui::vec2(2.5, 1.0);
-                    let mut previous_end: Option<f64> = None;
-                    for (i, word) in words.iter().enumerate() {
-                        if previous_end
-                            .is_some_and(|end| (word.start - end) / fps >= PARAGRAPH_SECS)
-                        {
-                            ui.end_row();
-                        }
-                        previous_end = Some(word.end);
-                        let mut text = egui::RichText::new(&word.text);
-                        if word.confidence < LOW_CONFIDENCE {
-                            text = text.italics().weak();
-                        }
-                        if Some(i) == current {
-                            text = text.underline().strong();
-                        }
-                        let is_selected = selected.is_some_and(|(a, b)| (a..=b).contains(&i));
-                        let response = ui
-                            .add(
-                                egui::Button::selectable(is_selected, text)
-                                    .sense(egui::Sense::click_and_drag()),
-                            )
-                            .on_hover_text(t!(
+                let job = transcript_job(ui, &doc, &look);
+                let mut layouter = |ui: &egui::Ui, _: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let mut job = job.clone();
+                    job.wrap.max_width = wrap_width;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let mut text = doc.text.as_str();
+                let output = egui::TextEdit::multiline(&mut text)
+                    .id(text_id)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                let response = &output.response.response;
+                let galley_rect = |char_index: usize| {
+                    output
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(char_index))
+                        .translate(output.galley_pos.to_vec2())
+                };
+                if follow && let Some(range) = current.map(|t| &doc.ranges[t]) {
+                    ui.scroll_to_rect(galley_rect(range.start), Some(egui::Align::Center));
+                }
+                if scroll_to_match && let Some(m) = look.active_match.map(|m| &look.matches[m]) {
+                    ui.scroll_to_rect(galley_rect(m.start), Some(egui::Align::Center));
+                }
+                if let Some(pos) = response.hover_pos() {
+                    let cursor = output.galley.cursor_from_pos(pos - output.galley_pos);
+                    if let Some(t) = doc.token_at(cursor.index.0) {
+                        let hint = match tokens[t] {
+                            Token::Word(i) => t!(
                                 "transcript.word_hint",
-                                secs = format!("{:.2}", word.start / fps),
-                                percent = (word.confidence * 100.0).round()
-                            ));
-                        if follow && Some(i) == current {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        let new_selection = |anchor, cursor| Selection {
-                            timeline: timeline_id,
-                            generation,
-                            anchor,
-                            cursor,
+                                secs = format!("{:.2}", words[i].start / fps),
+                                percent = (words[i].confidence * 100.0).round()
+                            ),
+                            Token::Pause(i) => t!(
+                                "transcript.pause_hint",
+                                secs = format!("{:.1}", (words[i + 1].start - words[i].end) / fps)
+                            ),
                         };
-                        if response.drag_started() {
-                            panel.dragging = true;
-                            panel.selection = Some(new_selection(i, i));
-                        } else if panel.dragging
-                            && pointer.is_some_and(|p| response.rect.contains(p))
-                            && let Some(s) = &mut panel.selection
-                        {
-                            s.cursor = i;
-                        }
-                        if response.clicked() {
-                            match (&mut panel.selection, shift) {
-                                (Some(s), true) => s.cursor = i,
-                                _ => {
-                                    panel.selection = Some(new_selection(i, i));
-                                    seek = Some(word.start.floor() as FrameIdx);
-                                }
-                            }
-                        }
+                        response.clone().on_hover_text_at_pointer(hint);
                     }
-                });
+                }
+                let panel = &mut self.transcript_panel;
+                panel.text_focused = response.has_focus();
+                // Escape takes the focus away and hides the selection.
+                let Some(range) = output.cursor_range.filter(|_| panel.text_focused) else {
+                    return;
+                };
+                let [a, b] = range.sorted_cursors().map(|c| c.index.0);
+                if a == b {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if response.clicked()
+                        && !shift
+                        && let Some(t) = doc.token_at(a)
+                    {
+                        seek = Some(doc.spans[t].0.floor() as FrameIdx);
+                    }
+                    return;
+                }
+                let touched: Vec<usize> = (0..doc.ranges.len())
+                    .filter(|&t| doc.ranges[t].start < b && a < doc.ranges[t].end)
+                    .collect();
+                if let (Some(&first), Some(&last)) = (touched.first(), touched.last()) {
+                    panel.selection = Some(Selection {
+                        timeline: timeline_id,
+                        generation,
+                        first,
+                        last,
+                    });
+                }
             });
         seek
     }
+
+    /// Ctrl+wheel over the text changes its size. Not egui's `zoom_delta`:
+    /// the app gives Ctrl+wheel to horizontal scrolling (see `main`).
+    fn transcript_zoom(&mut self, ui: &mut egui::Ui) {
+        if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+            return;
+        }
+        let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
+        let wheel: f32 = ui.input(|i| {
+            if !i.modifiers.command {
+                return 0.0;
+            }
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                        egui::MouseWheelUnit::Point => delta.y + delta.x,
+                        egui::MouseWheelUnit::Line => (delta.y + delta.x) * line,
+                        egui::MouseWheelUnit::Page => (delta.y + delta.x) * 400.0,
+                    }),
+                    _ => None,
+                })
+                .sum()
+        });
+        if wheel == 0.0 {
+            return;
+        }
+        let size = &mut self.settings.panels.transcript_font_size;
+        *size = (*size * (wheel / 400.0).exp()).clamp(*FONT_SIZES.start(), *FONT_SIZES.end());
+        ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    }
+
+    /// Returns the matches, and the token to jump to when the user steps to
+    /// one.
+    fn transcript_search_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: DocKey,
+        doc: &Doc,
+        current: Option<usize>,
+    ) -> (Matches, Option<usize>) {
+        let search_id = egui::Id::new("transcript_search");
+        let panel = &mut self.transcript_panel;
+        let mut step = 0;
+        if ui.memory(|m| m.has_focus(search_id)) {
+            // Taken before the field sees them: Enter would end the input.
+            ui.input_mut(|i| {
+                use egui::{Key, Modifiers};
+                for (modifiers, key, delta) in [
+                    (Modifiers::NONE, Key::Enter, 1),
+                    (Modifiers::SHIFT, Key::Enter, -1),
+                    (Modifiers::NONE, Key::ArrowDown, 1),
+                    (Modifiers::NONE, Key::ArrowUp, -1),
+                ] {
+                    if i.consume_key(modifiers, key) {
+                        step = delta;
+                    }
+                }
+            });
+        }
+        let mut changed = false;
+        let matches = panel.cached_matches(key, doc);
+        ui.horizontal(|ui| {
+            let (count, buttons) = (matches.len(), 2.0 * ui.spacing().interact_size.x);
+            let counter = match (panel.search.is_empty(), count) {
+                (true, _) => String::new(),
+                (false, 0) => t!("transcript.no_matches").into_owned(),
+                (false, n) => format!("{}/{n}", panel.active_match.min(n - 1) + 1),
+            };
+            let output = egui::TextEdit::singleline(&mut panel.search)
+                .id(search_id)
+                .hint_text(t!("transcript.search"))
+                .desired_width((ui.available_width() - buttons - 60.0).max(80.0))
+                .show(ui);
+            changed = output.response.response.changed();
+            if std::mem::take(&mut panel.find_requested) {
+                output.response.response.request_focus();
+                let mut state = output.state;
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(panel.search.chars().count()),
+                    )));
+                state.store(ui.ctx(), search_id);
+            }
+            ui.label(egui::RichText::new(counter).weak());
+            if ui
+                .add_enabled(count > 0, egui::Button::new("⏶"))
+                .on_hover_text(t!("transcript.previous_match"))
+                .clicked()
+            {
+                step = -1;
+            }
+            if ui
+                .add_enabled(count > 0, egui::Button::new("⏷"))
+                .on_hover_text(t!("transcript.next_match"))
+                .clicked()
+            {
+                step = 1;
+            }
+        });
+        let matches = panel.cached_matches(key, doc);
+        if matches.is_empty() {
+            return (matches, None);
+        }
+        let count = matches.len() as isize;
+        if changed {
+            // The first match from where playback is.
+            let from = current.map_or(0, |t| doc.ranges[t].start);
+            panel.active_match = matches.iter().position(|m| m.start >= from).unwrap_or(0);
+            panel.match_unvisited = true;
+            panel.scroll_to_match = true;
+        }
+        panel.active_match = panel.active_match.min(matches.len() - 1);
+        if step == 0 {
+            return (matches, None);
+        }
+        if !std::mem::take(&mut panel.match_unvisited) {
+            panel.active_match = (panel.active_match as isize + step).rem_euclid(count) as usize;
+        }
+        panel.scroll_to_match = true;
+        let start = matches[panel.active_match].start;
+        let target = doc
+            .token_at(start)
+            .or_else(|| Some(doc.ranges.partition_point(|r| r.end <= start)))
+            .filter(|&t| t < doc.ranges.len());
+        (matches, target)
+    }
+}
+
+fn transcript_doc(words: Vec<TimelineWord>, fps: f64) -> Doc {
+    let tokens = transcript::tokens(&words, fps);
+    let mut text = String::new();
+    let mut ranges = Vec::with_capacity(tokens.len());
+    let mut chars = 0;
+    let long_pause = |t: &Token| matches!(*t, Token::Pause(i) if (words[i + 1].start - words[i].end) / fps >= PARAGRAPH_SECS);
+    for (t, token) in tokens.iter().enumerate() {
+        if t > 0 {
+            let line = long_pause(token) || long_pause(&tokens[t - 1]);
+            text.push(if line { '\n' } else { ' ' });
+            chars += 1;
+        }
+        let token_text = match *token {
+            Token::Word(i) => words[i].text.as_str(),
+            Token::Pause(_) => PAUSE_MARK,
+        };
+        text.push_str(token_text);
+        let start = chars;
+        chars += token_text.chars().count();
+        ranges.push(start..chars);
+    }
+    let spans = tokens
+        .iter()
+        .map(|t| match *t {
+            Token::Word(i) => (words[i].start, words[i].end.max(words[i].start + 1.0)),
+            Token::Pause(i) => (words[i].end, words[i + 1].start),
+        })
+        .collect();
+    let low_confidence = tokens
+        .iter()
+        .map(|t| matches!(*t, Token::Word(i) if words[i].confidence < LOW_CONFIDENCE))
+        .collect();
+    Doc {
+        words,
+        tokens,
+        text,
+        ranges,
+        spans,
+        low_confidence,
+    }
+}
+
+/// Case-insensitive, in chars.
+fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = query.trim().chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = text.chars().map(fold).collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle[..] {
+            found.push(i..i + needle.len());
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn transcript_job(ui: &egui::Ui, doc: &Doc, look: &Look) -> egui::text::LayoutJob {
+    let visuals = ui.visuals();
+    let plain = egui::TextFormat {
+        font_id: egui::FontId::proportional(look.font_size),
+        color: visuals.text_color(),
+        line_height: Some(look.font_size * LINE_SPACING),
+        ..Default::default()
+    };
+    let weak = visuals.weak_text_color();
+    let played_line = egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45));
+    let current_line = egui::Stroke::new(2.0, theme::ACCENT);
+    let mut cuts: Vec<usize> = doc
+        .ranges
+        .iter()
+        .chain(look.matches.iter())
+        .flat_map(|r| [r.start, r.end])
+        .chain([0, doc.text.chars().count()])
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let bytes: Vec<usize> = doc
+        .text
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain([doc.text.len()])
+        .collect();
+    let mut job = egui::text::LayoutJob::default();
+    for pair in cuts.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let mut format = plain.clone();
+        let token = doc.token_at(a);
+        // A separator belongs to what follows it: it is played once the
+        // next token starts.
+        let t = token.unwrap_or_else(|| doc.ranges.partition_point(|r| r.end <= a));
+        let started = doc.spans.get(t).is_some_and(|s| s.0 <= look.playhead);
+        let played = match token {
+            Some(t) => doc.spans[t].1 <= look.playhead,
+            None => started,
+        };
+        let is_current = token.is_some() && token == look.current;
+        if let Some(t) = token {
+            if doc.low_confidence[t] {
+                format.italics = true;
+                format.color = weak;
+            }
+            if matches!(doc.tokens[t], Token::Pause(_)) {
+                format.color = weak;
+            }
+        }
+        match look.progress {
+            _ if is_current => {
+                format.underline = current_line;
+                format.color = visuals.strong_text_color();
+            }
+            TranscriptProgress::UnderlinePlayed if played => format.underline = played_line,
+            TranscriptProgress::DimUpcoming if !started => {
+                format.color = format.color.gamma_multiply(UPCOMING_OPACITY)
+            }
+            _ => {}
+        }
+        if let Some(m) = look.matches.iter().position(|m| m.start <= a && a < m.end) {
+            format.background = if Some(m) == look.active_match {
+                ACTIVE_MATCH_FILL
+            } else {
+                MATCH_FILL
+            };
+        }
+        job.append(&doc.text[bytes[a]..bytes[b]], 0.0, format);
+    }
+    job
 }
 
 #[cfg(test)]

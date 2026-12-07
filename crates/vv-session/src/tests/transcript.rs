@@ -109,6 +109,11 @@ fn a_frozen_or_disabled_clip_says_nothing() {
     assert!(clip_words(&disabled, FPS, &[word(1.0, 1.5, "x")]).is_empty());
 }
 
+fn words_cut(words: &[TimelineWord], first: usize, last: usize) -> (FrameIdx, FrameIdx) {
+    let tokens: Vec<_> = (0..words.len()).map(Token::Word).collect();
+    tokens_cut(words, &tokens, first, last, FPS)
+}
+
 #[test]
 fn a_cut_goes_from_the_middle_of_the_gap_before_to_the_middle_of_the_gap_after() {
     let words = [
@@ -117,15 +122,42 @@ fn a_cut_goes_from_the_middle_of_the_gap_before_to_the_middle_of_the_gap_after()
         placed(31.0, 40.0),
         placed(60.0, 70.0),
     ];
-    assert_eq!(words_cut(&words, 1, 2, FPS), (15, 50));
-    assert_eq!(words_cut(&words, 2, 2, FPS), (31, 50));
+    assert_eq!(words_cut(&words, 1, 2), (15, 50));
+    assert_eq!(words_cut(&words, 2, 2), (31, 50));
 }
 
 #[test]
 fn a_cut_with_no_word_on_a_side_keeps_a_short_edge() {
     let words = [placed(10.0, 20.0), placed(30.0, 40.0)];
     // 0.15 s at 25 fps is 3.75 frames.
-    assert_eq!(words_cut(&words, 0, 0, FPS), (6, 25));
-    assert_eq!(words_cut(&words, 1, 1, FPS), (25, 44));
-    assert_eq!(words_cut(&[placed(1.0, 2.0)], 0, 0, FPS), (0, 6));
+    assert_eq!(words_cut(&words, 0, 0), (6, 25));
+    assert_eq!(words_cut(&words, 1, 1), (25, 44));
+    assert_eq!(words_cut(&[placed(1.0, 2.0)], 0, 0), (0, 6));
+}
+
+#[test]
+fn only_long_silences_are_pause_tokens() {
+    // Gaps of 0.4 s and 0.8 s at 25 fps.
+    let words = [placed(0.0, 10.0), placed(20.0, 30.0), placed(50.0, 60.0)];
+    assert_eq!(
+        tokens(&words, FPS),
+        [
+            Token::Word(0),
+            Token::Word(1),
+            Token::Pause(1),
+            Token::Word(2)
+        ]
+    );
+}
+
+#[test]
+fn a_cut_pause_keeps_a_short_silence_and_combines_with_words() {
+    let words = [placed(0.0, 10.0), placed(20.0, 30.0), placed(80.0, 90.0)];
+    let tokens = tokens(&words, FPS);
+    // 0.3 s kept: 3.75 frames on each side.
+    assert_eq!(tokens_cut(&words, &tokens, 2, 2, FPS), (34, 76));
+    // A word and the pause after it.
+    assert_eq!(tokens_cut(&words, &tokens, 1, 2, FPS), (15, 76));
+    // The pause and the word after it.
+    assert_eq!(tokens_cut(&words, &tokens, 2, 3, FPS), (34, 94));
 }

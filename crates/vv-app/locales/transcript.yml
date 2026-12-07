@@ -17,8 +17,8 @@ transcript.empty:
   it: "Ancora nessuna parola: trascrivi la traccia per leggerle qui."
 
 transcript.help:
-  en: "Click a word to jump to it; Shift+click or drag to select; Del cuts the selection out of the timeline."
-  it: "Clic su una parola per andarci; Maiusc+clic o trascina per selezionare; Canc taglia la selezione dalla timeline."
+  en: "Click a word to jump to it; select words and pauses (····) as text; Del cuts them out of the timeline."
+  it: "Clic su una parola per andarci; seleziona parole e pause (····) come testo; Canc le taglia dalla timeline."
 
 transcript.transcribe:
   en: "Transcribe (%{secs} s)"
@@ -53,9 +53,53 @@ transcript.cut:
   it: "Taglia"
 
 transcript.cut_hint:
-  en: "Removes the selected words from the timeline, closing the gap (Del)"
-  it: "Rimuove dalla timeline le parole selezionate, chiudendo il vuoto (Canc)"
+  en: "Removes the selected words and pauses from the timeline, closing the gap (Del). A cut pause keeps 0.3 s."
+  it: "Rimuove dalla timeline le parole e le pause selezionate, chiudendo il vuoto (Canc). Di una pausa tagliata restano 0,3 s."
 
 transcript.word_hint:
   en: "%{secs} s · confidence %{percent}%"
   it: "%{secs} s · affidabilità %{percent}%"
+
+transcript.pause_hint:
+  en: "Pause of %{secs} s"
+  it: "Pausa di %{secs} s"
+
+transcript.look:
+  en: "How the text looks"
+  it: "Aspetto del testo"
+
+transcript.progress:
+  en: "Show where playback is"
+  it: "Mostra dove è la riproduzione"
+
+transcript.progress_word:
+  en: "Underline the word playing"
+  it: "Sottolinea la parola in riproduzione"
+
+transcript.progress_underline:
+  en: "Underline what was played too"
+  it: "Sottolinea anche ciò che è stato riprodotto"
+
+transcript.progress_dim:
+  en: "Dim what is still to play"
+  it: "Attenua ciò che resta da riprodurre"
+
+transcript.font_size_hint:
+  en: "Ctrl+scroll on the text changes its size"
+  it: "Ctrl+rotellina sul testo ne cambia la dimensione"
+
+transcript.search:
+  en: "Find (Ctrl+F)"
+  it: "Cerca (Ctrl+F)"
+
+transcript.no_matches:
+  en: "None"
+  it: "Nessuno"
+
+transcript.previous_match:
+  en: "Previous match (Shift+Enter, ↑)"
+  it: "Risultato precedente (Maiusc+Invio, ↑)"
+
+transcript.next_match:
+  en: "Next match (Enter, ↓)"
+  it: "Risultato successivo (Invio, ↓)"

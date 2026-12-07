@@ -220,24 +220,59 @@ pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<Timelin
 
 /// Kept around a cut with no word on that side.
 const EDGE_SECS: f64 = 0.15;
+/// A silence at least this long between two words is a token of its own.
+pub const PAUSE_SECS: f64 = 0.6;
+/// What cutting a pause leaves of it, so the words around it do not collide.
+const KEPT_PAUSE_SECS: f64 = 0.3;
 
-/// The timeline range that deletes `words[first..=last]`: from the middle of
-/// the gap before to the middle of the gap after, so what is left keeps a
-/// natural pause (a word's end tends to be marked early, its start late).
-pub fn words_cut(
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Token {
+    Word(usize),
+    /// The silence between `words[i]` and `words[i + 1]`.
+    Pause(usize),
+}
+
+pub fn tokens(words: &[TimelineWord], timeline_fps: f64) -> Vec<Token> {
+    let pause = PAUSE_SECS * timeline_fps;
+    let mut tokens = Vec::with_capacity(words.len());
+    for (i, word) in words.iter().enumerate() {
+        tokens.push(Token::Word(i));
+        if words
+            .get(i + 1)
+            .is_some_and(|next| next.start - word.end >= pause)
+        {
+            tokens.push(Token::Pause(i));
+        }
+    }
+    tokens
+}
+
+/// The timeline range that deletes `tokens[first..=last]`. A word side ends
+/// in the middle of the gap next to it, so what is left keeps a natural
+/// pause (a word's end tends to be marked early, its start late); a pause
+/// side keeps half of [`KEPT_PAUSE_SECS`].
+pub fn tokens_cut(
     words: &[TimelineWord],
+    tokens: &[Token],
     first: usize,
     last: usize,
     timeline_fps: f64,
 ) -> (FrameIdx, FrameIdx) {
     let edge = EDGE_SECS * timeline_fps;
-    let start = match first.checked_sub(1).map(|i| &words[i]) {
-        Some(before) => (before.end + words[first].start) / 2.0,
-        None => words[first].start - edge,
+    let kept = KEPT_PAUSE_SECS * timeline_fps / 2.0;
+    let start = match tokens[first] {
+        Token::Word(i) => match i.checked_sub(1).map(|b| &words[b]) {
+            Some(before) => (before.end + words[i].start) / 2.0,
+            None => words[i].start - edge,
+        },
+        Token::Pause(i) => words[i].end + kept,
     };
-    let end = match words.get(last + 1) {
-        Some(after) => (words[last].end + after.start) / 2.0,
-        None => words[last].end + edge,
+    let end = match tokens[last] {
+        Token::Word(i) => match words.get(i + 1) {
+            Some(after) => (words[i].end + after.start) / 2.0,
+            None => words[i].end + edge,
+        },
+        Token::Pause(i) => words[i + 1].start - kept,
     };
     let start = start.round().max(0.0) as FrameIdx;
     (start, (end.round() as FrameIdx).max(start + 1))

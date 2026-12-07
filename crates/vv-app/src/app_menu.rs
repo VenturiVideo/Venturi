@@ -13,7 +13,10 @@ impl VenturiApp {
         let mut set_fullscreen = None;
         // Keys typed into a text field (e.g. the title) are not shortcuts:
         // "T" would cut the clips, Backspace would delete them.
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        // The transcript is read-only text: it keeps only the keys that
+        // move and select in it.
+        let transcript_text = self.transcript_panel.text_focused;
+        let typing = ui.ctx().egui_wants_keyboard_input() && !transcript_text;
         // An open menu owns the keyboard: its letters jump to items.
         let menu_open = egui::Popup::is_any_open(ui.ctx());
         if let Some(timeline_id) = self.timeline_id {
@@ -43,19 +46,22 @@ impl VenturiApp {
             }
             let pressed = |action| keymap.pressed(action, i);
             arrow_input.0 = match (
-                keymap.down(Action::StepBackward, i),
-                keymap.down(Action::StepForward, i),
+                keymap.down(Action::StepBackward, i) && !transcript_text,
+                keymap.down(Action::StepForward, i) && !transcript_text,
             ) {
                 (true, false) => Some(-1),
                 (false, true) => Some(1),
                 _ => None,
             };
-            if pressed(Action::Delete) {
+            // Del in the transcript never reaches the clips, even with
+            // nothing selected there.
+            let delete = pressed(Action::Delete) || pressed(Action::RippleDelete);
+            if delete && transcript_text {
+                self.cut_transcript_selection();
+            } else if pressed(Action::Delete) {
                 // The panel that got the last click decides who deletes:
                 // keyframe editor, media pool or timeline.
-                if self.transcript_panel.owns_delete() {
-                    self.cut_transcript_selection();
-                } else if self.keyframe_editor.owns_delete() {
+                if self.keyframe_editor.owns_delete() {
                     self.delete_selected_keyframes();
                 } else if self.media_pool_state.focused && library_tab {
                     self.delete_selected_library_assets();
@@ -65,9 +71,7 @@ impl VenturiApp {
                     self.delete_selected();
                 }
             }
-            if pressed(Action::RippleDelete) && self.transcript_panel.owns_delete() {
-                self.cut_transcript_selection();
-            } else if pressed(Action::RippleDelete) {
+            if pressed(Action::RippleDelete) && !transcript_text {
                 self.ripple_delete_selected();
             }
             if pressed(Action::Split) {
@@ -115,7 +119,7 @@ impl VenturiApp {
             if pressed(Action::FastPlayback) {
                 self.handle_fast_playback_key();
             }
-            if pressed(Action::SelectAll) {
+            if pressed(Action::SelectAll) && !transcript_text {
                 // Same rule as Del: the panel with the last click
                 // decides what Ctrl+A selects.
                 if self.media_pool_state.focused && library_tab {
@@ -172,7 +176,7 @@ impl VenturiApp {
                 (Action::Paste, egui::Event::Paste(pasted_text)),
             ] {
                 let from_menu = menu_paste && matches!(event, egui::Event::Paste(_));
-                if pressed(action) || from_menu {
+                if (pressed(action) && !transcript_text) || from_menu {
                     clipboard_events.push(event);
                 }
             }
@@ -203,7 +207,10 @@ impl VenturiApp {
                 self.viewer_zoom
                     .set_scale(1.0, area, frame_px, i.pixels_per_point);
             }
-            if pressed(Action::FullscreenViewer) {
+            // Ctrl+F by default: in the transcript it finds instead.
+            if pressed(Action::FullscreenViewer) && self.transcript_panel.focused {
+                self.transcript_panel.find_requested = true;
+            } else if pressed(Action::FullscreenViewer) {
                 set_fullscreen = Some(!self.viewer_fullscreen);
             }
             if self.viewer_fullscreen && i.key_pressed(egui::Key::Escape) {
