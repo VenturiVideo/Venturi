@@ -71,6 +71,18 @@ fn the_razor_tool_is_on_b_and_slip_on_c() {
 }
 
 #[test]
+fn the_shuttle_keys_are_j_k_l() {
+    let keymap = Keymap::default();
+    for (action, key) in [
+        (Action::ShuttleReverse, egui::Key::J),
+        (Action::ShuttlePause, egui::Key::K),
+        (Action::ShuttleForward, egui::Key::L),
+    ] {
+        assert_eq!(keymap.shortcuts(action), &[Shortcut::plain(key)]);
+    }
+}
+
+#[test]
 fn assigning_a_shortcut_takes_it_away_from_other_actions() {
     let mut keymap = Keymap::default();
     let stolen = keymap.assign(Action::Split, Some(0), Shortcut::plain(egui::Key::D));

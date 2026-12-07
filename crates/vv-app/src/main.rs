@@ -92,6 +92,42 @@ struct ArrowHold {
     start_frame: FrameIdx,
 }
 
+/// How long a speed button takes to fade after a frame step.
+const STEP_FLASH_SECS: f32 = 0.25;
+
+/// Speeds of the "j"/"l" ladder; negative is backwards.
+const SHUTTLE_LEVELS: [f64; 12] = [
+    -32.0, -16.0, -8.0, -4.0, -2.0, -1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0,
+];
+
+/// The level after one press of "l" (`faster`) or "j" from `current`,
+/// 0 meaning stopped. It stays on the ends of the ladder.
+fn shuttle_next(current: f64, faster: bool) -> f64 {
+    let last = SHUTTLE_LEVELS.len() - 1;
+    if current == 0.0 {
+        return if faster { 1.0 } else { -1.0 };
+    }
+    let at = SHUTTLE_LEVELS
+        .iter()
+        .position(|&l| (l - current).abs() < 1e-9)
+        .unwrap_or(if current > 0.0 { 6 } else { 5 });
+    SHUTTLE_LEVELS[if faster {
+        (at + 1).min(last)
+    } else {
+        at.saturating_sub(1)
+    }]
+}
+
+/// "j" key: the playhead walks back at `speed`, in silence (the mixer only
+/// plays forward). `last` is where it was put: a different playhead means
+/// the user moved it.
+struct ReverseShuttle {
+    speed: f64,
+    since: std::time::Instant,
+    from: FrameIdx,
+    last: FrameIdx,
+}
+
 struct MarkTarget<'a> {
     marks: &'a mut transport::MarkRange,
     total: FrameIdx,
@@ -409,6 +445,11 @@ struct VenturiApp {
     scrub_audio: bool,
 
     arrow_hold: Option<ArrowHold>,
+    reverse_shuttle: Option<ReverseShuttle>,
+    /// Forward speed asked by "l"/"j", ahead of the audio that confirms it.
+    forward_target: f64,
+    /// When the last single frame step ("k" held with "j"/"l") happened.
+    step_flash: Option<(std::time::Instant, f32)>,
 
     /// Snapping: in drags the clips snap to the nearby edges.
     snapping_enabled: bool,
@@ -572,6 +613,9 @@ impl Default for VenturiApp {
             selection_follows_playhead: true,
             scrub_audio: true,
             arrow_hold: None,
+            reverse_shuttle: None,
+            forward_target: 0.0,
+            step_flash: None,
             snapping_enabled: true,
             show_transform_overlay: true,
             overlay_drag: None,
@@ -1058,6 +1102,7 @@ impl VenturiApp {
         let Some(timeline_id) = self.timeline_id else {
             return false;
         };
+        self.reverse_shuttle = None;
         if self
             .arrow_hold
             .as_ref()
@@ -1104,6 +1149,10 @@ impl VenturiApp {
     /// gaps included (they play silence), stopping only past the end of the
     /// content.
     fn toggle_playback(&mut self) {
+        self.forward_target = 0.0;
+        if self.reverse_shuttle.take().is_some() {
+            return;
+        }
         if self.browsing.is_some() {
             self.toggle_browse_playback();
             return;
@@ -1176,6 +1225,113 @@ impl VenturiApp {
             None => SpeedTier::X2.tempo(),
         };
         self.request_playback_speed(next_speed);
+    }
+
+    /// Signed speed of the shuttle: negative walks back, 0 is stopped.
+    fn shuttle_level(&self) -> f64 {
+        if let Some(s) = &self.reverse_shuttle {
+            -s.speed
+        } else if self.is_timeline_playing() {
+            if self.forward_target > 0.0 {
+                self.forward_target
+            } else {
+                self.playback_speed
+            }
+        } else {
+            0.0
+        }
+    }
+
+    fn shuttle_view(&self) -> transport::ShuttleView {
+        let (flash, flash_direction) = self.step_flash.map_or((0.0, 0.0), |(at, direction)| {
+            let fade = (1.0 - at.elapsed().as_secs_f32() / STEP_FLASH_SECS).max(0.0);
+            (fade, direction)
+        });
+        transport::ShuttleView {
+            level: self.shuttle_level(),
+            flash,
+            flash_direction,
+        }
+    }
+
+    /// "l" / "j": one step up / down the speed ladder, through every press.
+    fn handle_shuttle(&mut self, faster: bool) {
+        if self.browsing.is_some() {
+            if faster {
+                self.handle_fast_playback_key();
+            }
+            return;
+        }
+        if self.timeline_id.is_none() {
+            return;
+        }
+        let level = shuttle_next(self.shuttle_level(), faster);
+        if level < 0.0 {
+            if self.is_timeline_playing() {
+                self.toggle_playback();
+            }
+            let playhead = self.timeline_state.playhead;
+            self.reverse_shuttle = Some(ReverseShuttle {
+                speed: -level,
+                since: std::time::Instant::now(),
+                from: playhead,
+                last: playhead,
+            });
+            self.forward_target = 0.0;
+            return;
+        }
+        self.reverse_shuttle = None;
+        if !self.is_timeline_playing() {
+            self.toggle_playback();
+        }
+        if self.is_timeline_playing() {
+            self.request_playback_speed(level);
+            self.forward_target = level;
+        }
+    }
+
+    /// "k" key: stops whatever is playing.
+    fn handle_pause_key(&mut self) {
+        self.forward_target = 0.0;
+        if self.reverse_shuttle.take().is_none() && self.is_timeline_playing() {
+            self.toggle_playback();
+        }
+    }
+
+    /// "k" held with "j" / "l": one frame back / forward, paused.
+    fn step_frames(&mut self, delta: FrameIdx) {
+        if self.browsing.is_some() || self.timeline_id.is_none() {
+            return;
+        }
+        self.handle_pause_key();
+        self.step_flash = Some((std::time::Instant::now(), delta.signum() as f32));
+        self.timeline_state.playhead = (self.timeline_state.playhead + delta).max(0);
+        self.ensure_active_clip_matches_playhead(true);
+        self.sync_selection_to_playhead();
+        self.play_scrub_audio();
+    }
+
+    fn drive_reverse_shuttle(&mut self) {
+        let Some(timeline_id) = self.timeline_id else {
+            self.reverse_shuttle = None;
+            return;
+        };
+        let Some(shuttle) = &mut self.reverse_shuttle else {
+            return;
+        };
+        if self.timeline_state.playhead != shuttle.last {
+            self.reverse_shuttle = None;
+            return;
+        }
+        let fps = self.session.project.timelines[timeline_id].fps.as_f64();
+        let walked = (shuttle.since.elapsed().as_secs_f64() * fps * shuttle.speed) as FrameIdx;
+        let target = (shuttle.from - walked).max(0);
+        shuttle.last = target;
+        if target == 0 {
+            self.reverse_shuttle = None;
+        }
+        self.timeline_state.playhead = target;
+        self.ensure_active_clip_matches_playhead(true);
     }
 
     fn reset_playback_speed_to_normal(&mut self) {
@@ -2645,6 +2801,7 @@ impl VenturiApp {
         const BAR_ZONE: f32 = 90.0;
         let screen = ctx.content_rect();
         let (total, playhead, marks, playing) = self.transport_state();
+        let shuttle = self.shuttle_view();
         let mut action = transport::TransportResponse::default();
         egui::Area::new(egui::Id::new("fullscreen_viewer"))
             .order(egui::Order::Foreground)
@@ -2694,7 +2851,8 @@ impl VenturiApp {
                         .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(170));
                     let inner = bar.shrink2(egui::vec2(24.0, 24.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        action = transport::show_transport(ui, total, playhead, marks, playing);
+                        action =
+                            transport::show_transport(ui, total, playhead, marks, playing, shuttle);
                     });
                 }
             });
@@ -4691,6 +4849,10 @@ impl VenturiApp {
             // if it really moved: it does not touch a selection made in this frame.
             let playhead_before_playback = self.timeline_state.playhead;
             self.drive_playback();
+            self.drive_reverse_shuttle();
+            if self.reverse_shuttle.is_some() {
+                ui.ctx().request_repaint();
+            }
             if self.timeline_state.playhead != playhead_before_playback {
                 self.sync_selection_to_playhead();
             }
@@ -4905,11 +5067,12 @@ impl VenturiApp {
                     });
                 });
             let (total, playhead, marks, playing) = self.transport_state();
+            let shuttle = self.shuttle_view();
             egui::Panel::bottom("transport")
                 .resizable(false)
                 .show(ui, |ui| {
                     transport_action =
-                        transport::show_transport(ui, total, playhead, marks, playing);
+                        transport::show_transport(ui, total, playhead, marks, playing, shuttle);
                 });
             egui::Panel::top("viewer_zoom_bar")
                 .resizable(false)
@@ -5136,6 +5299,9 @@ impl VenturiApp {
 
         if transport_action.toggle_play {
             self.toggle_playback();
+        }
+        if let Some(faster) = transport_action.shuttle {
+            self.handle_shuttle(faster);
         }
         if let Some(frame) = transport_action.seek {
             if self.browsing.is_some() {
