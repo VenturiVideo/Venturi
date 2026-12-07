@@ -694,6 +694,18 @@ impl VenturiApp {
                         author = "Moreno Razzoli a.k.a. Morrolinux"
                     ));
                 });
+                ui.add_space(8.0);
+                ui.collapsing(t!("about.transcription_model"), |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(vv_session::transcript::NOTICE)
+                                    .small()
+                                    .monospace(),
+                            );
+                        });
+                });
             });
     }
 

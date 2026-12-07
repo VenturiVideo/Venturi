@@ -57,6 +57,9 @@ settings.transcript_remove:
 settings.transcript_remove_hint:
   en: "Deletes the model from this computer; the transcripts made with it stay"
   it: "Elimina il modello da questo computer; le trascrizioni già fatte restano"
+settings.transcript_in_use:
+  en: "A transcription in this language is going on"
+  it: "È in corso una trascrizione in questa lingua"
 settings.transcript_confirm_remove:
   en: Remove for good
   it: Rimuovi davvero

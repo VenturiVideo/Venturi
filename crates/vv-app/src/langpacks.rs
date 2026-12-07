@@ -22,6 +22,9 @@ pub(crate) struct Langpacks {
     installed: Vec<&'static Language>,
     default: Option<&'static Language>,
     downloads: Vec<Download>,
+    /// Of the transcription going on: removing it would make the job
+    /// download it again.
+    pub(crate) in_use: Option<&'static str>,
     pub(crate) error: Option<String>,
 }
 
@@ -112,12 +115,16 @@ impl Langpacks {
         });
     }
 
+    /// At once, even while a stalled read holds the thread: it ends on its
+    /// read timeout and deletes its partial file.
     pub(crate) fn cancel(&mut self, language: &Language) {
-        for download in &self.downloads {
-            if download.language.code == language.code {
+        self.downloads.retain(|download| {
+            let this = download.language.code == language.code;
+            if this {
                 download.cancel.store(true, Ordering::Relaxed);
             }
-        }
+            !this
+        });
     }
 
     pub(crate) fn remove(&mut self, language: &Language) {

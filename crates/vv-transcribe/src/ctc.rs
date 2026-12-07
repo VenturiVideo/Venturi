@@ -41,10 +41,10 @@ pub(crate) fn decode(logits: &[Vec<f32>], vocab: &Vocab) -> Vec<FrameWord> {
     for (frame, row) in logits.iter().enumerate() {
         let (token, probability) = softmax_max(row);
         if previous == Some(token) {
-            if let Some((word, _)) = current
-                .as_mut()
-                .filter(|_| token != blank && token != delimiter)
-            {
+            let writes = token != blank
+                && token != delimiter
+                && vocab.tokens.get(token).is_some_and(|t| !t.is_empty());
+            if let Some((word, _)) = current.as_mut().filter(|_| writes) {
                 word.end = frame + 1;
             }
             continue;

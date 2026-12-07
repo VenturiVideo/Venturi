@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -42,9 +44,23 @@ pub fn ensure_weights(
         return Ok(path);
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let partial = path.with_extension("part");
+    // Only this call writes it: another download of the same language (the
+    // app and an MCP server, say) cannot change the bytes being checked.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!(
+        "{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| {
-        let response = ureq::get(&language.weights_url())
+        // Bounds a stalled transfer, not a slow one: no total limit.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .build()
+            .into();
+        let response = agent
+            .get(&language.weights_url())
             .call()
             .map_err(|e| format!("downloading the transcription model: {e}"))?;
         let mut body = response.into_body().into_reader();

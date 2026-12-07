@@ -240,6 +240,53 @@ fn a_selected_pause_is_cut_down_to_a_short_silence() {
     assert_eq!(clips(&app), [(0, 89), (89, 218)]);
 }
 
+/// Selects "due" to "tre" and presses Del.
+fn cut_due_to_tre(app: &mut VenturiApp) {
+    let mut driver = driver();
+    let output = driver.settle(app);
+    let (due, tre) = (center_of(&output, "due"), center_of(&output, "tre"));
+    driver.click(app, due, egui::Modifiers::NONE);
+    driver.click(app, tre, egui::Modifiers::SHIFT);
+    driver.frame(app, vec![DELETE], egui::Modifiers::NONE);
+}
+
+#[test]
+fn a_locked_track_is_not_cut() {
+    let mut app = app_with_spoken_clip();
+    let timeline = app.timeline_id.unwrap();
+    app.session.project.timelines[timeline].tracks[1].locked = true;
+    cut_due_to_tre(&mut app);
+    assert_eq!(clips(&app), [(0, 250)]);
+}
+
+#[test]
+fn a_cut_spanning_audio_not_yet_transcribed_is_refused() {
+    let mut app = app_with_spoken_clip();
+    // Seconds 2.2..3.2 were never transcribed: speech may hide there.
+    app.transcript_panel
+        .streams
+        .get_mut(&(HASH, 0))
+        .unwrap()
+        .spans = vec![(0.0, 2.2), (3.2, 10.0)];
+    cut_due_to_tre(&mut app);
+    assert_eq!(clips(&app), [(0, 250)]);
+}
+
+#[test]
+fn another_project_drops_the_selection() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
+    driver.click(&mut app, center_of(&output, "tre"), egui::Modifiers::SHIFT);
+    let selection = app.transcript_panel.selection.unwrap();
+    let mut other = selection;
+    other.key.0 += 1;
+    app.transcript_panel.selection = Some(other);
+    app.cut_transcript_selection();
+    assert_eq!(clips(&app), [(0, 250)]);
+}
+
 #[test]
 fn del_in_the_transcript_never_deletes_the_selected_clips() {
     let mut app = app_with_spoken_clip();

@@ -52,6 +52,14 @@ transcript.cut_hint:
   en: "Removes the selected words and pauses from the timeline, closing the gap (Del). A cut pause keeps 0.3 s."
   it: "Rimuove dalla timeline le parole e le pause selezionate, chiudendo il vuoto (Canc). Di una pausa tagliata restano 0,3 s."
 
+transcript.cut_locked:
+  en: "The track is locked"
+  it: "La traccia è bloccata"
+
+transcript.cut_untranscribed:
+  en: "Part of the audio this cut spans is not transcribed yet: it could hide speech. Transcribe it first."
+  it: "Parte dell'audio che questo taglio comprende non è ancora trascritta: potrebbe nascondere parlato. Trascrivila prima."
+
 transcript.word_hint:
   en: "%{secs} s · confidence %{percent}%"
   it: "%{secs} s · affidabilità %{percent}%"

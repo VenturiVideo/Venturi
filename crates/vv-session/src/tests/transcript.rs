@@ -91,6 +91,8 @@ fn clip_words_are_placed_where_the_clip_plays_them() {
     let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["edge", "inside"]);
     assert_eq!((placed[1].start, placed[1].end), (125.0, 135.0));
+    // "edge" starts before the clip: it is clipped to its first frame.
+    assert_eq!(placed[0].start, 100.0);
 }
 
 #[test]
@@ -161,4 +163,47 @@ fn a_cut_pause_keeps_a_short_silence_and_combines_with_words() {
     assert_eq!(tokens_cut(&words, &tokens, 1, 2, FPS), (15, 76));
     // The pause and the word after it.
     assert_eq!(tokens_cut(&words, &tokens, 2, 3, FPS), (34, 94));
+}
+
+#[test]
+fn commits_of_two_workers_both_stay() {
+    let dir = vv_media::test_support::TempDir::new("transcript-commit");
+    let path = dir.path().join("t.json");
+    let italian = language("it").unwrap();
+    // Two workers loaded the empty cache; each commits its own span.
+    commit(&path, italian, (0.0, 10.0), vec![word(1.0, 1.5, "uno")]).unwrap();
+    let cache = commit(&path, italian, (20.0, 30.0), vec![word(21.0, 21.5, "due")]).unwrap();
+    assert_eq!(cache.spans, [(0.0, 10.0), (20.0, 30.0)]);
+    let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "due"]);
+    // Committing a span again replaces its words.
+    let cache = commit(&path, italian, (0.0, 10.0), vec![word(2.0, 2.5, "tre")]).unwrap();
+    let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["tre", "due"]);
+}
+
+#[test]
+fn a_gap_in_the_timestamps_stays_silent_in_the_samples() {
+    let dir = vv_media::test_support::TempDir::new("transcript-gap");
+    let path = dir.path().join("gap.mkv");
+    // A tone, with 1 s missing from its timestamps at 2 s.
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=16000:duration=4",
+            "-af",
+            "asetpts='if(gte(T,2),PTS+SR,PTS)'",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &path,
+    );
+    let samples = decode(&path, 0, 0.0..5.0).unwrap();
+    let loud = |secs: f64| {
+        let at = (secs * SAMPLE_RATE as f64) as usize;
+        samples[at..at + 1600].iter().any(|s| s.abs() > 0.05)
+    };
+    assert!(loud(1.0) && !loud(2.4) && loud(3.5));
 }

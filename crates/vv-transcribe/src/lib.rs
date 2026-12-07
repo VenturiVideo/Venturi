@@ -19,6 +19,13 @@ pub use languages::{LANGUAGES, Language, language};
 pub use model::Model;
 
 pub const SAMPLE_RATE: u32 = 16_000;
+/// The model's graph and vocabs are built in: their notice and Apache-2.0
+/// license go to everyone who gets the app.
+pub const NOTICE: &str = concat!(
+    include_str!("../model/NOTICE"),
+    "\n",
+    include_str!("../model/LICENSE-APACHE")
+);
 /// Pieces run at once: past a few, they slow each other down (memory
 /// bandwidth), and each holds its activations.
 const MAX_THREADS: usize = 6;

@@ -16,9 +16,6 @@ use tract_onnx::prelude::*;
 
 const GRAPH: &[u8] = include_bytes!("../model/xlsr-53-italian.onnx");
 
-/// Too small for the export to leave empty (see `scripts/export_ctc_graph.py`),
-/// it holds the Italian values: refilled for every language.
-pub(crate) const HEAD_BIAS: &str = "lm_head.bias";
 const HEAD_WEIGHT: &str = "lm_head.weight";
 /// Input samples per output frame: the strides of the feature encoder.
 pub const SAMPLES_PER_FRAME: usize = 320;
@@ -159,8 +156,11 @@ impl Model {
         }
         let graph = proto.graph.as_mut().ok_or("the graph is missing")?;
         for tensor in &mut graph.initializer {
-            if tensor.name == HEAD_BIAS {
-                tensor.doc_string = HEAD_BIAS.into();
+            // Too small for the export to leave empty (see
+            // `scripts/export_ctc_graph.py`), they hold the Italian values:
+            // refilled from the weights they are named after.
+            if tensor.doc_string.is_empty() && weights.entries.contains_key(&tensor.name) {
+                tensor.doc_string = tensor.name.clone();
             }
             if !tensor.doc_string.is_empty() {
                 fill(tensor, &mut weights)?;

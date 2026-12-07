@@ -40,18 +40,27 @@ struct Job {
 
 #[derive(Clone, Copy)]
 struct Selection {
-    timeline: TimelineId,
-    /// The history generation the indices were taken at: any edit or undo
-    /// shifts the tokens under them.
-    generation: u64,
+    /// The doc the indices are into: any other one has other tokens.
+    key: DocKey,
     /// Indices of the first and last selected token.
     first: usize,
     last: usize,
 }
 
-/// `(timeline, track, history generation, streams revision)`: what the
-/// doc is built from.
-type DocKey = (TimelineId, usize, u64, u64);
+/// `(project epoch, timeline, track, history generation, streams
+/// revision)`: what the doc is built from.
+type DocKey = (u64, TimelineId, usize, u64, u64);
+
+/// The timeline and the frames a cut removes.
+type Cut = (TimelineId, (FrameIdx, FrameIdx));
+
+/// Why the selection cannot be cut.
+enum CutBlock {
+    Locked,
+    /// Part of the audio it spans has no transcript: a pause there may hide
+    /// speech.
+    Untranscribed,
+}
 type Matches = Rc<Vec<Range<usize>>>;
 
 /// The transcript as the text the panel shows, rebuilt only when its
@@ -113,13 +122,13 @@ pub(crate) struct TranscriptPanel {
     streams: HashMap<StreamKey, Cache>,
     job: Option<Job>,
     error: Option<String>,
-    /// Set by the Transcribe button: from then on what the track adds is
-    /// transcribed as it appears.
-    auto: bool,
+    /// `(project epoch, timeline, track)` the Transcribe button was pressed
+    /// for: from then on what that track adds is transcribed as it appears.
+    auto: Option<(u64, TimelineId, usize)>,
     selection: Option<Selection>,
-    /// The history generation the text was last shown at: a change clears
-    /// the text selection, whose chars now mean other words.
-    shown_generation: Option<u64>,
+    /// The doc the text was last shown for: a change clears the text
+    /// selection, whose chars now mean other words.
+    shown: Option<DocKey>,
     /// The text has keyboard focus: Del cuts the selection, and the app's
     /// shortcuts still apply, except those the text uses itself.
     pub(crate) text_focused: bool,
@@ -158,6 +167,10 @@ fn media_clips(tl: &Timeline, track: usize) -> impl Iterator<Item = (&Clip, Medi
 }
 
 impl TranscriptPanel {
+    pub(crate) fn job_language(&self) -> Option<&'static str> {
+        self.job.as_ref().map(|job| job.language.code)
+    }
+
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
         match &self.matches {
             Some((k, query, matches)) if *k == key && *query == self.search => Rc::clone(matches),
@@ -256,9 +269,12 @@ impl VenturiApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let mut last_report: Option<std::time::Instant> = None;
-            let result = needs.iter().try_for_each(|need| {
-                need.ranges.iter().try_for_each(|range| {
-                    transcript::media_transcript(
+            // A source that fails (offline, say) does not hold up the others.
+            let mut first_error = None;
+            let mut dropped = false;
+            'needs: for need in &needs {
+                for range in &need.ranges {
+                    let result = transcript::media_transcript(
                         &need.path,
                         need.key.0,
                         need.key.1,
@@ -273,14 +289,22 @@ impl VenturiApp {
                             ctx.request_repaint();
                             match tx.send(JobEvent::Progress(progress)) {
                                 Ok(()) => ControlFlow::Continue(()),
-                                Err(_) => ControlFlow::Break(()),
+                                Err(_) => {
+                                    dropped = true;
+                                    ControlFlow::Break(())
+                                }
                             }
                         },
-                    )
-                    .map(drop)
-                })
-            });
-            let _ = tx.send(JobEvent::Done(result));
+                    );
+                    if let Err(e) = result {
+                        first_error.get_or_insert(e);
+                    }
+                    if dropped {
+                        break 'needs;
+                    }
+                }
+            }
+            let _ = tx.send(JobEvent::Done(first_error.map_or(Ok(()), Err)));
             ctx.request_repaint();
         });
         self.transcript_panel.job = Some(Job {
@@ -292,7 +316,7 @@ impl VenturiApp {
         self.transcript_panel.error = None;
     }
 
-    fn poll_transcription(&mut self) {
+    pub(crate) fn poll_transcription(&mut self) {
         let panel = &mut self.transcript_panel;
         let Some(job) = &mut panel.job else {
             return;
@@ -317,46 +341,104 @@ impl VenturiApp {
             if let Err(e) = result {
                 panel.error = Some(e);
                 // A failing transcription would otherwise restart every frame.
-                panel.auto = false;
+                panel.auto = None;
             }
             panel.job = None;
         }
     }
 
+    fn transcript_doc_key(&self, timeline: TimelineId, track: usize) -> DocKey {
+        (
+            self.session.epoch(),
+            timeline,
+            track,
+            self.session.history.generation(),
+            self.transcript_panel.streams_revision,
+        )
+    }
+
+    /// The frames the selection cuts, if there is one still meaning what
+    /// was selected.
+    fn transcript_cut(&self) -> Option<Result<Cut, CutBlock>> {
+        let panel = &self.transcript_panel;
+        let selection = panel.selection?;
+        let (_, timeline, track, ..) = selection.key;
+        if !self.session.project.timelines.contains_key(timeline)
+            || selection.key != self.transcript_doc_key(timeline, track)
+        {
+            return None;
+        }
+        let (key, doc) = panel.doc.as_ref()?;
+        if *key != selection.key || selection.last >= doc.tokens.len() {
+            return None;
+        }
+        let tl = &self.session.project.timelines[timeline];
+        if tl.is_locked(track) {
+            return Some(Err(CutBlock::Locked));
+        }
+        let fps = tl.fps.as_f64();
+        let cut = transcript::tokens_cut(
+            &doc.words,
+            &doc.tokens,
+            selection.first,
+            selection.last,
+            fps,
+        );
+        if !self.transcribed(timeline, track, cut) {
+            return Some(Err(CutBlock::Untranscribed));
+        }
+        Some(Ok((timeline, cut)))
+    }
+
+    /// Whether the audio the track plays over `frames` is all transcribed.
+    fn transcribed(
+        &self,
+        timeline: TimelineId,
+        track: usize,
+        frames: (FrameIdx, FrameIdx),
+    ) -> bool {
+        let project = &self.session.project;
+        let tl = &project.timelines[timeline];
+        let fps = tl.fps.as_f64();
+        media_clips(tl, track).all(|(clip, media)| {
+            let from = clip.timeline_start.max(frames.0);
+            let to = clip.timeline_end().min(frames.1);
+            if from >= to || clip.freeze.is_some() || clip.disabled {
+                return true;
+            }
+            let Some(item) = project.media_pool.get(media) else {
+                return true;
+            };
+            if item.compound.is_some() {
+                return false;
+            }
+            let Some(cache) = self
+                .transcript_panel
+                .streams
+                .get(&(item.content_hash, clip.audio_stream_index))
+            else {
+                return false;
+            };
+            let (a, b) = (clip.media_secs_at(from, fps), clip.media_secs_at(to, fps));
+            transcript::gaps(&cache.spans, a.min(b)..a.max(b))
+                .iter()
+                .all(|(start, end)| end - start <= MIN_MISSING_SECS)
+        })
+    }
+
     /// Cuts the selected words out of the timeline, with ripple.
     pub(crate) fn cut_transcript_selection(&mut self) {
-        let Some(selection) = self.transcript_panel.selection.take() else {
+        let cut = self.transcript_cut();
+        self.transcript_panel.selection = None;
+        let Some(Ok((timeline, cut))) = cut else {
             return;
         };
-        let (Some(track), true) = (
-            self.transcript_panel.track,
-            selection.generation == self.session.history.generation(),
-        ) else {
-            return;
-        };
-        if !self
-            .session
-            .project
-            .timelines
-            .contains_key(selection.timeline)
-        {
-            return;
-        }
-        let words = self.transcript_words(selection.timeline, track);
-        let fps = self.session.project.timelines[selection.timeline]
-            .fps
-            .as_f64();
-        let tokens = transcript::tokens(&words, fps);
-        if selection.last >= tokens.len() {
-            return;
-        }
-        let cut = transcript::tokens_cut(&words, &tokens, selection.first, selection.last, fps);
         let history = &mut self.session.history;
         let mark = history.begin_group();
         vv_core::edit::delete_ranges(
             &mut self.session.project,
             history,
-            selection.timeline,
+            timeline,
             &[cut],
             &vv_core::edit::RangeDelete::Ripple,
         );
@@ -439,13 +521,14 @@ impl VenturiApp {
             .map(|r| r.end - r.start)
             .sum();
         let panel = &self.transcript_panel;
-        if !missing.is_empty() && panel.job.is_none() && panel.auto {
+        let here = (self.session.epoch(), timeline_id, track);
+        if !missing.is_empty() && panel.job.is_none() && panel.auto == Some(here) {
             self.start_transcription(ui.ctx(), language, missing);
         } else {
             let action =
                 self.transcript_header(ui, timeline_id, track, Some(language), missing_secs);
             if action.transcribe {
-                self.transcript_panel.auto = true;
+                self.transcript_panel.auto = Some(here);
                 self.start_transcription(ui.ctx(), language, missing);
             }
             if action.cut {
@@ -468,6 +551,7 @@ impl VenturiApp {
         missing_secs: f64,
     ) -> HeaderAction {
         let mut action = HeaderAction::default();
+        let cut = self.transcript_cut();
         let installed = self.langpacks.installed().to_vec();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
@@ -530,10 +614,15 @@ impl VenturiApp {
             .on_hover_text(t!("transcript.look"));
             action.cut = ui
                 .add_enabled(
-                    panel.selection.is_some(),
+                    matches!(cut, Some(Ok(_))),
                     egui::Button::new(t!("transcript.cut")),
                 )
                 .on_hover_text(t!("transcript.cut_hint"))
+                .on_disabled_hover_text(match cut {
+                    Some(Err(CutBlock::Locked)) => t!("transcript.cut_locked"),
+                    Some(Err(CutBlock::Untranscribed)) => t!("transcript.cut_untranscribed"),
+                    _ => t!("transcript.cut_hint"),
+                })
                 .clicked();
             if language.is_none() {
                 action.open_settings = ui
@@ -589,11 +678,11 @@ impl VenturiApp {
         timeline_id: TimelineId,
         track: usize,
     ) -> Option<FrameIdx> {
-        let generation = self.session.history.generation();
+        let key = self.transcript_doc_key(timeline_id, track);
         let text_id = egui::Id::new("transcript_text");
         let panel = &mut self.transcript_panel;
-        if panel.shown_generation != Some(generation) {
-            panel.shown_generation = Some(generation);
+        if panel.shown != Some(key) {
+            panel.shown = Some(key);
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), text_id) {
                 state.cursor.set_char_range(None);
                 state.store(ui.ctx(), text_id);
@@ -601,7 +690,6 @@ impl VenturiApp {
         }
         panel.selection = None;
         panel.text_focused = false;
-        let key = (timeline_id, track, generation, panel.streams_revision);
         let doc = match &panel.doc {
             Some((k, doc)) if *k == key => Rc::clone(doc),
             _ => {
@@ -740,12 +828,7 @@ impl VenturiApp {
                     .filter(|&t| doc.ranges[t].start < b && a < doc.ranges[t].end)
                     .collect();
                 if let (Some(&first), Some(&last)) = (touched.first(), touched.last()) {
-                    panel.selection = Some(Selection {
-                        timeline: timeline_id,
-                        generation,
-                        first,
-                        last,
-                    });
+                    panel.selection = Some(Selection { key, first, last });
                 }
             });
         seek

@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use vv_core::{Clip, ClipId, FrameIdx};
 use vv_transcribe::SAMPLE_RATE;
-pub use vv_transcribe::{LANGUAGES, Language, Word, language};
+pub use vv_transcribe::{LANGUAGES, Language, NOTICE, Word, language};
 
 /// Audio transcribed beyond each side of a range, so the words at its
 /// edges are heard whole; only the words inside are kept.
 const MARGIN_SECS: f64 = 1.0;
+/// Transcribed and saved at a time: a cancel or an error loses at most this.
+const WINDOW_SECS: f64 = 120.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Progress {
@@ -152,25 +154,27 @@ fn midpoint(word: &Word) -> f64 {
     (word.start + word.end) / 2.0
 }
 
-/// Mono samples at the model's rate from `range.start`, up to `range.end`.
+/// Mono samples at the model's rate from `range.start`, up to `range.end`,
+/// where playback puts them: silence where the timestamps jump.
 fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, String> {
-    let first = (range.start * SAMPLE_RATE as f64) as usize;
-    let last = (range.end * SAMPLE_RATE as f64).ceil() as usize;
-    let mut samples = Vec::with_capacity(last - first);
-    let mut seen = 0usize;
-    let formats = vv_media::decode_audio_streams_streaming(
+    let first = (range.start * SAMPLE_RATE as f64) as u64;
+    let last = (range.end * SAMPLE_RATE as f64).ceil() as u64;
+    let mut samples = vec![0.0; last.saturating_sub(first) as usize];
+    let formats = vv_media::decode_audio_streams_from(
         path,
         &[stream],
-        Some(SAMPLE_RATE),
-        |_, channels, chunk| {
+        SAMPLE_RATE,
+        first,
+        |_, channels, at, chunk| {
             let channels = channels.max(1) as usize;
-            for frame in chunk.chunks_exact(channels) {
-                if (first..last).contains(&seen) {
-                    samples.push(frame.iter().sum::<f32>() / channels as f32);
+            for (i, frame) in chunk.chunks_exact(channels).enumerate() {
+                let position = at + i as u64;
+                if (first..last).contains(&position) {
+                    samples[(position - first) as usize] =
+                        frame.iter().sum::<f32>() / channels as f32;
                 }
-                seen += 1;
             }
-            if seen >= last {
+            if at + (chunk.len() / channels) as u64 >= last {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -182,6 +186,29 @@ fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, Str
         return Err(format!("the media has no audio stream {stream}"));
     }
     Ok(samples)
+}
+
+/// Adds the words of `span` to the cache on disk, under a lock: an MCP
+/// server may be transcribing other parts of the same stream meanwhile.
+fn commit(
+    path: &Path,
+    language: &Language,
+    span: (f64, f64),
+    words: Vec<Word>,
+) -> Result<Cache, String> {
+    let dir = path.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::File::create(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut cache = load_cache(path, language);
+    cache
+        .words
+        .retain(|w| !(span.0..span.1).contains(&midpoint(w)));
+    cache.words.extend(words);
+    cache.words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    add_span(&mut cache.spans, span);
+    save_cache(path, &cache)?;
+    Ok(cache)
 }
 
 /// The words of `range` (seconds of the stream) in `language`, those whose
@@ -203,9 +230,16 @@ pub fn media_transcript(
                 on_progress(Progress::Downloading { bytes, total })
             })?;
         let model = vv_transcribe::Model::shared(&weights, language)?;
+        let windows = todo.iter().flat_map(|&(start, end)| {
+            let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
+            (0..count).map(move |i| {
+                let from = start + i as f64 * WINDOW_SECS;
+                (from, (from + WINDOW_SECS).min(end))
+            })
+        });
         let total: f64 = todo.iter().map(|(start, end)| end - start).sum();
         let mut done = 0.0;
-        for &(start, end) in &todo {
+        for (start, end) in windows {
             let from = (start - MARGIN_SECS).max(0.0);
             let samples = decode(path, stream, from..end + MARGIN_SECS)?;
             let words = vv_transcribe::transcribe(&model, &samples, |secs| {
@@ -216,20 +250,17 @@ pub fn media_transcript(
                 })
             })?;
             done += end - start;
-            cache.words.extend(
-                words
-                    .into_iter()
-                    .map(|w| Word {
-                        start: w.start + from,
-                        end: w.end + from,
-                        ..w
-                    })
-                    .filter(|w| (start..end).contains(&midpoint(w))),
-            );
-            add_span(&mut cache.spans, (start, end));
+            let words = words
+                .into_iter()
+                .map(|w| Word {
+                    start: w.start + from,
+                    end: w.end + from,
+                    ..w
+                })
+                .filter(|w| (start..end).contains(&midpoint(w)))
+                .collect();
+            cache = commit(&cache_file, language, (start, end), words)?;
         }
-        cache.words.sort_by(|a, b| a.start.total_cmp(&b.start));
-        save_cache(&cache_file, &cache)?;
     }
     Ok(cache
         .words
@@ -266,6 +297,13 @@ pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<Timelin
             clip: clip.id,
         })
         .filter(|w| (first..last).contains(&((w.start + w.end) / 2.0)))
+        // A word cut by the clip's edge ends there: a cut next to it must not
+        // reach into the neighbouring clip.
+        .map(|w| TimelineWord {
+            start: w.start.max(first),
+            end: w.end.min(last),
+            ..w
+        })
         .collect()
 }
 

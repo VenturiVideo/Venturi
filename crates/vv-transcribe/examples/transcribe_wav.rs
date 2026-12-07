@@ -11,16 +11,15 @@ fn main() -> Result<(), String> {
     let wav = args
         .next()
         .ok_or("usage: transcribe_wav speech.wav [weights dir]")?;
-    let dir = args.next().map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/venturi/models")
-    });
+    let dir = match args.next() {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(
+            std::env::var("HOME").map_err(|_| "HOME is not set: pass the weights dir")?,
+        )
+        .join(".cache/venturi/models"),
+    };
     let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
-    let data = bytes
-        .windows(4)
-        .position(|w| w == b"data")
-        .ok_or("not a WAV file")?
-        + 8;
-    let samples: Vec<f32> = bytes[data..]
+    let samples: Vec<f32> = wav_data(&bytes)?
         .as_chunks::<2>()
         .0
         .iter()
@@ -50,4 +49,21 @@ fn main() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The payload of the `data` chunk, walking the RIFF chunks.
+fn wav_data(bytes: &[u8]) -> Result<&[u8], String> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAV file".into());
+    }
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let body = at + 8..(at + 8 + len).min(bytes.len());
+        if &bytes[at..at + 4] == b"data" {
+            return Ok(&bytes[body]);
+        }
+        at = body.end + (len & 1);
+    }
+    Err("the WAV file has no data chunk".into())
 }

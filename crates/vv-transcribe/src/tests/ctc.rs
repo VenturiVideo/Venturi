@@ -62,3 +62,17 @@ fn confidence_is_the_mean_character_probability() {
     flat[0][11] = 0.1;
     assert!(decode(&flat, &italian())[0].confidence < 0.1);
 }
+
+#[test]
+fn repeated_special_tokens_do_not_stretch_a_word() {
+    let vocab = italian();
+    let unk = 3;
+    assert!(vocab.tokens[unk].is_empty());
+    let mut frames = logits("a");
+    for _ in 0..15 {
+        let mut row = vec![0.0; vocab.tokens.len()];
+        row[unk] = 10.0;
+        frames.push(row);
+    }
+    assert_eq!(decode(&frames, &vocab)[0].end, 1);
+}

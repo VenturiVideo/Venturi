@@ -8,3 +8,5 @@ vocab/<code>.json is the vocab.json of
 jonatasgrosman/wav2vec2-large-xlsr-53-<language> (Apache-2.0), at the
 revision named in src/languages.rs. The weights are downloaded from those
 repositories at run time.
+
+The Apache-2.0 license follows (also in LICENSE-APACHE).

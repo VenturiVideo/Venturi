@@ -18,7 +18,7 @@ fn the_graph_was_exported_for_the_italian_vocab() {
     let head = graph
         .initializer
         .iter()
-        .find(|t| t.name == HEAD_BIAS)
+        .find(|t| t.name == "lm_head.bias")
         .unwrap();
     assert_eq!(head.dims, [italian.tokens.len() as i64]);
 }

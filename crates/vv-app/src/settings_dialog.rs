@@ -220,6 +220,7 @@ impl SettingsDialog {
                                             .color(crate::theme::ERROR),
                                         )
                                         .clicked()
+                                        && langpacks.in_use != Some(language.code)
                                     {
                                         langpacks.remove(language);
                                         self.confirm_remove = None;
@@ -229,8 +230,12 @@ impl SettingsDialog {
                                     }
                                 });
                             } else if ui
-                                .button(t!("settings.transcript_remove"))
+                                .add_enabled(
+                                    langpacks.in_use != Some(language.code),
+                                    egui::Button::new(t!("settings.transcript_remove")),
+                                )
                                 .on_hover_text(t!("settings.transcript_remove_hint"))
+                                .on_disabled_hover_text(t!("settings.transcript_in_use"))
                                 .clicked()
                             {
                                 self.confirm_remove = Some(language.code);

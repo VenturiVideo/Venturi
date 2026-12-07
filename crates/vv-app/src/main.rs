@@ -4290,6 +4290,8 @@ impl VenturiApp {
         self.poll_clipboard_image();
         self.poll_plugin_scan();
         self.langpacks.poll();
+        self.poll_transcription();
+        self.langpacks.in_use = self.transcript_panel.job_language();
         self.follow_hw_decode_fallback();
         // What the session applies would land inside the open group.
         if self.edit_drag_group.is_none() && !self.timeline_state.holds_undo_group() {
