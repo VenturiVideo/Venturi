@@ -60,12 +60,35 @@ impl MarkRange {
 pub struct TransportResponse {
     pub seek: Option<FrameIdx>,
     pub toggle_play: bool,
+    /// A speed button was pressed: `true` for faster, `false` for slower.
+    pub shuttle: Option<bool>,
+}
+
+/// What the buttons show of the shuttle.
+#[derive(Clone, Copy, Default)]
+pub struct ShuttleView {
+    /// Signed speed; negative is backwards, 0 is stopped.
+    pub level: f64,
+    /// 1 right after a single frame step, fading to 0.
+    pub flash: f32,
+    /// Direction of that step: 1 forward, -1 back.
+    pub flash_direction: f32,
+}
+
+/// Pulses per second of the playing buttons: faster with the speed.
+fn pulse_hz(level: f64) -> f32 {
+    1.0 + 0.6 * level.abs().max(1.0).log2() as f32
+}
+
+fn multiplier_label(level: f64) -> String {
+    format!("{}×", level.abs().round() as u32)
 }
 
 const BAR_HEIGHT: f32 = 30.0;
 const TRACK_Y: f32 = 12.0;
 const SIDE_PADDING: f32 = 10.0;
 const PLAY_BUTTON_SIZE: f32 = 26.0;
+const SPEED_BUTTON_OFFSET: f32 = 34.0;
 
 /// `total` frames of content; the playhead can sit on `0..total`.
 pub fn show_transport(
@@ -74,6 +97,7 @@ pub fn show_transport(
     playhead: FrameIdx,
     marks: (FrameIdx, FrameIdx),
     playing: bool,
+    shuttle: ShuttleView,
 ) -> TransportResponse {
     let mut response = TransportResponse::default();
     let (rect, bar_resp) = ui.allocate_exact_size(
@@ -153,10 +177,35 @@ pub fn show_transport(
             egui::vec2(PLAY_BUTTON_SIZE, PLAY_BUTTON_SIZE),
             egui::Sense::click(),
         );
+        let level = shuttle.level;
+        // Only the speed buttons pulse, never the play button.
+        let fast = level > 1.0 || level < 0.0;
+        let pulse = if fast {
+            let id = ui.id().with("transport_pulse");
+            let dt = ui.input(|i| i.stable_dt);
+            // The phase is kept, so a speed change does not make the pulse jump.
+            let phase = ui.data_mut(|d| {
+                let phase = d.get_temp_mut_or_default::<f32>(id);
+                *phase = (*phase + dt * pulse_hz(level)).fract();
+                *phase
+            });
+            0.5 + 0.5 * (phase * std::f32::consts::TAU).sin()
+        } else {
+            0.0
+        };
+        if fast || shuttle.flash > 0.0 {
+            ui.ctx().request_repaint();
+        }
+
         let visuals = ui.style().interact(&button_resp);
-        ui.painter()
-            .rect_filled(button_rect, 4.0, visuals.weak_bg_fill);
-        let color = visuals.fg_stroke.color;
+        // Walking back is playing too, though the mixer is paused.
+        let playing = playing || level < 0.0;
+        let (fill, color) = if playing {
+            (crate::theme::ACCENT_FILL, egui::Color32::WHITE)
+        } else {
+            (visuals.weak_bg_fill, visuals.fg_stroke.color)
+        };
+        ui.painter().rect_filled(button_rect, 4.0, fill);
         let c = button_rect.center();
         // Icons drawn by hand: the ▶/⏸ glyphs are not guaranteed in egui's fonts.
         if playing {
@@ -183,6 +232,92 @@ pub fn show_transport(
             .clicked()
         {
             response.toggle_play = true;
+        }
+
+        for (direction, hint) in [
+            (-1.0f32, t!("transport.slower_hint")),
+            (1.0, t!("transport.faster_hint")),
+        ] {
+            let rect = egui::Rect::from_center_size(
+                c + egui::vec2(direction * SPEED_BUTTON_OFFSET, 0.0),
+                egui::vec2(PLAY_BUTTON_SIZE, PLAY_BUTTON_SIZE),
+            );
+            let resp = ui.interact(
+                rect,
+                ui.id().with(("transport_speed", direction as i32)),
+                egui::Sense::click(),
+            );
+            let lit_now = if direction > 0.0 {
+                level > 1.0
+            } else {
+                level < 0.0
+            };
+            let visuals = ui.style().interact(&resp);
+            let flash = if shuttle.flash_direction == direction {
+                shuttle.flash
+            } else {
+                0.0
+            };
+            let (fill, color) = if lit_now {
+                (
+                    crate::theme::ACCENT_FILL
+                        .lerp_to_gamma(crate::theme::ACCENT, pulse)
+                        .lerp_to_gamma(egui::Color32::WHITE, flash * 0.8),
+                    egui::Color32::WHITE,
+                )
+            } else {
+                (
+                    visuals
+                        .weak_bg_fill
+                        .lerp_to_gamma(crate::theme::ACCENT, flash),
+                    visuals.fg_stroke.color,
+                )
+            };
+            ui.painter().rect_filled(rect, 4.0, fill);
+            // Two triangles, pointing away from the play button.
+            for shift in [-3.5f32, 3.5] {
+                let x = rect.center().x + shift;
+                ui.painter().add(egui::Shape::convex_polygon(
+                    if direction > 0.0 {
+                        vec![
+                            egui::pos2(x - 3.5, c.y - 5.5),
+                            egui::pos2(x + 3.5, c.y),
+                            egui::pos2(x - 3.5, c.y + 5.5),
+                        ]
+                    } else {
+                        vec![
+                            egui::pos2(x + 3.5, c.y - 5.5),
+                            egui::pos2(x + 3.5, c.y + 5.5),
+                            egui::pos2(x - 3.5, c.y),
+                        ]
+                    },
+                    color,
+                    egui::Stroke::NONE,
+                ));
+            }
+            if lit_now {
+                let (anchor, align) = if direction > 0.0 {
+                    (
+                        rect.right_center() + egui::vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                    )
+                } else {
+                    (
+                        rect.left_center() - egui::vec2(6.0, 0.0),
+                        egui::Align2::RIGHT_CENTER,
+                    )
+                };
+                ui.painter().text(
+                    anchor,
+                    align,
+                    multiplier_label(level),
+                    egui::FontId::proportional(14.0),
+                    crate::theme::ACCENT,
+                );
+            }
+            if resp.on_hover_text(hint).clicked() {
+                response.shuttle = Some(direction > 0.0);
+            }
         }
     });
 

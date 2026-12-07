@@ -16,6 +16,9 @@ use crate::i18n::Language;
 pub enum Action {
     TogglePlayback,
     FastPlayback,
+    ShuttleReverse,
+    ShuttlePause,
+    ShuttleForward,
     StepBackward,
     StepForward,
     MarkIn,
@@ -57,9 +60,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 40] = [
+    pub const ALL: [Action; 43] = [
         Action::TogglePlayback,
         Action::FastPlayback,
+        Action::ShuttleReverse,
+        Action::ShuttlePause,
+        Action::ShuttleForward,
         Action::StepBackward,
         Action::StepForward,
         Action::MarkIn,
@@ -105,6 +111,9 @@ impl Action {
         match self {
             Action::TogglePlayback => "toggle_playback",
             Action::FastPlayback => "fast_playback",
+            Action::ShuttleReverse => "shuttle_reverse",
+            Action::ShuttlePause => "shuttle_pause",
+            Action::ShuttleForward => "shuttle_forward",
             Action::StepBackward => "step_backward",
             Action::StepForward => "step_forward",
             Action::MarkIn => "mark_in",
@@ -157,6 +166,9 @@ impl Action {
         match self {
             Action::TogglePlayback
             | Action::FastPlayback
+            | Action::ShuttleReverse
+            | Action::ShuttlePause
+            | Action::ShuttleForward
             | Action::StepBackward
             | Action::StepForward
             | Action::MarkIn
@@ -212,6 +224,9 @@ impl Action {
         match self {
             Action::TogglePlayback => vec![plain(Key::Space)],
             Action::FastPlayback => vec![plain(Key::A)],
+            Action::ShuttleReverse => vec![plain(Key::J)],
+            Action::ShuttlePause => vec![plain(Key::K)],
+            Action::ShuttleForward => vec![plain(Key::L)],
             Action::StepBackward => vec![plain(Key::ArrowLeft)],
             Action::StepForward => vec![plain(Key::ArrowRight)],
             Action::MarkIn => vec![plain(Key::I)],

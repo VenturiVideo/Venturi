@@ -222,6 +222,15 @@ action.toggle_playback:
 action.fast_playback:
   en: Fast play (1x › 2x › 4x › 8x)
   it: Play veloce (1x › 2x › 4x › 8x)
+action.shuttle_reverse:
+  en: Play backwards (1x › 2x › … › 32x)
+  it: Play indietro (1x › 2x › … › 32x)
+action.shuttle_pause:
+  en: Pause
+  it: Pausa
+action.shuttle_forward:
+  en: Play forward (1x › 2x › … › 32x)
+  it: Play avanti (1x › 2x › … › 32x)
 action.step_backward:
   en: Previous frame
   it: Frame precedente

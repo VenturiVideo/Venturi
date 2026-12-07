@@ -370,6 +370,11 @@ impl TimelineAudio {
         self.playing
     }
 
+    /// The last speed request could not be stretched; playback kept its speed.
+    pub fn stretch_failed(&self) -> bool {
+        self.stretch_failed
+    }
+
     pub fn play(&mut self) {
         self.stop_scrub_snippet();
         if self.playing {
