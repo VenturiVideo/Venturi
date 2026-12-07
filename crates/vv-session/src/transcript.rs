@@ -1,0 +1,372 @@
+//! Transcripts of media streams, word by word with their times. Cached per
+//! file, stream and language: a request transcribes only what no earlier one
+//! did.
+
+use std::ops::{ControlFlow, Range};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use vv_core::{Clip, ClipId, FrameIdx};
+use vv_transcribe::SAMPLE_RATE;
+pub use vv_transcribe::{LANGUAGES, Language, NOTICE, Word, language};
+
+/// Audio transcribed beyond each side of a range, so the words at its
+/// edges are heard whole; only the words inside are kept.
+const MARGIN_SECS: f64 = 1.0;
+/// Transcribed and saved at a time: a cancel or an error loses at most this.
+const WINDOW_SECS: f64 = 120.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    Downloading { bytes: u64, total: u64 },
+    Transcribing { secs: f64, total: f64 },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cache {
+    pub model: String,
+    /// `[start, end)` seconds already transcribed, sorted and disjoint.
+    pub spans: Vec<(f64, f64)>,
+    /// Sorted by start.
+    pub words: Vec<Word>,
+}
+
+/// What is transcribed of a stream so far in `language`, without
+/// transcribing anything.
+pub fn cached(content_hash: u64, stream: usize, language: &Language) -> Cache {
+    load_cache(&cache_path(content_hash, stream, language), language)
+}
+
+fn models_dir() -> PathBuf {
+    vv_media::cache_dir("models")
+}
+
+/// Whether the weights of `language` are downloaded: transcribing in it
+/// needs no network.
+pub fn installed(language: &Language) -> bool {
+    vv_transcribe::download::weights_present(&models_dir(), language)
+}
+
+pub fn installed_languages() -> Vec<&'static Language> {
+    LANGUAGES.iter().filter(|l| installed(l)).collect()
+}
+
+/// Downloads the weights of `language` unless they are there;
+/// `on_progress(bytes, total)` can stop the download.
+pub fn install(
+    language: &Language,
+    on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<(), String> {
+    vv_transcribe::download::ensure_weights(&models_dir(), language, on_progress).map(drop)
+}
+
+/// Next to the weights rather than in the app's settings: an MCP server
+/// without the app transcribes in it too.
+fn default_language_path() -> PathBuf {
+    models_dir().join("default-language")
+}
+
+/// The language picked as default if installed, else the first installed.
+pub fn default_language() -> Option<&'static Language> {
+    let picked = std::fs::read_to_string(default_language_path())
+        .ok()
+        .and_then(|code| language(code.trim()))
+        .filter(|l| installed(l));
+    picked.or_else(|| installed_languages().first().copied())
+}
+
+pub fn set_default_language(language: &Language) -> Result<(), String> {
+    let path = default_language_path();
+    std::fs::create_dir_all(models_dir())
+        .and_then(|()| std::fs::write(&path, language.code))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Deletes the weights of `language`; its transcripts stay cached.
+pub fn uninstall(language: &Language) -> Result<(), String> {
+    vv_transcribe::download::remove_weights(&models_dir(), language)
+}
+
+fn cache_path(content_hash: u64, stream: usize, language: &Language) -> PathBuf {
+    vv_media::cache_dir("transcripts").join(format!(
+        "{content_hash:016x}_{stream}_{}.json",
+        language.code
+    ))
+}
+
+fn load_cache(path: &Path, language: &Language) -> Cache {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
+        .filter(|cache| cache.model == language.repo)
+        .unwrap_or_else(|| Cache {
+            model: language.repo.into(),
+            ..Cache::default()
+        })
+}
+
+fn save_cache(path: &Path, cache: &Cache) -> Result<(), String> {
+    let dir = path.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let partial = path.with_extension("part");
+    let json = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
+    std::fs::write(&partial, json)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|e| e.to_string())
+}
+
+/// The parts of `range` outside every span.
+pub fn gaps(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
+    let mut gaps = Vec::new();
+    let mut from = range.start;
+    for &(start, end) in spans {
+        if end <= from {
+            continue;
+        }
+        if start >= range.end {
+            break;
+        }
+        if start > from {
+            gaps.push((from, start));
+        }
+        from = from.max(end);
+    }
+    if from < range.end {
+        gaps.push((from, range.end));
+    }
+    gaps
+}
+
+fn add_span(spans: &mut Vec<(f64, f64)>, span: (f64, f64)) {
+    spans.push(span);
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+    for &(start, end) in spans.iter() {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    *spans = merged;
+}
+
+fn midpoint(word: &Word) -> f64 {
+    (word.start + word.end) / 2.0
+}
+
+/// Mono samples at the model's rate from `range.start`, up to `range.end`,
+/// where playback puts them: silence where the timestamps jump.
+fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, String> {
+    let first = (range.start * SAMPLE_RATE as f64) as u64;
+    let last = (range.end * SAMPLE_RATE as f64).ceil() as u64;
+    let mut samples = vec![0.0; last.saturating_sub(first) as usize];
+    let formats = vv_media::decode_audio_streams_from(
+        path,
+        &[stream],
+        SAMPLE_RATE,
+        first,
+        |_, channels, at, chunk| {
+            let channels = channels.max(1) as usize;
+            for (i, frame) in chunk.chunks_exact(channels).enumerate() {
+                let position = at + i as u64;
+                if (first..last).contains(&position) {
+                    samples[(position - first) as usize] =
+                        frame.iter().sum::<f32>() / channels as f32;
+                }
+            }
+            if at + (chunk.len() / channels) as u64 >= last {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if formats.first().copied().flatten().is_none() {
+        return Err(format!("the media has no audio stream {stream}"));
+    }
+    Ok(samples)
+}
+
+/// Adds the words of `span` to the cache on disk, under a lock: an MCP
+/// server may be transcribing other parts of the same stream meanwhile.
+fn commit(
+    path: &Path,
+    language: &Language,
+    span: (f64, f64),
+    words: Vec<Word>,
+) -> Result<Cache, String> {
+    let dir = path.parent().ok_or("no cache directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = std::fs::File::create(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut cache = load_cache(path, language);
+    cache
+        .words
+        .retain(|w| !(span.0..span.1).contains(&midpoint(w)));
+    cache.words.extend(words);
+    cache.words.sort_by(|a, b| a.start.total_cmp(&b.start));
+    add_span(&mut cache.spans, span);
+    save_cache(path, &cache)?;
+    Ok(cache)
+}
+
+/// The words of `range` (seconds of the stream) in `language`, those whose
+/// middle falls in it. Downloads the language's model if needed.
+pub fn media_transcript(
+    path: &Path,
+    content_hash: u64,
+    stream: usize,
+    language: &'static Language,
+    range: Range<f64>,
+    mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<Vec<Word>, String> {
+    let cache_file = cache_path(content_hash, stream, language);
+    let mut cache = load_cache(&cache_file, language);
+    let todo = gaps(&cache.spans, range.clone());
+    if !todo.is_empty() {
+        let weights =
+            vv_transcribe::download::ensure_weights(&models_dir(), language, |bytes, total| {
+                on_progress(Progress::Downloading { bytes, total })
+            })?;
+        let model = vv_transcribe::Model::shared(&weights, language)?;
+        let windows = todo.iter().flat_map(|&(start, end)| {
+            let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
+            (0..count).map(move |i| {
+                let from = start + i as f64 * WINDOW_SECS;
+                (from, (from + WINDOW_SECS).min(end))
+            })
+        });
+        let total: f64 = todo.iter().map(|(start, end)| end - start).sum();
+        let mut done = 0.0;
+        for (start, end) in windows {
+            let from = (start - MARGIN_SECS).max(0.0);
+            let samples = decode(path, stream, from..end + MARGIN_SECS)?;
+            let words = vv_transcribe::transcribe(&model, &samples, |secs| {
+                let secs = (secs - (start - from)).clamp(0.0, end - start);
+                on_progress(Progress::Transcribing {
+                    secs: done + secs,
+                    total,
+                })
+            })?;
+            done += end - start;
+            let words = words
+                .into_iter()
+                .map(|w| Word {
+                    start: w.start + from,
+                    end: w.end + from,
+                    ..w
+                })
+                .filter(|w| (start..end).contains(&midpoint(w)))
+                .collect();
+            cache = commit(&cache_file, language, (start, end), words)?;
+        }
+    }
+    Ok(cache
+        .words
+        .into_iter()
+        .filter(|w| range.contains(&midpoint(w)))
+        .collect())
+}
+
+/// A word where the timeline plays it, in fractional timeline frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineWord {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub confidence: f32,
+    pub clip: ClipId,
+}
+
+/// The words `clip` plays, those whose middle is inside it, in order.
+pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<TimelineWord> {
+    if clip.freeze.is_some() || clip.disabled {
+        return Vec::new();
+    }
+    let frames_per_media_sec = timeline_fps / clip.speed().as_f64();
+    let origin = (clip.timeline_start - clip.source_offset) as f64;
+    let (first, last) = (clip.timeline_start as f64, clip.timeline_end() as f64);
+    words
+        .iter()
+        .map(|w| TimelineWord {
+            start: origin + w.start * frames_per_media_sec,
+            end: origin + w.end * frames_per_media_sec,
+            text: w.text.clone(),
+            confidence: w.confidence,
+            clip: clip.id,
+        })
+        .filter(|w| (first..last).contains(&((w.start + w.end) / 2.0)))
+        // A word cut by the clip's edge ends there: a cut next to it must not
+        // reach into the neighbouring clip.
+        .map(|w| TimelineWord {
+            start: w.start.max(first),
+            end: w.end.min(last),
+            ..w
+        })
+        .collect()
+}
+
+/// Kept around a cut with no word on that side.
+const EDGE_SECS: f64 = 0.15;
+/// A silence at least this long between two words is a token of its own.
+pub const PAUSE_SECS: f64 = 0.6;
+/// What cutting a pause leaves of it, so the words around it do not collide.
+const KEPT_PAUSE_SECS: f64 = 0.3;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Token {
+    Word(usize),
+    /// The silence between `words[i]` and `words[i + 1]`.
+    Pause(usize),
+}
+
+pub fn tokens(words: &[TimelineWord], timeline_fps: f64) -> Vec<Token> {
+    let pause = PAUSE_SECS * timeline_fps;
+    let mut tokens = Vec::with_capacity(words.len());
+    for (i, word) in words.iter().enumerate() {
+        tokens.push(Token::Word(i));
+        if words
+            .get(i + 1)
+            .is_some_and(|next| next.start - word.end >= pause)
+        {
+            tokens.push(Token::Pause(i));
+        }
+    }
+    tokens
+}
+
+/// The timeline range that deletes `tokens[first..=last]`. A word side ends
+/// in the middle of the gap next to it, so what is left keeps a natural
+/// pause (a word's end tends to be marked early, its start late); a pause
+/// side keeps half of [`KEPT_PAUSE_SECS`].
+pub fn tokens_cut(
+    words: &[TimelineWord],
+    tokens: &[Token],
+    first: usize,
+    last: usize,
+    timeline_fps: f64,
+) -> (FrameIdx, FrameIdx) {
+    let edge = EDGE_SECS * timeline_fps;
+    let kept = KEPT_PAUSE_SECS * timeline_fps / 2.0;
+    let start = match tokens[first] {
+        Token::Word(i) => match i.checked_sub(1).map(|b| &words[b]) {
+            Some(before) => (before.end + words[i].start) / 2.0,
+            None => words[i].start - edge,
+        },
+        Token::Pause(i) => words[i].end + kept,
+    };
+    let end = match tokens[last] {
+        Token::Word(i) => match words.get(i + 1) {
+            Some(after) => (words[i].end + after.start) / 2.0,
+            None => words[i].end + edge,
+        },
+        Token::Pause(i) => words[i + 1].start - kept,
+    };
+    let start = start.round().max(0.0) as FrameIdx;
+    (start, (end.round() as FrameIdx).max(start + 1))
+}
+
+#[cfg(test)]
+#[path = "tests/transcript.rs"]
+mod tests;

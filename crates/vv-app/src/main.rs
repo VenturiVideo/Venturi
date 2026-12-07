@@ -17,6 +17,7 @@ mod grade_panel;
 mod hw_decode;
 mod i18n;
 mod keyframe_editor;
+mod langpacks;
 mod library;
 mod library_copy;
 mod library_ui;
@@ -48,6 +49,7 @@ mod theme;
 mod thumbnail_worker;
 mod timeline_audio;
 mod timeline_ui;
+mod transcript_panel;
 mod transport;
 mod viewer_overlay;
 mod viewer_waveform;
@@ -161,11 +163,13 @@ struct PanelTarget {
 }
 
 /// Tab of the properties panel: the parameters of a video clip, those
-/// of its audio part, or the list of everything that is selected.
+/// of its audio part, the transcript of an audio track, or the list of
+/// everything that is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PropertiesTab {
     Video,
     Audio,
+    Transcript,
     Selection,
 }
 
@@ -454,6 +458,8 @@ struct VenturiApp {
     /// Speech detected in the streams already analyzed, per
     /// `(content_hash, stream)`.
     silence_speech: HashMap<(u64, usize), vv_session::silence::SpeechAnalysis>,
+    transcript_panel: transcript_panel::TranscriptPanel,
+    langpacks: langpacks::Langpacks,
     /// Attributes ticked in the last "paste attributes": proposed again the
     /// next time, as in the other NLEs.
     paste_attributes_selection: std::collections::HashSet<paste_attributes::Attribute>,
@@ -602,6 +608,8 @@ impl Default for VenturiApp {
             silence_dialog: None,
             silence_params: Default::default(),
             silence_speech: HashMap::new(),
+            transcript_panel: Default::default(),
+            langpacks: Default::default(),
             paste_attributes_selection: Default::default(),
             paste_attributes_keyframe_mode: paste_attributes::KeyframeMode::MaintainTiming,
             last_export_settings: None,
@@ -2480,7 +2488,7 @@ impl VenturiApp {
             return;
         };
         let before = self.settings.clone();
-        let response = dialog.show(ctx, &mut self.settings);
+        let response = dialog.show(ctx, &mut self.settings, &mut self.langpacks);
         if self.settings.mcp_enabled != before.mcp_enabled {
             self.apply_mcp_setting(ctx);
         }
@@ -4281,6 +4289,9 @@ impl VenturiApp {
         self.poll_dropped_files(&ui.ctx().clone());
         self.poll_clipboard_image();
         self.poll_plugin_scan();
+        self.langpacks.poll();
+        self.poll_transcription();
+        self.langpacks.in_use = self.transcript_panel.job_language();
         self.follow_hw_decode_fallback();
         // What the session applies would land inside the open group.
         if self.edit_drag_group.is_none() && !self.timeline_state.holds_undo_group() {

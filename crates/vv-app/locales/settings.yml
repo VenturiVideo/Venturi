@@ -33,6 +33,42 @@ settings.recording_dir_choose:
 settings.section_integrations:
   en: Integrations
   it: Integrazioni
+settings.section_transcript:
+  en: Transcript
+  it: Trascrizione
+settings.transcript_intro:
+  en: "Transcribing runs on this computer, with a speech model for the language spoken: download the ones you need. Each takes about 1.2 GB."
+  it: "La trascrizione avviene su questo computer, con un modello vocale per la lingua parlata: scarica quelli che ti servono. Ognuno occupa circa 1,2 GB."
+settings.transcript_downloading:
+  en: "%{done} of %{total} MB"
+  it: "%{done} di %{total} MB"
+settings.transcript_cancel:
+  en: Cancel
+  it: Annulla
+settings.transcript_default:
+  en: Default
+  it: Predefinita
+settings.transcript_default_hint:
+  en: "The language a new transcript starts in, also for agents over MCP"
+  it: "La lingua in cui parte una nuova trascrizione, anche per gli agenti via MCP"
+settings.transcript_remove:
+  en: Remove
+  it: Rimuovi
+settings.transcript_remove_hint:
+  en: "Deletes the model from this computer; the transcripts made with it stay"
+  it: "Elimina il modello da questo computer; le trascrizioni già fatte restano"
+settings.transcript_in_use:
+  en: "A transcription in this language is going on"
+  it: "È in corso una trascrizione in questa lingua"
+settings.transcript_confirm_remove:
+  en: Remove for good
+  it: Rimuovi davvero
+settings.transcript_size:
+  en: "%{size} GB"
+  it: "%{size} GB"
+settings.transcript_download:
+  en: Download
+  it: Scarica
 settings.mcp_enabled:
   en: Let AI agents work in this window (MCP)
   it: Consenti agli agenti AI di lavorare in questa finestra (MCP)

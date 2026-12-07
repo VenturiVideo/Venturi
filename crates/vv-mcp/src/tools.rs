@@ -38,6 +38,7 @@ pub enum ToolCall {
     SetTransition(SetTransitionArgs),
     RenderFrame(RenderFrameArgs),
     GetAudioLevels(AudioLevelsArgs),
+    Transcribe(TranscribeArgs),
     Export(ExportArgs),
     ExportStatus(JobArgs),
     CancelExport(JobArgs),
@@ -83,6 +84,7 @@ impl ToolCall {
             ToolCall::SetTransition(_) => "set_transition",
             ToolCall::RenderFrame(_) => "render_frame",
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
+            ToolCall::Transcribe(_) => "transcribe",
             ToolCall::Export(_) => "export",
             ToolCall::ExportStatus(_) => "export_status",
             ToolCall::CancelExport(_) => "cancel_export",
@@ -105,6 +107,7 @@ impl ToolCall {
                 | ToolCall::GetMarkers(_)
                 | ToolCall::RenderFrame(_)
                 | ToolCall::GetAudioLevels(_)
+                | ToolCall::Transcribe(_)
                 | ToolCall::ExportStatus(_)
                 | ToolCall::CancelExport(_)
                 | ToolCall::GetState
@@ -768,6 +771,24 @@ pub struct AudioLevelsArgs {
     /// call.
     #[serde(default)]
     pub window: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct TranscribeArgs {
+    pub media_id: String,
+    /// Which of its audio streams, default 0.
+    #[serde(default)]
+    pub stream: Option<usize>,
+    /// First media frame, default 0.
+    #[serde(default)]
+    pub start: Option<i64>,
+    /// Media frame after the last one, default the end of the media.
+    #[serde(default)]
+    pub end: Option<i64>,
+    /// ISO 639-1 code of the language spoken, default the one picked in
+    /// Venturi's settings. One not installed yet is downloaded (1.2 GB).
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
