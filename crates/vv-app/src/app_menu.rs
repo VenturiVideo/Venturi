@@ -53,7 +53,9 @@ impl VenturiApp {
             if pressed(Action::Delete) {
                 // The panel that got the last click decides who deletes:
                 // keyframe editor, media pool or timeline.
-                if self.keyframe_editor.owns_delete() {
+                if self.transcript_panel.owns_delete() {
+                    self.cut_transcript_selection();
+                } else if self.keyframe_editor.owns_delete() {
                     self.delete_selected_keyframes();
                 } else if self.media_pool_state.focused && library_tab {
                     self.delete_selected_library_assets();
@@ -63,7 +65,9 @@ impl VenturiApp {
                     self.delete_selected();
                 }
             }
-            if pressed(Action::RippleDelete) {
+            if pressed(Action::RippleDelete) && self.transcript_panel.owns_delete() {
+                self.cut_transcript_selection();
+            } else if pressed(Action::RippleDelete) {
                 self.ripple_delete_selected();
             }
             if pressed(Action::Split) {
@@ -859,6 +863,7 @@ fn command_label(label: vv_core::CommandLabel) -> std::borrow::Cow<'static, str>
         L::ClipSpeed => t!("history.clip_speed"),
         L::FreezeFrame => t!("history.freeze_frame"),
         L::RemoveSilences => t!("history.remove_silences"),
+        L::CutWords => t!("history.cut_words"),
         L::AddMarker => t!("history.add_marker"),
         L::EditMarker => t!("history.edit_marker"),
         L::MoveMarker => t!("history.move_marker"),

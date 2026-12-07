@@ -574,6 +574,7 @@ pub struct PanelLayout {
     pub keyframe_editor_open: bool,
     pub mixer_open: bool,
     pub color_window_open: bool,
+    pub transcript_open: bool,
     /// What the Color window's two scope slots show.
     pub color_scopes: [vv_render::ScopeKind; 2],
     pub left_column_width: f32,
@@ -595,6 +596,7 @@ impl Default for PanelLayout {
             keyframe_editor_open: false,
             mixer_open: false,
             color_window_open: false,
+            transcript_open: false,
             color_scopes: [
                 vv_render::ScopeKind::Waveform,
                 vv_render::ScopeKind::Vectorscope,
@@ -843,6 +845,8 @@ struct PanelLayoutFile {
     #[serde(default)]
     color_window_open: Option<bool>,
     #[serde(default)]
+    transcript_open: Option<bool>,
+    #[serde(default)]
     color_scopes: Option<[vv_render::ScopeKind; 2]>,
     #[serde(default)]
     left_column_width: Option<f32>,
@@ -1042,6 +1046,10 @@ impl Settings {
                 .panels
                 .color_window_open
                 .unwrap_or(defaults.color_window_open),
+            transcript_open: file
+                .panels
+                .transcript_open
+                .unwrap_or(defaults.transcript_open),
             color_scopes: file.panels.color_scopes.unwrap_or(defaults.color_scopes),
             left_column_width: file
                 .panels
@@ -1128,6 +1136,7 @@ impl Settings {
                 keyframe_editor_open: Some(self.panels.keyframe_editor_open),
                 mixer_open: Some(self.panels.mixer_open),
                 color_window_open: Some(self.panels.color_window_open),
+                transcript_open: Some(self.panels.transcript_open),
                 color_scopes: Some(self.panels.color_scopes),
                 left_column_width: Some(self.panels.left_column_width),
                 media_pool_fraction: Some(self.panels.media_pool_fraction),

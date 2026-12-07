@@ -5,7 +5,9 @@ use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vv_transcribe::{MODEL_ID, SAMPLE_RATE, Word};
+use vv_core::{Clip, ClipId, FrameIdx};
+pub use vv_transcribe::Word;
+use vv_transcribe::{MODEL_ID, SAMPLE_RATE};
 
 /// Audio transcribed beyond each side of a range, so the words at its
 /// edges are heard whole; only the words inside are kept.
@@ -17,12 +19,23 @@ pub enum Progress {
     Transcribing { secs: f64, total: f64 },
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Cache {
-    model: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Cache {
+    pub model: String,
     /// `[start, end)` seconds already transcribed, sorted and disjoint.
-    spans: Vec<(f64, f64)>,
-    words: Vec<Word>,
+    pub spans: Vec<(f64, f64)>,
+    /// Sorted by start.
+    pub words: Vec<Word>,
+}
+
+/// What is transcribed of a stream so far, without transcribing anything.
+pub fn cached(content_hash: u64, stream: usize) -> Cache {
+    load_cache(&cache_path(content_hash, stream))
+}
+
+/// Whether the weights are downloaded: transcribing needs no network.
+pub fn model_present() -> bool {
+    vv_transcribe::download::weights_present(&vv_media::cache_dir("models"))
 }
 
 fn cache_path(content_hash: u64, stream: usize) -> PathBuf {
@@ -51,7 +64,7 @@ fn save_cache(path: &Path, cache: &Cache) -> Result<(), String> {
 }
 
 /// The parts of `range` outside every span.
-fn gaps(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
+pub fn gaps(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
     let mut gaps = Vec::new();
     let mut from = range.start;
     for &(start, end) in spans {
@@ -172,6 +185,62 @@ pub fn media_transcript(
         .into_iter()
         .filter(|w| range.contains(&midpoint(w)))
         .collect())
+}
+
+/// A word where the timeline plays it, in fractional timeline frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineWord {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub confidence: f32,
+    pub clip: ClipId,
+}
+
+/// The words `clip` plays, those whose middle is inside it, in order.
+pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<TimelineWord> {
+    if clip.freeze.is_some() || clip.disabled {
+        return Vec::new();
+    }
+    let frames_per_media_sec = timeline_fps / clip.speed().as_f64();
+    let origin = (clip.timeline_start - clip.source_offset) as f64;
+    let (first, last) = (clip.timeline_start as f64, clip.timeline_end() as f64);
+    words
+        .iter()
+        .map(|w| TimelineWord {
+            start: origin + w.start * frames_per_media_sec,
+            end: origin + w.end * frames_per_media_sec,
+            text: w.text.clone(),
+            confidence: w.confidence,
+            clip: clip.id,
+        })
+        .filter(|w| (first..last).contains(&((w.start + w.end) / 2.0)))
+        .collect()
+}
+
+/// Kept around a cut with no word on that side.
+const EDGE_SECS: f64 = 0.15;
+
+/// The timeline range that deletes `words[first..=last]`: from the middle of
+/// the gap before to the middle of the gap after, so what is left keeps a
+/// natural pause (a word's end tends to be marked early, its start late).
+pub fn words_cut(
+    words: &[TimelineWord],
+    first: usize,
+    last: usize,
+    timeline_fps: f64,
+) -> (FrameIdx, FrameIdx) {
+    let edge = EDGE_SECS * timeline_fps;
+    let start = match first.checked_sub(1).map(|i| &words[i]) {
+        Some(before) => (before.end + words[first].start) / 2.0,
+        None => words[first].start - edge,
+    };
+    let end = match words.get(last + 1) {
+        Some(after) => (words[last].end + after.start) / 2.0,
+        None => words[last].end + edge,
+    };
+    let start = start.round().max(0.0) as FrameIdx;
+    (start, (end.round() as FrameIdx).max(start + 1))
 }
 
 #[cfg(test)]

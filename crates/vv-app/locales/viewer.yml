@@ -86,6 +86,10 @@ toolbar.mixer:
   en: "Mixer"
   it: "Mixer"
 
+toolbar.transcript:
+  en: "Transcript"
+  it: "Trascrizione"
+
 toolbar.color:
   en: "Color"
   it: "Colore"
