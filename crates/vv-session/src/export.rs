@@ -276,7 +276,12 @@ impl ActiveClipDecoder {
             return Ok(Some(frame.clone()));
         }
         loop {
-            match self.decoder.next_any_frame().map_err(ExportError::failed)? {
+            let exclusion = importer
+                .and_then(|i| i.decode_exclusion.as_ref())
+                .map(|l| l.lock().unwrap());
+            let next = self.decoder.next_any_frame();
+            drop(exclusion);
+            match next.map_err(ExportError::failed)? {
                 Some((idx, frame)) if idx >= target => {
                     let frame = match (frame, importer) {
                         (vv_media::DecodedFrame::Cpu(frame), _) => VideoFrame::Cpu(frame),
@@ -616,6 +621,7 @@ pub fn export_timeline(
             })
         });
 
+        let decode_exclusion = importer.as_ref().and_then(|i| i.decode_exclusion.clone());
         let decode_range = range.clone();
         scope.spawn(move || {
             let mut provider = StreamingFrameProvider {
@@ -655,8 +661,10 @@ pub fn export_timeline(
         scope.spawn(move || {
             for decoded in decoded_rx {
                 let t = std::time::Instant::now();
+                let exclusion = decode_exclusion.as_ref().map(|l| l.lock().unwrap());
                 let composed = decoded
                     .map(|layers| compose_export_frame(compositor, &layers, output, settings));
+                drop(exclusion);
                 let copy = vv_render::take_copy_time();
                 progress.lock().unwrap().compose.add(t.elapsed(), copy);
                 let failed = composed.is_err();
