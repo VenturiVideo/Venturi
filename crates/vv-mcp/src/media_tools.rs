@@ -115,10 +115,6 @@ fn round_db(value: f32) -> f64 {
     (value as f64 * 10.0).round() / 10.0
 }
 
-fn round_confidence(value: f32) -> f64 {
-    (value as f64 * 100.0).round() / 100.0
-}
-
 fn levels_output(
     levels: Vec<Level>,
     fps: vv_core::Rational,
@@ -220,12 +216,18 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
     if end <= start {
         return fail(format!("empty range {start}..{end}"));
     }
+    if args.pause.is_some_and(|pause| pause < 1) {
+        return fail("`pause` must be at least one frame");
+    }
     let language = match transcript_language(args.language.as_deref()) {
         Ok(language) => language,
         Err(e) => return fail(e),
     };
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
-    let media_id = args.media_id;
+    let pause = args
+        .pause
+        .unwrap_or_else(|| (fps.as_f64() / 2.0).round() as i64);
+    let (media_id, detail) = (args.media_id, args.detail);
     on_worker(session, move || {
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
@@ -234,27 +236,75 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
                 std::ops::ControlFlow::Continue(())
             })
             .map_err(ToolError)?;
-        let words: Vec<_> = words
-            .iter()
-            .map(|w| {
-                json!({
-                    "s": (w.start * rate).floor() as i64,
-                    "e": (w.end * rate).ceil() as i64,
-                    "w": w.text,
-                    "c": round_confidence(w.confidence),
-                })
-            })
-            .collect();
-        Ok(ToolOutput::json(json!({
+        let detail = detail.unwrap_or(TranscriptDetail::Phrases);
+        let (key, fields, items) = transcript_items(&words, rate, detail, pause);
+        let mut value = json!({
             "media_id": media_id,
             "stream": stream,
             "language": language.code,
             "fps": crate::json::fps_json(fps),
             "start": start,
             "end": end,
-            "words": words,
-        })))
+            "fields": fields,
+        });
+        value[key] = items.into();
+        Ok(ToolOutput::json(value))
     })
+}
+
+/// The result's list key, the names of its tuple slots, and the tuples.
+fn transcript_items(
+    words: &[vv_session::transcript::Word],
+    rate: f64,
+    detail: TranscriptDetail,
+    pause: i64,
+) -> (
+    &'static str,
+    &'static [&'static str],
+    Vec<serde_json::Value>,
+) {
+    let frames = |w: &vv_session::transcript::Word| {
+        (
+            (w.start * rate).floor() as i64,
+            (w.end * rate).ceil() as i64,
+        )
+    };
+    match detail {
+        TranscriptDetail::Phrases => {
+            // Pauses are measured in seconds: frames rounded outwards shrink them.
+            let pause = pause as f64 / rate;
+            let mut phrases: Vec<(i64, i64, String)> = Vec::new();
+            let mut last_end = f64::NEG_INFINITY;
+            for word in words {
+                let (s, e) = frames(word);
+                match phrases.last_mut() {
+                    Some(last) if word.start - last_end < pause => {
+                        last.1 = e;
+                        last.2.push(' ');
+                        last.2.push_str(&word.text);
+                    }
+                    _ => phrases.push((s, e, word.text.clone())),
+                }
+                last_end = word.end;
+            }
+            let items = phrases.into_iter().map(|(s, e, text)| json!([s, e, text]));
+            ("phrases", &["s", "e", "text"], items.collect())
+        }
+        TranscriptDetail::Words => {
+            let items = words.iter().map(|w| {
+                let (s, e) = frames(w);
+                json!([s, e, w.text])
+            });
+            ("words", &["s", "e", "w"], items.collect())
+        }
+        TranscriptDetail::Full => {
+            let items = words.iter().map(|w| {
+                let (s, e) = frames(w);
+                json!([s, e, w.text, (w.confidence * 100.0).round() as u8])
+            });
+            ("words", &["s", "e", "w", "c"], items.collect())
+        }
+    }
 }
 
 fn transcript_language(

@@ -789,6 +789,23 @@ pub struct TranscribeArgs {
     /// Venturi's settings. One not installed yet is downloaded (1.2 GB).
     #[serde(default)]
     pub language: Option<String>,
+    /// `phrases` (default): `[s, e, text]`, words grouped between pauses.
+    /// `words`: `[s, e, w]` per word. `full`: `[s, e, w, c]`, `c` the
+    /// confidence in percent.
+    #[serde(default)]
+    pub detail: Option<TranscriptDetail>,
+    /// Shortest silence, in media frames, that ends a phrase; default half
+    /// a second.
+    #[serde(default)]
+    pub pause: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptDetail {
+    Phrases,
+    Words,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]

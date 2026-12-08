@@ -311,6 +311,8 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
         start,
         end,
         language: None,
+        detail: None,
+        pause: None,
     };
     assert_eq!(
         error(
@@ -343,10 +345,60 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
         ),
         "empty range 10..10"
     );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(TranscribeArgs {
+                pause: Some(0),
+                ..args(&audio, None, None, None)
+            })
+        ),
+        "`pause` must be at least one frame"
+    );
+}
+
+fn word(start: f64, end: f64, text: &str, confidence: f32) -> vv_session::transcript::Word {
+    vv_session::transcript::Word {
+        start,
+        end,
+        text: text.into(),
+        confidence,
+    }
 }
 
 #[test]
-fn confidence_is_rounded_without_f32_noise() {
-    assert_eq!(round_confidence(0.99).to_string(), "0.99");
-    assert_eq!(round_confidence(0.123).to_string(), "0.12");
+fn transcript_comes_as_phrases_or_word_tuples() {
+    let words = [
+        word(1.0, 1.2, "dalle", 0.99),
+        word(1.3, 1.5, "nove", 0.9),
+        word(2.5, 2.7, "dalle", 0.5),
+        word(2.75, 3.0, "nove", 0.123),
+    ];
+    let (key, fields, phrases) = transcript_items(&words, 25.0, TranscriptDetail::Phrases, 12);
+    assert_eq!((key, fields), ("phrases", &["s", "e", "text"][..]));
+    assert_eq!(
+        serde_json::to_string(&phrases).unwrap(),
+        r#"[[25,38,"dalle nove"],[62,75,"dalle nove"]]"#
+    );
+    let (_, _, one) = transcript_items(&words, 25.0, TranscriptDetail::Phrases, 26);
+    assert_eq!(one.len(), 1);
+    let exact_pause = [word(1.0, 1.02, "a", 1.0), word(1.52, 1.6, "b", 1.0)];
+    let (_, _, split) = transcript_items(&exact_pause, 60.0, TranscriptDetail::Phrases, 30);
+    assert_eq!(
+        split.len(),
+        2,
+        "a silence as long as `pause` ends the phrase"
+    );
+
+    let (key, fields, full) = transcript_items(&words, 25.0, TranscriptDetail::Full, 12);
+    assert_eq!((key, fields), ("words", &["s", "e", "w", "c"][..]));
+    assert_eq!(
+        serde_json::to_string(&full[3]).unwrap(),
+        r#"[68,75,"nove",12]"#
+    );
+    let (_, _, plain) = transcript_items(&words, 25.0, TranscriptDetail::Words, 12);
+    assert_eq!(
+        serde_json::to_string(&plain[0]).unwrap(),
+        r#"[25,30,"dalle"]"#
+    );
 }
