@@ -267,7 +267,8 @@ A language not installed yet is downloaded first.
   `start`/`end` rather than the whole file. Edges are heard with a second of
   margin, so words there come out whole.
 - **It is cached.** Per media file (by content), stream and language, in
-  `$XDG_CACHE_HOME/venturi/transcripts`: asking again for a range already
+  `$XDG_CACHE_HOME/venturi/transcripts`, shared with the editor's
+  Transcript panel: what the panel shows answers at once. Asking again for a range already
   transcribed answers at once, and a range overlapping one transcribed only
   transcribes the rest. Editing the timeline transcribes nothing new: its
   words are placed again from the same cache.

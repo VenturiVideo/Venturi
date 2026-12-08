@@ -47,6 +47,13 @@ fn gaps_are_the_parts_of_the_range_no_span_covers() {
 }
 
 #[test]
+fn slivers_left_by_rounding_are_not_missing() {
+    let spans = [(1.0, 2.0)];
+    assert!(missing(&spans, 0.98..2.03).is_empty());
+    assert_eq!(missing(&spans, 0.5..2.03), [(0.5, 1.0)]);
+}
+
+#[test]
 fn spans_merge_when_they_touch_or_overlap() {
     let mut spans = vec![(0.0, 2.0), (6.0, 8.0)];
     add_span(&mut spans, (2.0, 3.0));

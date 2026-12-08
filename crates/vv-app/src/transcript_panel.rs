@@ -11,8 +11,6 @@ use vv_session::transcript::{
     self, Cache, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
 
-/// Less than this left to transcribe of a clip is rounding, not speech.
-const MIN_MISSING_SECS: f64 = 0.05;
 /// A pause this long sits on a line of its own.
 const PARAGRAPH_SECS: f64 = 1.5;
 const LOW_CONFIDENCE: f32 = 0.6;
@@ -360,9 +358,7 @@ impl VenturiApp {
                 return false;
             };
             let (a, b) = (clip.media_secs_at(from, fps), clip.media_secs_at(to, fps));
-            transcript::gaps(&cache.spans, a.min(b)..a.max(b))
-                .iter()
-                .all(|(start, end)| end - start <= MIN_MISSING_SECS)
+            transcript::missing(&cache.spans, a.min(b)..a.max(b)).is_empty()
         })
     }
 
@@ -445,11 +441,7 @@ impl VenturiApp {
                 let ranges: Vec<_> = need
                     .ranges
                     .iter()
-                    .filter(|r| {
-                        transcript::gaps(spans, (*r).clone())
-                            .iter()
-                            .any(|(s, e)| e - s > MIN_MISSING_SECS)
-                    })
+                    .filter(|r| !transcript::missing(spans, (*r).clone()).is_empty())
                     .cloned()
                     .collect();
                 (!ranges.is_empty()).then_some(Need { ranges, ..need })

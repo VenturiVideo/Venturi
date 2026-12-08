@@ -117,6 +117,16 @@ fn save_cache(path: &Path, cache: &Cache) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Less than this left to transcribe of a range is rounding, not speech.
+const MIN_MISSING_SECS: f64 = 0.05;
+
+/// The gaps of `range` worth transcribing.
+pub fn missing(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
+    let mut gaps = gaps(spans, range);
+    gaps.retain(|(start, end)| end - start > MIN_MISSING_SECS);
+    gaps
+}
+
 /// The parts of `range` outside every span.
 pub fn gaps(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
     let mut gaps = Vec::new();
@@ -225,7 +235,7 @@ pub fn media_transcript(
 ) -> Result<Vec<Word>, String> {
     let cache_file = cache_path(content_hash, stream, language);
     let mut cache = load_cache(&cache_file, language);
-    let todo = gaps(&cache.spans, range.clone());
+    let todo = missing(&cache.spans, range.clone());
     if !todo.is_empty() {
         let weights =
             vv_transcribe::download::ensure_weights(&models_dir(), language, |bytes, total| {
