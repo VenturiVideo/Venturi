@@ -107,7 +107,7 @@ While attached, the agent shares the window with you:
 |---|---|
 | `get_project` | Media pool (id, kind, fps, duration in frames and seconds, resolution, audio streams, offline flag), timelines, folders, file path, unsaved flag |
 | `get_timeline(timeline_id, tracks?)` | Tracks with their clips and markers. A clip has `id`, `start`, `end`, `media` with `source_in`/`source_out` (or `type` for solid colors, titles and adjustments), then only what differs from a fresh clip: `link_group`, `audio_stream`, `disabled`, fades, `clip_color`, `effects` set, `speed`, `freeze_frame`. `tracks` (e.g. `["V1"]`) lists only those: linked audio tracks usually repeat the video's cuts |
-| `get_clip(timeline_id, clip_id)` | One clip with all its effect values, keyframes included |
+| `get_clip(timeline_id, clip_id)` | One clip with the effects set on it, parameters by name (e.g. `transform.opacity`, `transform.scale_x`): a number, or `{default, keyframes}` when animated. What is at its default is left out |
 | `get_markers(timeline_id)` | The markers: id, start, duration, note, color |
 
 ### Project

@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 use vv_core::{
-    Clip, ClipColor, ClipSource, Marker, MediaId, MediaItem, Project, Rational, TimelineId,
-    TrackKind,
+    Clip, ClipColor, ClipSource, EffectStack, Marker, MaskParam, MediaId, MediaItem, Project,
+    Rational, TimelineId, TrackKind, Transform, TransformParam,
 };
 use vv_session::Session;
 
@@ -294,9 +294,130 @@ pub(crate) fn clip_detail_json(
     clip: &Clip,
 ) -> Value {
     let mut value = clip_json(project, timeline, track_index, clip);
+    value["effects"] = effects_json(&clip.effects);
+    value
+}
+
+/// The effects set on a clip, parameters by name, a value without
+/// keyframes as a plain number; what is at its default is left out.
+fn effects_json(effects: &EffectStack) -> Value {
     // Through text: `to_value` widens f32 to f64, turning 0.4 into 0.4000000059604645.
-    value["effects"] = serde_json::to_string(&clip.effects)
+    let mut value: Value = serde_json::to_string(effects)
         .and_then(|text| serde_json::from_str(&text))
         .unwrap_or(Value::Null);
+    let Some(fields) = value.as_object_mut() else {
+        return value;
+    };
+    if let Some(transform) = fields.get_mut("transform") {
+        let default = Transform::default();
+        let mut named = serde_json::Map::new();
+        for (param, track) in TransformParam::ALL.iter().zip(params_of(transform)) {
+            let pristine = track["keyframes"].as_array().is_some_and(Vec::is_empty)
+                && track["default"].as_f64() == Some(param.of(&default) as f64);
+            if !pristine {
+                named.insert(transform_param_name(*param).into(), track);
+            }
+        }
+        if transform["flip"] != json!([false, false]) {
+            named.insert("flip".into(), transform["flip"].take());
+        }
+        *transform = Value::Object(named);
+    }
+    if let Some(masks) = fields.get_mut("masks").and_then(Value::as_array_mut) {
+        for mask in masks {
+            let named: serde_json::Map<_, _> = MaskParam::ALL
+                .iter()
+                .zip(params_of(mask))
+                .map(|(param, track)| (mask_param_name(*param).into(), track))
+                .collect();
+            mask["params"] = Value::Object(named);
+        }
+    }
+    fields.retain(|key, field| match key.as_str() {
+        "blend_mode" => field != "Normal",
+        "gain_db" => *field != json!({"default": 0.0, "keyframes": []}),
+        _ => {
+            !(field.is_null()
+                || field.as_array().is_some_and(Vec::is_empty)
+                || field.as_object().is_some_and(|o| o.is_empty()))
+        }
+    });
+    flatten_constants(&mut value);
+    round_decimals(&mut value);
     value
+}
+
+/// Four decimals: a value dragged in the editor is stored as 1.1899998.
+fn round_decimals(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            if let Some(x) = n.as_f64() {
+                *value = json!((x * 1e4).round() / 1e4);
+            }
+        }
+        Value::Object(fields) => fields.values_mut().for_each(round_decimals),
+        Value::Array(items) => items.iter_mut().for_each(round_decimals),
+        _ => {}
+    }
+}
+
+fn params_of(value: &mut Value) -> Vec<Value> {
+    match value.get_mut("params").map(Value::take) {
+        Some(Value::Array(params)) => params,
+        _ => Vec::new(),
+    }
+}
+
+/// `{"default": v, "keyframes": []}` → `v`, everywhere in `value`.
+fn flatten_constants(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            let constant = fields.len() == 2
+                && fields
+                    .get("keyframes")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty);
+            if constant && let Some(default) = fields.get_mut("default") {
+                *value = default.take();
+                flatten_constants(value);
+                return;
+            }
+            fields.values_mut().for_each(flatten_constants);
+        }
+        Value::Array(items) => items.iter_mut().for_each(flatten_constants),
+        _ => {}
+    }
+}
+
+/// The names `set_clip_properties` takes, per axis.
+fn transform_param_name(param: TransformParam) -> &'static str {
+    match param {
+        TransformParam::ZoomX => "scale_x",
+        TransformParam::ZoomY => "scale_y",
+        TransformParam::PositionX => "position_x",
+        TransformParam::PositionY => "position_y",
+        TransformParam::Rotation => "rotation",
+        TransformParam::AnchorX => "anchor_x",
+        TransformParam::AnchorY => "anchor_y",
+        TransformParam::CropLeft => "crop_left",
+        TransformParam::CropTop => "crop_top",
+        TransformParam::CropRight => "crop_right",
+        TransformParam::CropBottom => "crop_bottom",
+        TransformParam::CropSoftness => "crop_softness",
+        TransformParam::Opacity => "opacity",
+    }
+}
+
+fn mask_param_name(param: MaskParam) -> &'static str {
+    match param {
+        MaskParam::CenterX => "center_x",
+        MaskParam::CenterY => "center_y",
+        MaskParam::Width => "width",
+        MaskParam::Height => "height",
+        MaskParam::Rotation => "rotation",
+        MaskParam::Roundness => "roundness",
+        MaskParam::Feather => "feather",
+        MaskParam::Expansion => "expansion",
+        MaskParam::Opacity => "opacity",
+    }
 }

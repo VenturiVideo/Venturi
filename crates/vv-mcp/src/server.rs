@@ -85,7 +85,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "One clip with all its effect values (transform, opacity, gain, color, title, filters, transitions, keyframes)."
+        description = "One clip with its effects: those set only (a fresh clip has none), parameters by name (transform: scale_x/y, position_x/y, rotation, anchor_x/y, crop_left/top/right/bottom, crop_softness, opacity 0-100, flip; gain_db; color; title; filters; masks; transitions; blend_mode; matte). A value is a number, or `{default, keyframes: [[frame, value, interpolation], ...]}` when animated."
     )]
     async fn get_clip(&self, Parameters(args): Parameters<ClipArgs>) -> ToolReturn {
         self.call(ToolCall::GetClip(args)).await
