@@ -229,8 +229,10 @@ frame, `e` the frame after the last. `detail` picks what comes back:
 Phrases are the cheap way to read a whole timeline: repeated takes usually
 sit in phrases of their own, and the gap between two phrases is a gap
 between two words, so a cut can go there. For a cut inside a phrase, ask
-`words` for that phrase's range only: the transcript is cached, so it
-answers at once. A word belongs to the range its middle falls in.
+`words` for that phrase's range only, kept inside the `start`/`end` asked
+before: the transcript is cached, so it answers at once. A word belongs to
+the range its middle falls in, so a phrase can stick out of that range, and
+asking for the part outside transcribes it.
 
 `language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,
 `de`, `it`, `pt`, `nl`, `pl`, `ru`, `hu` or `el`. Without it, the default

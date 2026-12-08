@@ -382,6 +382,13 @@ fn transcript_comes_as_phrases_or_word_tuples() {
     );
     let (_, _, one) = transcript_items(&words, 25.0, TranscriptDetail::Phrases, 26);
     assert_eq!(one.len(), 1);
+    let exact_pause = [word(1.0, 1.02, "a", 1.0), word(1.52, 1.6, "b", 1.0)];
+    let (_, _, split) = transcript_items(&exact_pause, 60.0, TranscriptDetail::Phrases, 30);
+    assert_eq!(
+        split.len(),
+        2,
+        "a silence as long as `pause` ends the phrase"
+    );
 
     let (key, fields, full) = transcript_items(&words, 25.0, TranscriptDetail::Full, 12);
     assert_eq!((key, fields), ("words", &["s", "e", "w", "c"][..]));

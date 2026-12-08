@@ -271,17 +271,21 @@ fn transcript_items(
     };
     match detail {
         TranscriptDetail::Phrases => {
+            // Pauses are measured in seconds: frames rounded outwards shrink them.
+            let pause = pause as f64 / rate;
             let mut phrases: Vec<(i64, i64, String)> = Vec::new();
+            let mut last_end = f64::NEG_INFINITY;
             for word in words {
                 let (s, e) = frames(word);
                 match phrases.last_mut() {
-                    Some(last) if s - last.1 < pause => {
+                    Some(last) if word.start - last_end < pause => {
                         last.1 = e;
                         last.2.push(' ');
                         last.2.push_str(&word.text);
                     }
                     _ => phrases.push((s, e, word.text.clone())),
                 }
+                last_end = word.end;
             }
             let items = phrases.into_iter().map(|(s, e, text)| json!([s, e, text]));
             ("phrases", &["s", "e", "text"], items.collect())
