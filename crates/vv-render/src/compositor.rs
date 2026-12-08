@@ -926,6 +926,11 @@ impl Drop for PooledTexture {
 /// Past that, the textures of no longer used sizes are let go.
 const MAX_POOLED: usize = 32;
 
+/// Caps of the stack composed under a zoomed-in adjustment (see
+/// `supersampled_output`): past them, the memory outweighs the detail gained.
+const MAX_SUPERSAMPLE: f32 = 4.0;
+const MAX_SUPERSAMPLED_PIXELS: f32 = 7680.0 * 4320.0;
+
 fn take_sized(
     pool: &mut Vec<wgpu::Texture>,
     width: u32,
@@ -1587,7 +1592,10 @@ impl Compositor {
             );
         }
         let mut first = true;
-        for layer in layers {
+        for (i, layer) in layers.iter().enumerate() {
+            let stack = self
+                .supersampled_output(layer, output)
+                .map(|hi| self.compose(&layers[..i], hi, clear));
             self.compose_layer(
                 &mut rec,
                 &output_texture,
@@ -1596,10 +1604,37 @@ impl Compositor {
                 output,
                 clear,
                 &mut first,
+                stack.as_ref(),
             );
+            rec.scratch.push(stack);
         }
         self.submit(rec);
         output_texture
+    }
+
+    /// The larger output at which to compose the stack under a zoomed-in
+    /// adjustment: redrawing it from the output resolution would blur it.
+    fn supersampled_output(&self, layer: &Layer, output: OutputFrame) -> Option<OutputFrame> {
+        if !matches!(layer.content, LayerContent::Adjustment) {
+            return None;
+        }
+        let zoom = layer.transform.zoom[0]
+            .abs()
+            .max(layer.transform.zoom[1].abs());
+        let max_side = self.device.limits().max_texture_dimension_2d as f32;
+        let (w, h) = (output.width.max(1) as f32, output.height.max(1) as f32);
+        let budget = (MAX_SUPERSAMPLED_PIXELS / (w * h)).sqrt();
+        // Quarter steps: a keyframed zoom does not need a new texture size per frame.
+        let factor = ((zoom.min(MAX_SUPERSAMPLE) * 4.0).ceil() / 4.0)
+            .min(max_side / w.max(h))
+            .min(budget);
+        (factor > 1.0).then(|| {
+            OutputFrame::scaled(
+                (w * factor).round() as u32,
+                (h * factor).round() as u32,
+                output.timeline_size,
+            )
+        })
     }
 
     fn recording(&self) -> Recording {
@@ -1639,6 +1674,7 @@ impl Compositor {
         output: OutputFrame,
         clear: wgpu::Color,
         first: &mut bool,
+        stack: Option<&wgpu::Texture>,
     ) {
         let Layer {
             content,
@@ -1690,6 +1726,7 @@ impl Compositor {
                 output,
                 TRANSPARENT,
                 &mut true,
+                None,
             );
             if *first {
                 self.pass(
@@ -1711,7 +1748,16 @@ impl Compositor {
                     Transform::default(),
                 )
             };
-            self.compose_layer(rec, target, target_view, &composed, output, clear, first);
+            self.compose_layer(
+                rec,
+                target,
+                target_view,
+                &composed,
+                output,
+                clear,
+                first,
+                None,
+            );
             rec.scratch.push(Some(alone));
             return;
         }
@@ -1735,6 +1781,7 @@ impl Compositor {
                 output,
                 TRANSPARENT,
                 &mut true,
+                None,
             );
             let composed = Layer {
                 blend,
@@ -1747,7 +1794,16 @@ impl Compositor {
                     Transform::default(),
                 )
             };
-            self.compose_layer(rec, target, target_view, &composed, output, clear, first);
+            self.compose_layer(
+                rec,
+                target,
+                target_view,
+                &composed,
+                output,
+                clear,
+                first,
+                None,
+            );
             rec.scratch.push(Some(alone));
             return;
         }
@@ -1774,8 +1830,13 @@ impl Compositor {
                 || no_backdrop_view.clone(),
                 |t| t.create_view(&wgpu::TextureViewDescriptor::default()),
             );
+            let stack_view = stack.map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+            let stack_source = match (&stack_view, stack) {
+                (Some(view), Some(t)) => (view, (t.width(), t.height())),
+                _ => (&backdrop_view, (output.width, output.height)),
+            };
             let (blurred, fit_size, source_size) =
-                self.blurred_source(rec, content, transform, output, &chain, &backdrop_view);
+                self.blurred_source(rec, content, transform, output, &chain, stack_source);
             let bind_group = self.texture_bind_group(
                 &mut rec.planes,
                 &blurred.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -1833,20 +1894,28 @@ impl Compositor {
                 None,
                 masks,
             )],
-            // The copy of the stack is both the source and the backdrop.
+            // The copy of the stack is the backdrop, and the source unless
+            // a larger one was composed.
             LayerContent::Adjustment => {
-                let stack = backdrop_view(&mut rec.scratch);
+                let backdrop = backdrop_view(&mut rec.scratch);
+                let (source, size) = stack.map_or_else(
+                    || (backdrop.clone(), (output.width, output.height)),
+                    |t| {
+                        let view = t.create_view(&wgpu::TextureViewDescriptor::default());
+                        (view, (t.width(), t.height()))
+                    },
+                );
                 vec![self.texture_bind_group(
                     &mut rec.planes,
-                    &stack,
-                    (output.width, output.height),
+                    &source,
+                    size,
                     transform,
                     output,
                     output.timeline_size,
                     *opacity,
                     filters,
                     blend,
-                    &stack,
+                    &backdrop,
                     Some(clear),
                     masks,
                 )]
@@ -1939,7 +2008,8 @@ impl Compositor {
     /// Draws the source of a layer into a texture of its own, with the
     /// identity transform, and blurs it there. The per-pixel filters of
     /// `chain` go with it, except those after the last blur, left to the pass
-    /// composing it. `stack` is the source of an adjustment layer. Also returns
+    /// composing it. `stack` is the source of an adjustment layer, with its
+    /// size. Also returns
     /// the fit size and the crop units of that pass.
     fn blurred_source(
         &self,
@@ -1948,7 +2018,7 @@ impl Compositor {
         transform: &Transform,
         output: OutputFrame,
         chain: &FilterChain,
-        stack: &wgpu::TextureView,
+        (stack, stack_size): (&wgpu::TextureView, (u32, u32)),
     ) -> (wgpu::Texture, (u32, u32), (u32, u32)) {
         let (texture_size, source_size) = match content {
             LayerContent::Video { frame, source_size } => {
@@ -1958,6 +2028,7 @@ impl Compositor {
                 texture,
                 source_size,
             } => ((texture.width(), texture.height()), *source_size),
+            LayerContent::Adjustment => (stack_size, output.timeline_size),
             _ => ((output.width, output.height), output.timeline_size),
         };
         let mut space = WorkSpace::of_source(texture_size, transform, output);

@@ -2832,3 +2832,47 @@ fn the_chroma_key_spill_suppression_reaches_a_green_cast_on_another_hue() {
         [0xE0, 0xB0, 0x90, 255],
     );
 }
+
+/// One-texel columns, black and white: detail only the native resolution keeps.
+fn stripes_frame(w: u32, h: u32) -> OwnedYuvFrame {
+    OwnedYuvFrame {
+        y: (0..w * h)
+            .map(|i| if (i % w).is_multiple_of(2) { 0 } else { 255 })
+            .collect(),
+        ..solid_frame(w, h, 0, 128, 128, ColorMatrix::Bt601, true)
+    }
+}
+
+#[test]
+fn a_zoomed_adjustment_keeps_the_detail_of_a_larger_source() {
+    let compositor = Compositor::new_headless();
+    let stripes = stripes_frame(32, 32);
+    let video = |transform| {
+        Layer::new(
+            LayerContent::Video {
+                frame: stripes.as_yuv_frame(),
+                source_size: (32, 32),
+            },
+            transform,
+        )
+    };
+    let zoom = Transform {
+        zoom: [2.0, 2.0],
+        ..Transform::default()
+    };
+    let output = OutputFrame::exact(16, 16);
+    let direct = compositor.render_layers(&[video(zoom)], output);
+    let adjusted = compositor.render_layers(
+        &[video(Transform::default()), adjustment(zoom, 1.0, &[])],
+        output,
+    );
+    let (direct, adjusted) = (direct.as_chunks::<4>().0, adjusted.as_chunks::<4>().0);
+    let row = 16 * 8;
+    assert!(
+        direct[row + 7][0].abs_diff(direct[row + 8][0]) > 200,
+        "the stripes show"
+    );
+    for x in 0..16 {
+        assert_close_rgba(adjusted[row + x], direct[row + x]);
+    }
+}
