@@ -51,6 +51,11 @@ fn slivers_left_by_rounding_are_not_missing() {
     let spans = [(1.0, 2.0)];
     assert!(missing(&spans, 0.98..2.03).is_empty());
     assert_eq!(missing(&spans, 0.5..2.03), [(0.5, 1.0)]);
+    assert_eq!(
+        missing(&spans, 3.0..3.04),
+        [(3.0, 3.04)],
+        "nothing of it is transcribed"
+    );
 }
 
 #[test]
@@ -267,6 +272,15 @@ fn a_track_needs_only_what_its_clips_play_inside_the_window() {
     assert_eq!(needs.len(), 1);
     assert_eq!(needs[0].key, (7, 0));
     assert_eq!(needs[0].ranges, vec![0.4..1.0, 2.0..3.0]);
+
+    let (mut project, timeline) = two_takes();
+    project.timelines[timeline].tracks[1].clips[0].disabled = true;
+    let needs = track_needs(&project, timeline, 1, 0..50);
+    assert_eq!(
+        needs[0].ranges,
+        vec![2.0..3.0],
+        "a disabled clip plays nothing"
+    );
 }
 
 #[test]

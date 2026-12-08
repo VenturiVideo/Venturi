@@ -117,13 +117,16 @@ fn save_cache(path: &Path, cache: &Cache) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Less than this left to transcribe of a range is rounding, not speech.
+/// Less than this left to transcribe next to a transcribed span is rounding.
 const MIN_MISSING_SECS: f64 = 0.05;
 
-/// The gaps of `range` worth transcribing.
+/// The gaps of `range` worth transcribing: a short one next to what is
+/// transcribed is rounding, a range with nothing transcribed is not.
 pub fn missing(spans: &[(f64, f64)], range: Range<f64>) -> Vec<(f64, f64)> {
-    let mut gaps = gaps(spans, range);
-    gaps.retain(|(start, end)| end - start > MIN_MISSING_SECS);
+    let mut gaps = gaps(spans, range.clone());
+    if gaps != [(range.start, range.end)] {
+        gaps.retain(|(start, end)| end - start > MIN_MISSING_SECS);
+    }
     gaps
 }
 
@@ -368,7 +371,7 @@ pub fn track_needs(
         };
         let from = clip.timeline_start.max(window.start);
         let to = clip.timeline_end().min(window.end);
-        if item.compound.is_some() || clip.freeze.is_some() || from >= to {
+        if item.compound.is_some() || clip.freeze.is_some() || clip.disabled || from >= to {
             continue;
         }
         let key = (item.content_hash, clip.audio_stream_index);

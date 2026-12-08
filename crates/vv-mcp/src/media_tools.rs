@@ -15,6 +15,8 @@ use crate::ids;
 use crate::tools::*;
 
 const MAX_WINDOWS: i64 = 20_000;
+/// Longer than any word, hesitations included.
+const EDGE_WORD_SECS: f64 = 3.0;
 const DEFAULT_RENDER_WIDTH: u32 = 960;
 
 fn fail(message: impl Into<String>) -> Dispatch {
@@ -156,8 +158,8 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
                 Err(e) => return Dispatch::Handled(Err(e)),
             };
             let item = &project.media_pool[media];
-            if item.compound.is_some() {
-                return fail("that media is a timeline: pass it as `timeline_id`");
+            if let Some(timeline) = item.compound {
+                return fail(compound_media(timeline));
             }
             let stream = args.stream.unwrap_or(0);
             let streams = if item.meta.has_audio {
@@ -216,8 +218,8 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
         return fail("`track` is for `timeline_id`");
     }
     let item = &project.media_pool[media];
-    if item.compound.is_some() {
-        return fail("that media is a timeline: pass it as `timeline_id`");
+    if let Some(timeline) = item.compound {
+        return fail(compound_media(timeline));
     }
     let stream = args.stream.unwrap_or(0);
     let streams = item.meta.audio_stream_count();
@@ -303,7 +305,11 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
     let revision = session.timeline_revision(timeline);
     let snapshot = project.clone();
     on_worker(session, move || {
-        let needs = transcript::track_needs(&snapshot, timeline, track, start..end);
+        // Words are kept by their middle before being cut at the clip edges:
+        // those cut there come whole only from a range wider than the window.
+        let margin = (EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
+        let needs =
+            transcript::track_needs(&snapshot, timeline, track, start - margin..end + margin);
         for need in &needs {
             for range in &need.ranges {
                 let (hash, stream) = need.key;
@@ -347,6 +353,13 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         add_transcript(&mut value, &words, detail, pause);
         Ok(ToolOutput::json(value))
     })
+}
+
+fn compound_media(timeline: TimelineId) -> String {
+    format!(
+        "that media is timeline {}: pass `timeline_id` {0}",
+        ids::key_to_string(timeline)
+    )
 }
 
 /// `[start, end)` asked, default `[0, length)`, clamped to it.
