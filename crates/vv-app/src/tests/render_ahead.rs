@@ -4772,7 +4772,7 @@ fn shown_sizes_fit_a_4k_media_into_a_720p_timeline_a_step_above() {
         "a viewer smaller than the timeline still decodes at its resolution"
     );
     assert_eq!(shown_sizes(&project, timeline, 2.0)[&media], (2716, 1528));
-    assert_eq!(shown_sizes(&project, timeline, 4.0)[&media], (3840, 2160));
+    assert_eq!(shown_sizes(&project, timeline, 4.0)[&media], (5431, 3055));
 }
 
 #[test]
@@ -4793,14 +4793,40 @@ fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
 }
 
 #[test]
-fn shown_sizes_never_grow_a_media_above_its_own_size() {
+fn decode_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
     let timeline = project.timelines.insert(timeline_at(
         (1920, 1080),
         vec![media_clip(1, media, 0, 100)],
     ));
-    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (640, 360));
+    let sizes = DecodeSizes {
+        divisor: 1,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(sizes.max_size(media, &project.media_pool[media]), None);
+}
+
+#[test]
+fn a_zoom_keeps_detail_under_a_preview_divisor() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut zoomed = media_clip(1, media, 0, 100);
+    zoomed.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let timeline = project
+        .timelines
+        .insert(timeline_at((3840, 2160), vec![zoomed]));
+    let sizes = DecodeSizes {
+        divisor: 4,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(
+        sizes.max_size(media, &project.media_pool[media]),
+        Some((1920, 1080))
+    );
 }
 
 #[test]
