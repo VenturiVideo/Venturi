@@ -355,12 +355,14 @@ pub fn spoken_track(tl: &Timeline) -> Option<usize> {
         .or(audio.first().copied())
 }
 
-/// What the clips of `track` play within the timeline frames `window`.
+/// What the clips of `track` crossing `window` play within it, widened by
+/// `margin` frames inside each clip.
 pub fn track_needs(
     project: &Project,
     timeline: TimelineId,
     track: usize,
     window: Range<FrameIdx>,
+    margin: FrameIdx,
 ) -> Vec<Need> {
     let tl = &project.timelines[timeline];
     let fps = tl.fps.as_f64();
@@ -369,11 +371,13 @@ pub fn track_needs(
         let Some(item) = project.media_pool.get(media) else {
             continue;
         };
-        let from = clip.timeline_start.max(window.start);
-        let to = clip.timeline_end().min(window.end);
-        if item.compound.is_some() || clip.freeze.is_some() || clip.disabled || from >= to {
+        let (start, end) = (clip.timeline_start, clip.timeline_end());
+        let crosses = start < window.end && window.start < end;
+        if item.compound.is_some() || clip.freeze.is_some() || clip.disabled || !crosses {
             continue;
         }
+        let from = start.max(window.start - margin);
+        let to = end.min(window.end + margin);
         let key = (item.content_hash, clip.audio_stream_index);
         let range = clip.media_secs_at(from, fps)..clip.media_secs_at(to, fps);
         match needs.iter_mut().find(|n| n.key == key) {

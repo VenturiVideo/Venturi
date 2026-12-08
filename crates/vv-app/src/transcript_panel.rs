@@ -178,7 +178,7 @@ impl VenturiApp {
     fn transcript_needs(&self, timeline_id: TimelineId, track: usize) -> Vec<Need> {
         let project = &self.session.project;
         let length = project.timelines[timeline_id].total_frames();
-        transcript::track_needs(project, timeline_id, track, 0..length)
+        transcript::track_needs(project, timeline_id, track, 0..length, 0)
     }
 
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {

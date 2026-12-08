@@ -268,14 +268,14 @@ fn two_takes() -> (Project, TimelineId) {
 fn a_track_needs_only_what_its_clips_play_inside_the_window() {
     let (project, timeline) = two_takes();
     assert_eq!(spoken_track(&project.timelines[timeline]), Some(1));
-    let needs = track_needs(&project, timeline, 1, 10..50);
+    let needs = track_needs(&project, timeline, 1, 10..50, 0);
     assert_eq!(needs.len(), 1);
     assert_eq!(needs[0].key, (7, 0));
     assert_eq!(needs[0].ranges, vec![0.4..1.0, 2.0..3.0]);
 
     let (mut project, timeline) = two_takes();
     project.timelines[timeline].tracks[1].clips[0].disabled = true;
-    let needs = track_needs(&project, timeline, 1, 0..50);
+    let needs = track_needs(&project, timeline, 1, 0..50, 0);
     assert_eq!(
         needs[0].ranges,
         vec![2.0..3.0],

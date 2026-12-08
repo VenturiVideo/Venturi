@@ -308,8 +308,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         // Words are kept by their middle before being cut at the clip edges:
         // those cut there come whole only from a range wider than the window.
         let margin = (EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
-        let needs =
-            transcript::track_needs(&snapshot, timeline, track, start - margin..end + margin);
+        let needs = transcript::track_needs(&snapshot, timeline, track, start..end, margin);
         for need in &needs {
             for range in &need.ranges {
                 let (hash, stream) = need.key;
