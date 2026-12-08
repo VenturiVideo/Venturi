@@ -393,10 +393,22 @@ fn set_clip_properties_checks_ranges_and_applies_everything() {
     );
     assert_eq!(detail["disabled"], true);
     assert_eq!(detail["fade_in"], 10);
-    assert_eq!(detail["effects"]["color"]["default"]["b"], 1.0);
+    assert_eq!(detail["effects"]["color"]["b"], 1.0);
     assert_eq!(detail["effects"]["matte"], "Luma");
-    let opacity = &detail["effects"]["transform"]["params"][12]["default"];
-    assert_eq!(opacity.to_string(), "33.3");
+    assert_eq!(
+        detail["effects"]["transform"],
+        json!({"position_x": 10.0, "position_y": -5.0, "opacity": 33.3}),
+        "only what differs from a fresh clip, by name"
+    );
+    assert_eq!(
+        detail["effects"]["transform"]["opacity"].to_string(),
+        "33.3",
+        "no f32 widening noise"
+    );
+    assert!(
+        detail["effects"]["gain_db"].is_null(),
+        "0 dB is the default"
+    );
 }
 
 #[test]
@@ -833,14 +845,10 @@ fn masks_are_set_reported_and_validated() {
     let masks = &clip_effects(&mut session, &timeline, &clip)["masks"];
     assert_eq!(masks[0]["shape"], "Ellipse");
     assert_eq!(masks[0]["invert"], true);
+    assert_eq!(masks[0]["params"]["center_x"], 100.0);
+    assert_eq!(masks[0]["params"]["feather"], 20.0);
     assert_eq!(masks[1]["mode"], "Subtract");
-    assert_eq!(
-        masks[1]["path"]["default"]["points"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(masks[1]["path"]["points"].as_array().unwrap().len(), 3);
     assert_eq!(ok(&mut session, ToolCall::Undo)["undone"], "Masks");
     ok(&mut session, ToolCall::Redo);
 
@@ -856,10 +864,7 @@ fn masks_are_set_reported_and_validated() {
         .contains("opacity")
     );
     ok(&mut session, set(Vec::new()));
-    assert_eq!(
-        clip_effects(&mut session, &timeline, &clip)["masks"],
-        json!([])
-    );
+    assert!(clip_effects(&mut session, &timeline, &clip)["masks"].is_null());
 }
 
 #[test]
