@@ -372,9 +372,9 @@ pub struct FrameImporter {
     /// submits) and around each composition. Workaround: on NVIDIA (driver
     /// 580) composing while NVDEC decodes sporadically corrupts frames
     /// (512x512 tiles of stale data), with correct imported planes and no
-    /// sync-validation hazard. No measured cost there. To drop it, re-check
-    /// without it: long zero-copy exports compared frame by frame to the
-    /// download (#133).
+    /// sync-validation hazard. Costs the decode/compose overlap (x264 export
+    /// -10%). To drop it, re-check without it: long zero-copy exports
+    /// compared frame by frame to the download (#133).
     pub decode_exclusion: Option<Arc<Mutex<()>>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
