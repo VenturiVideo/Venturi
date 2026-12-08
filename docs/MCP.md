@@ -151,7 +151,7 @@ Every call below is one undo step.
 |---|---|
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
-| `transcribe(media_id, stream?, start?, end?, language?)` | The words spoken in a range of media frames (default the whole media), verbatim, each with its frames: see [Transcribing](#transcribing) |
+| `transcribe(media_id, stream?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of media frames (default the whole media), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
 
 ### Export
 
@@ -212,14 +212,25 @@ transcribes the audio and cuts by timestamps the same way (see below).
 agent can cut by words: repeated takes, false starts, a script.
 
 ```json
-{"media_id": "1", "stream": 0, "language": "it", "fps": {"num": 60, "den": 1, "value": 60.0},
- "start": 1500, "end": 3000,
- "words": [{"s": 1678, "e": 1688, "w": "più", "c": 1.0}, ...]}
+{"media_id":"1","stream":0,"language":"it","fps":{"num":60,"den":1,"value":60.0},
+ "start":1500,"end":3000,"fields":["s","e","text"],
+ "phrases":[[1544,1631,"dalle nove"],[1662,1790,"dalle nove del mattino"], ...]}
 ```
 
-`s` is the word's first media frame, `e` the frame after its last, `w` the
-word, `c` its confidence (0-1; low on mumbled or cut-off words). A word
-belongs to the range its middle falls in.
+Each item is a tuple whose slots `fields` names. `s` is the first media
+frame, `e` the frame after the last. `detail` picks what comes back:
+
+| `detail` | Items |
+|---|---|
+| `phrases` (default) | `[s, e, text]`: the words between two silences of at least `pause` frames (default half a second) |
+| `words` | `[s, e, w]`, one per word |
+| `full` | `[s, e, w, c]`, `c` the confidence in percent: low on mumbled or cut-off words |
+
+Phrases are the cheap way to read a whole timeline: repeated takes usually
+sit in phrases of their own, and the gap between two phrases is a gap
+between two words, so a cut can go there. For a cut inside a phrase, ask
+`words` for that phrase's range only: the transcript is cached, so it
+answers at once. A word belongs to the range its middle falls in.
 
 `language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,
 `de`, `it`, `pt`, `nl`, `pl`, `ru`, `hu` or `el`. Without it, the default

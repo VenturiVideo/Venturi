@@ -24,8 +24,10 @@ Every result describing a timeline carries its `revision`; pass it back as `if_r
 when editing, so an edit computed on a timeline that changed meanwhile (the user may be \
 editing it too) is refused instead of landing in the wrong place. \
 To cut by words (repeated takes, a script), `transcribe` the media ranges the timeline \
-uses (clips' source_in/source_out), not whole files: the words come with their media \
-frames, so cut with delete_ranges and media_id, each edge in the gap between two words. \
+uses (clips' source_in/source_out), not whole files: phrases (words between pauses) \
+come with their media frames, so cut with delete_ranges and media_id, each edge in the \
+gap between two phrases; for a cut inside a phrase, ask its range again with \
+detail `words`. \
 Details in docs/MCP.md, section Transcribing.";
 
 type ToolReturn = Result<CallToolResult, ErrorData>;
@@ -282,7 +284,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "Words spoken in an audio stream of a media, with their media frames: `s` first frame, `e` frame after the last, `w` the word, `c` confidence 0-1. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU and is cached per media and language, so asking again for a range already transcribed is instant."
+        description = "Words spoken in an audio stream of a media, as tuples named by `fields`, in media frames: `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second): enough to spot repeated takes and cut between phrases. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU and is cached per media and language, so asking again for a range already transcribed is instant."
     )]
     async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
         self.call(ToolCall::Transcribe(args)).await
