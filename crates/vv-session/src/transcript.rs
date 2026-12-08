@@ -6,7 +6,9 @@ use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vv_core::{Clip, ClipId, FrameIdx};
+use vv_core::{
+    Clip, ClipId, ClipSource, FrameIdx, MediaId, Project, Timeline, TimelineId, TrackKind,
+};
 use vv_transcribe::SAMPLE_RATE;
 pub use vv_transcribe::{LANGUAGES, Language, NOTICE, Word, language};
 
@@ -303,6 +305,97 @@ pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<Timelin
             start: w.start.max(first),
             end: w.end.min(last),
             ..w
+        })
+        .collect()
+}
+
+/// `(content_hash, audio stream)`.
+pub type StreamKey = (u64, usize);
+
+/// What a stream must have transcribed: the media seconds clips play of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Need {
+    pub key: StreamKey,
+    pub path: PathBuf,
+    pub ranges: Vec<Range<f64>>,
+}
+
+pub fn media_clips(tl: &Timeline, track: usize) -> impl Iterator<Item = (&Clip, MediaId)> {
+    tl.tracks[track]
+        .clips
+        .iter()
+        .filter_map(|c| match c.source {
+            ClipSource::Media(media) => Some((c, media)),
+            _ => None,
+        })
+}
+
+/// The first audio track with media on it, else the first audio track.
+pub fn spoken_track(tl: &Timeline) -> Option<usize> {
+    let audio: Vec<usize> = (0..tl.tracks.len())
+        .filter(|&i| tl.tracks[i].kind == TrackKind::Audio)
+        .collect();
+    audio
+        .iter()
+        .copied()
+        .find(|&t| media_clips(tl, t).next().is_some())
+        .or(audio.first().copied())
+}
+
+/// What the clips of `track` play within the timeline frames `window`.
+pub fn track_needs(
+    project: &Project,
+    timeline: TimelineId,
+    track: usize,
+    window: Range<FrameIdx>,
+) -> Vec<Need> {
+    let tl = &project.timelines[timeline];
+    let fps = tl.fps.as_f64();
+    let mut needs: Vec<Need> = Vec::new();
+    for (clip, media) in media_clips(tl, track) {
+        let Some(item) = project.media_pool.get(media) else {
+            continue;
+        };
+        let from = clip.timeline_start.max(window.start);
+        let to = clip.timeline_end().min(window.end);
+        if item.compound.is_some() || clip.freeze.is_some() || from >= to {
+            continue;
+        }
+        let key = (item.content_hash, clip.audio_stream_index);
+        let range = clip.media_secs_at(from, fps)..clip.media_secs_at(to, fps);
+        match needs.iter_mut().find(|n| n.key == key) {
+            Some(need) => need.ranges.push(range),
+            None => needs.push(Need {
+                key,
+                path: item.path.clone(),
+                ranges: vec![range],
+            }),
+        }
+    }
+    needs
+}
+
+/// The words `track` plays, in timeline order, from the transcripts
+/// `words_of` has.
+pub fn track_words<'a>(
+    project: &Project,
+    timeline: TimelineId,
+    track: usize,
+    words_of: impl Fn(StreamKey) -> Option<&'a [Word]>,
+) -> Vec<TimelineWord> {
+    let tl = &project.timelines[timeline];
+    let fps = tl.fps.as_f64();
+    let mut clips: Vec<_> = media_clips(tl, track).collect();
+    clips.sort_by_key(|(c, _)| c.timeline_start);
+    clips
+        .into_iter()
+        .flat_map(|(clip, media)| {
+            project
+                .media_pool
+                .get(media)
+                .and_then(|item| words_of((item.content_hash, clip.audio_stream_index)))
+                .map(|words| clip_words(clip, fps, words))
+                .unwrap_or_default()
         })
         .collect()
 }

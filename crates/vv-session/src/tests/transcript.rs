@@ -207,3 +207,75 @@ fn a_gap_in_the_timestamps_stays_silent_in_the_samples() {
     };
     assert!(loud(1.0) && !loud(2.4) && loud(3.5));
 }
+
+/// A video track, then an audio track playing media seconds 0-1 and 2-3 back
+/// to back, at 25 fps.
+fn two_takes() -> (Project, TimelineId) {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "takes.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 7,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, at) in [(0, 0), (50, 25)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_in + 25,
+            at,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![vv_core::Track::new(TrackKind::Video), audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    (project, timeline)
+}
+
+#[test]
+fn a_track_needs_only_what_its_clips_play_inside_the_window() {
+    let (project, timeline) = two_takes();
+    assert_eq!(spoken_track(&project.timelines[timeline]), Some(1));
+    let needs = track_needs(&project, timeline, 1, 10..50);
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0].key, (7, 0));
+    assert_eq!(needs[0].ranges, vec![0.4..1.0, 2.0..3.0]);
+}
+
+#[test]
+fn track_words_are_where_the_timeline_plays_them() {
+    let (project, timeline) = two_takes();
+    let words = [
+        word(0.2, 0.4, "a"),
+        word(1.2, 1.4, "cut"),
+        word(2.2, 2.4, "b"),
+    ];
+    let placed = track_words(&project, timeline, 1, |key| {
+        (key == (7, 0)).then_some(&words[..])
+    });
+    let found: Vec<_> = placed
+        .iter()
+        .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
+        .collect();
+    assert_eq!(found, [("a", 5.0, 10.0), ("b", 30.0, 35.0)]);
+}

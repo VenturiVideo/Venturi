@@ -151,7 +151,7 @@ Every call below is one undo step.
 |---|---|
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
-| `transcribe(media_id, stream?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of media frames (default the whole media), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
+| `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
 
 ### Export
 
@@ -208,31 +208,42 @@ transcribes the audio and cuts by timestamps the same way (see below).
 
 ## Transcribing
 
-`transcribe` gives the words spoken in one audio stream of a media, so an
-agent can cut by words: repeated takes, false starts, a script.
+`transcribe` gives the words spoken, so an agent can cut by words: repeated
+takes, false starts, a script. It reads either an audio track of a timeline
+(`timeline_id`, `track` default the first with media on it), in timeline
+frames, or one audio stream of a media (`media_id`, `stream`), in media
+frames:
 
 ```json
-{"media_id":"1","stream":0,"language":"it","fps":{"num":60,"den":1,"value":60.0},
- "start":1500,"end":3000,"fields":["s","e","text"],
- "phrases":[[1544,1631,"dalle nove"],[1662,1790,"dalle nove del mattino"], ...]}
+{"timeline_id":"1","track":"A1","revision":"b2cfb38c00e815ab","language":"it",
+ "fps":{"num":60,"den":1,"value":60.0},"start":0,"end":19259,"fields":["s","e","text"],
+ "phrases":[[8,82,"ciò che sto per mostrarvi è"],[98,344,"abbastanza cripi ma usato nel modo giusto"], ...]}
 ```
 
-Each item is a tuple whose slots `fields` names. `s` is the first media
-frame, `e` the frame after the last. `detail` picks what comes back:
+Each item is a tuple whose slots `fields` names. `s` is the first frame,
+`e` the frame after the last. `detail` picks what comes back:
 
 | `detail` | Items |
 |---|---|
-| `phrases` (default) | `[s, e, text]`: the words between two silences of at least `pause` frames (default half a second) |
+| `phrases` (default) | `[s, e, text]`: the words between two silences of at least `pause` frames (default half a second) or, on a timeline, two clips |
 | `words` | `[s, e, w]`, one per word |
 | `full` | `[s, e, w, c]`, `c` the confidence in percent: low on mumbled or cut-off words |
 
 Phrases are the cheap way to read a whole timeline: repeated takes usually
 sit in phrases of their own, and the gap between two phrases is a gap
-between two words, so a cut can go there. For a cut inside a phrase, ask
-`words` for that phrase's range only, kept inside the `start`/`end` asked
-before: the transcript is cached, so it answers at once. A word belongs to
-the range its middle falls in, so a phrase can stick out of that range, and
-asking for the part outside transcribes it.
+between two words, so a cut can go there. A timeline already edited has
+few pauses left, so its phrases also end at every cut. For a cut inside a
+phrase, ask `words` for that phrase's range only, kept inside the
+`start`/`end` asked before: the transcript is cached, so it answers at
+once. A word belongs to the range its middle falls in, so a phrase can
+stick out of that range, and asking a media for the part outside
+transcribes it.
+
+On a timeline, cut with `delete_ranges` on those frames and the `revision`
+the transcript came with as `if_revision`. Put all the ranges of one read in
+one call: they are taken where they were when read, while a ripple cut
+moves everything after it, so a second call would land in the wrong place.
+Transcribe again after cutting: it answers at once.
 
 `language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,
 `de`, `it`, `pt`, `nl`, `pl`, `ru`, `hu` or `el`. Without it, the default
@@ -251,21 +262,22 @@ A language not installed yet is downloaded first.
 - **Cut between words.** A word's `e` tends to fall early (the model marks a
   character where it is clearest), so put each cut edge in the gap between
   two words, e.g. its middle, not on a word's frames.
-- **Transcribe only what the timeline uses.** Pass the clips'
-  `source_in`/`source_out` as `start`/`end`, merged per media; the edges are
-  heard with a second of margin, so words there come out whole.
+- **Only what the timeline uses.** A timeline transcribes just the media
+  its clips play. On a media, pass the clips' `source_in`/`source_out` as
+  `start`/`end` rather than the whole file. Edges are heard with a second of
+  margin, so words there come out whole.
 - **It is cached.** Per media file (by content), stream and language, in
   `$XDG_CACHE_HOME/venturi/transcripts`: asking again for a range already
   transcribed answers at once, and a range overlapping one transcribed only
-  transcribes the rest. The media's frames do not change when the timeline
-  does, so there is no need to transcribe again after editing.
+  transcribes the rest. Editing the timeline transcribes nothing new: its
+  words are placed again from the same cache.
 - **Cost.** Each language's model is downloaded once from Hugging Face
   (1.2 GB, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
   at about 5× real time on a desktop machine; loading the model takes a few
   seconds per call.
-- **Cut with media frames.** `delete_ranges` with `media_id` takes those
-  frames as they are and finds the material on the timeline, even after
-  earlier cuts.
+- **Cut with media frames.** On a media transcript, `delete_ranges` with
+  `media_id` takes those frames as they are and finds the material on the
+  timeline, even after earlier cuts.
 
 For readable text, or a language with no model above, a Whisper container is in
 `container/whisper/` (faster-whisper, word timestamps): its text reads

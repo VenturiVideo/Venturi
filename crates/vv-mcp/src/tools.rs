@@ -775,14 +775,24 @@ pub struct AudioLevelsArgs {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 pub struct TranscribeArgs {
-    pub media_id: String,
-    /// Which of its audio streams, default 0.
+    /// Transcribe a media file (its frames)...
+    #[serde(default)]
+    pub media_id: Option<String>,
+    /// ...which of its audio streams, default 0...
     #[serde(default)]
     pub stream: Option<usize>,
-    /// First media frame, default 0.
+    /// ...or what an audio track of a timeline plays (its frames), after
+    /// every cut.
+    #[serde(default)]
+    pub timeline_id: Option<String>,
+    /// With `timeline_id`: the audio track ("A1", ...), default the first
+    /// with media on it.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// First frame, default 0.
     #[serde(default)]
     pub start: Option<i64>,
-    /// Media frame after the last one, default the end of the media.
+    /// Frame after the last one, default the end.
     #[serde(default)]
     pub end: Option<i64>,
     /// ISO 639-1 code of the language spoken, default the one picked in
