@@ -78,9 +78,9 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "A timeline in full: tracks (name, kind, muted/solo/locked) with their clips (id, start, end exclusive, source media and its in/out frames, link group, fades, which effects are set) and markers."
+        description = "A timeline: tracks (name, kind; muted/solo/locked only when set) with their clips and markers. A clip has id, start, end exclusive, `media` (the media id; its name is in get_project) with `source_in`/`source_out` frames, or `type` (solid_color, title with `text`, adjustment); then only what differs from a fresh clip: link_group, audio_stream (default 0), disabled, fade_in/fade_out, clip_color, effects (the names of those set; get_clip has their values), speed, freeze_frame. `tracks` (e.g. [\"V1\"]) lists only those: linked audio tracks usually repeat the video's cuts."
     )]
-    async fn get_timeline(&self, Parameters(args): Parameters<TimelineArgs>) -> ToolReturn {
+    async fn get_timeline(&self, Parameters(args): Parameters<GetTimelineArgs>) -> ToolReturn {
         self.call(ToolCall::GetTimeline(args)).await
     }
 

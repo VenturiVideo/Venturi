@@ -7,7 +7,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolCall {
     GetProject,
-    GetTimeline(TimelineArgs),
+    GetTimeline(GetTimelineArgs),
     GetClip(ClipArgs),
     NewProject,
     OpenProject(OpenProjectArgs),
@@ -119,6 +119,15 @@ impl ToolCall {
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 pub struct TimelineArgs {
     pub timeline_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct GetTimelineArgs {
+    pub timeline_id: String,
+    /// Only these tracks ("V1", "A1", ...), default all: linked tracks
+    /// repeat the same cuts.
+    #[serde(default)]
+    pub tracks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
