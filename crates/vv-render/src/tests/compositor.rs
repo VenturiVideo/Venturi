@@ -3132,3 +3132,204 @@ fn a_title_under_a_zoomed_adjustment_is_rasterized_larger() {
     assert_eq!(compositor.title_raster_size(zoomed(0.5)), (160, 90));
     assert_eq!(compositor.title_raster_size(zoomed(10.0)), (640, 360));
 }
+
+/// Quality (PSNR against the same zoom on the clip) and cost of zoomed
+/// adjustments: `cargo test --release -p vv-render --lib bench_adjustment_variants -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn bench_adjustment_variants() {
+    let compositor = Compositor::new_headless();
+    // Deterministic noise with fine detail, neutral chroma.
+    let noise = |w: u32, h: u32| {
+        let mut x: u32 = 12345;
+        let y: Vec<u8> = (0..w * h)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            })
+            .collect();
+        OwnedYuvFrame {
+            y,
+            ..solid_frame(w, h, 0, 128, 128, ColorMatrix::Bt601, true)
+        }
+    };
+    let psnr = |a: &[u8], b: &[u8]| {
+        let mse: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as f64 - *y as f64).powi(2))
+            .sum::<f64>()
+            / a.len() as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        }
+    };
+    let zoom = |z: f32, rot: f32| Transform {
+        zoom: [z, z],
+        rotation: rot,
+        ..Transform::default()
+    };
+    let adj = |t: Transform, opacity: f32| Layer {
+        opacity,
+        ..Layer::new(LayerContent::Adjustment, t)
+    };
+    let img_1080 = noise(4548, 1860);
+    let img_4k = noise(7680, 4320);
+    let title = vv_core::TitleParams {
+        content: vv_core::Keyframed::constant("Venturi".into()),
+        size: 120.0,
+        ..Default::default()
+    };
+    struct Case<'a> {
+        name: &'a str,
+        out: (u32, u32),
+        img: &'a OwnedYuvFrame,
+        title: bool,
+        layers: Vec<(Transform, f32)>,
+        reference: Vec<(Transform, f32)>,
+    }
+    let cases = [
+        Case {
+            name: "1080p zoom 2",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(2.0, 0.0), 1.0)],
+            reference: vec![(zoom(2.0, 0.0), 1.0)],
+        },
+        Case {
+            name: "1080p zoom 4",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(4.0, 0.0), 1.0)],
+            reference: vec![(zoom(4.0, 0.0), 1.0)],
+        },
+        Case {
+            name: "1080p zoom 8",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(8.0, 0.0), 1.0)],
+            reference: vec![(zoom(8.0, 0.0), 1.0)],
+        },
+        Case {
+            name: "1080p rot 15 zoom 1.5",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(1.5, 15.0), 1.0)],
+            reference: vec![(zoom(1.5, 15.0), 1.0)],
+        },
+        Case {
+            name: "1080p zoom 2 opacity 50%",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(2.0, 0.0), 0.5)],
+            reference: vec![(Transform::default(), 1.0), (zoom(2.0, 0.0), 0.5)],
+        },
+        Case {
+            name: "1080p nested 2x*2x",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: false,
+            layers: vec![(zoom(2.0, 0.0), 1.0), (zoom(2.0, 0.0), 1.0)],
+            reference: vec![(zoom(4.0, 0.0), 1.0)],
+        },
+        Case {
+            name: "4K zoom 2",
+            out: (3840, 2160),
+            img: &img_4k,
+            title: false,
+            layers: vec![(zoom(2.0, 0.0), 1.0)],
+            reference: vec![(zoom(2.0, 0.0), 1.0)],
+        },
+        Case {
+            name: "4K zoom 3",
+            out: (3840, 2160),
+            img: &img_4k,
+            title: false,
+            layers: vec![(zoom(3.0, 0.0), 1.0)],
+            reference: vec![(zoom(3.0, 0.0), 1.0)],
+        },
+        // A title zoomed on the clip is rasterized at the output size: there the
+        // reference is the softer one.
+        Case {
+            name: "1080p title zoom 3",
+            out: (1920, 1080),
+            img: &img_1080,
+            title: true,
+            layers: vec![(zoom(3.0, 0.0), 1.0)],
+            reference: vec![(zoom(3.0, 0.0), 1.0)],
+        },
+    ];
+    for case in &cases {
+        let output = OutputFrame::exact(case.out.0, case.out.1);
+        let src = (case.img.width, case.img.height);
+        let base = |t: Transform, opacity: f32| -> Vec<Layer> {
+            let mut v = vec![Layer {
+                opacity,
+                ..Layer::new(
+                    LayerContent::Video {
+                        frame: case.img.as_yuv_frame(),
+                        source_size: src,
+                    },
+                    t,
+                )
+            }];
+            if case.title {
+                v.push(Layer {
+                    opacity,
+                    ..Layer::new(LayerContent::Text(&title), t)
+                });
+            }
+            v
+        };
+        let mut layers = base(Transform::default(), 1.0);
+        for (t, o) in &case.layers {
+            layers.push(adj(*t, *o));
+        }
+        let reference: Vec<Layer> = case
+            .reference
+            .iter()
+            .flat_map(|(t, o)| base(*t, *o))
+            .collect();
+        let want = compositor.render_layers_i420(&reference, output);
+        let got = compositor.render_layers_i420(&layers, output);
+        let quality = psnr(&want, &got);
+        for _ in 0..3 {
+            let _ = compositor.render_layers_to_texture(&layers, output);
+        }
+        compositor
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let n = 20;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = compositor.render_layers_to_texture(&layers, output);
+            compositor
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = compositor.render_layers_to_texture(&reference, output);
+            compositor
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        }
+        let ref_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!(
+            "{}: {quality:.1} dB, {ms:.2} ms (on the clip: {ref_ms:.2} ms)",
+            case.name
+        );
+    }
+}
