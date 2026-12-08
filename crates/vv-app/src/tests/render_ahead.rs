@@ -4793,6 +4793,28 @@ fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
 }
 
 #[test]
+fn an_adjustment_zoom_above_a_clip_raises_its_size() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut adjustment = Clip::from_source_range(
+        ClipId(2),
+        vv_core::ClipSource::Adjustment,
+        0,
+        100,
+        0,
+        Rational::one(),
+    );
+    adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+    timeline.tracks.push(video_track(vec![adjustment]));
+    let timeline = project.timelines.insert(timeline);
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (3840, 2160));
+}
+
+#[test]
 fn shown_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
