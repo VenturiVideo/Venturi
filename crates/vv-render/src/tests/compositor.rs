@@ -2832,3 +2832,303 @@ fn the_chroma_key_spill_suppression_reaches_a_green_cast_on_another_hue() {
         [0xE0, 0xB0, 0x90, 255],
     );
 }
+
+/// One-texel columns, black and white: detail only the native resolution keeps.
+fn stripes_frame(w: u32, h: u32) -> OwnedYuvFrame {
+    OwnedYuvFrame {
+        y: (0..w * h)
+            .map(|i| if (i % w).is_multiple_of(2) { 0 } else { 255 })
+            .collect(),
+        ..solid_frame(w, h, 0, 128, 128, ColorMatrix::Bt601, true)
+    }
+}
+
+#[test]
+fn a_zoomed_adjustment_keeps_the_detail_of_a_larger_source() {
+    let compositor = Compositor::new_headless();
+    let stripes = stripes_frame(64, 64);
+    let video = |zoom: f32| {
+        Layer::new(
+            LayerContent::Video {
+                frame: stripes.as_yuv_frame(),
+                source_size: (64, 64),
+            },
+            Transform {
+                zoom: [zoom, zoom],
+                ..Transform::default()
+            },
+        )
+    };
+    let twice = Transform {
+        zoom: [2.0, 2.0],
+        ..Transform::default()
+    };
+    let output = OutputFrame::exact(16, 16);
+    let direct = compositor.render_layers(&[video(4.0)], output);
+    let nested = compositor.render_layers(
+        &[
+            video(1.0),
+            adjustment(twice, 1.0, &[]),
+            adjustment(twice, 1.0, &[]),
+        ],
+        output,
+    );
+    let (direct, nested) = (direct.as_chunks::<4>().0, nested.as_chunks::<4>().0);
+    let row = 16 * 8;
+    assert!(
+        direct[row + 7][0].abs_diff(direct[row + 8][0]) > 200,
+        "the stripes show"
+    );
+    for x in 0..16 {
+        assert_close_rgba(nested[row + x], direct[row + x]);
+    }
+}
+
+/// Folding the adjustment into the layers below must look like what it
+/// replaces: the stack flattened at the output resolution, then drawn as a
+/// plain layer with the adjustment's transform over the clear. Compared
+/// where that reference changes by at most `smooth` between neighbours,
+/// since sharp edges resample.
+fn assert_folds_like_flattened(
+    stack: &[Layer],
+    transform: Transform,
+    opacity: f32,
+    filters: &[vv_core::FilterValue],
+    tolerance: u8,
+    smooth: u8,
+) {
+    let compositor = Compositor::new_headless();
+    let output = OutputFrame::exact(64, 64);
+    let texture = |texture| LayerContent::Texture {
+        texture,
+        source_size: (64, 64),
+    };
+    let flat = compositor.render_layers_to_owned_texture_transparent(stack, output);
+    let black = vv_core::Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    let transformed = compositor.render_layers_to_owned_texture_transparent(
+        &[
+            Layer::new(LayerContent::Solid(black), Transform::default()),
+            Layer {
+                filters,
+                ..Layer::new(texture(&flat), transform)
+            },
+        ],
+        output,
+    );
+    let reference = compositor.render_layers(
+        &[
+            Layer::new(texture(&flat), Transform::default()),
+            Layer {
+                opacity,
+                ..Layer::new(texture(&transformed), Transform::default())
+            },
+        ],
+        output,
+    );
+    let mut layers: Vec<Layer> = stack.iter().map(|l| Layer { ..*l }).collect();
+    layers.push(adjustment(transform, opacity, filters));
+    let folded = compositor.render_layers(&layers, output);
+    let (reference, folded) = (reference.as_chunks::<4>().0, folded.as_chunks::<4>().0);
+    let within = |a: [u8; 4], b: [u8; 4], by: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= by);
+    let mut compared = 0;
+    for y in 1..63 {
+        for x in 1..63 {
+            let at = |dx: i32, dy: i32| reference[((y + dy) * 64 + x + dx) as usize];
+            if (-1..=1).all(|dy| (-1..=1).all(|dx| within(at(dx, dy), at(0, 0), smooth))) {
+                compared += 1;
+                let (r, f) = (at(0, 0), folded[(y * 64 + x) as usize]);
+                assert!(
+                    within(r, f, tolerance),
+                    "({x}, {y}): flattened {r:?}, folded {f:?}"
+                );
+            }
+        }
+    }
+    assert!(compared > 64 * 64 / 3, "only {compared} smooth pixels");
+}
+
+fn red_box(crop: [f32; 4]) -> Layer<'static> {
+    Layer::new(
+        LayerContent::Solid(RED),
+        Transform {
+            crop,
+            ..Transform::default()
+        },
+    )
+}
+
+const TILTED: Transform = Transform {
+    crop: [0.0; 4],
+    crop_softness: 0.0,
+    zoom: [1.5, 1.2],
+    position: [5.0, -3.0],
+    rotation: 30.0,
+    anchor: [4.0, 2.0],
+    flip: [true, false],
+    opacity: 100.0,
+};
+
+#[test]
+fn a_folded_adjustment_moves_scales_rotates_and_flips_like_the_flattened_stack() {
+    let masks = [rect_mask([-4.0, 4.0], [20.0, 12.0])];
+    assert_folds_like_flattened(
+        &[
+            Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+            Layer {
+                masks: &masks,
+                ..red_box([8.0, 8.0, 24.0, 24.0])
+            },
+            Layer {
+                blend: BlendMode::Multiply,
+                ..Layer::new(
+                    LayerContent::Solid(WHITE),
+                    Transform {
+                        crop: [30.0, 30.0, 4.0, 4.0],
+                        ..Transform::default()
+                    },
+                )
+            },
+        ],
+        TILTED,
+        1.0,
+        &[],
+        3,
+        3,
+    );
+}
+
+#[test]
+fn a_folded_adjustment_hides_what_lies_outside_the_frame() {
+    assert_folds_like_flattened(
+        &[Layer::new(
+            LayerContent::Solid(RED),
+            Transform {
+                position: [40.0, 0.0],
+                ..Transform::default()
+            },
+        )],
+        Transform {
+            zoom: [0.5, 0.5],
+            crop: [4.0, 0.0, 0.0, 6.0],
+            crop_softness: -6.0,
+            ..Transform::default()
+        },
+        1.0,
+        &[],
+        3,
+        3,
+    );
+}
+
+#[test]
+fn a_folded_adjustment_turns_the_shadows_below_with_it() {
+    let shadow = [vv_core::FilterValue {
+        radius: 0.0,
+        amount: 100.0,
+        offset: [6.0, -4.0],
+        ..vv_core::FilterValue::new(vv_core::FilterKind::DropShadow)
+    }];
+    assert_folds_like_flattened(
+        &[
+            Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+            Layer {
+                filters: &shadow,
+                ..red_box([20.0, 20.0, 20.0, 20.0])
+            },
+        ],
+        TILTED,
+        1.0,
+        &[],
+        3,
+        3,
+    );
+}
+
+#[test]
+fn a_zoomed_adjustment_blurs_and_mixes_like_the_flattened_stack() {
+    let blur = [vv_core::FilterValue {
+        radius: 3.0,
+        ..vv_core::FilterValue::new(vv_core::FilterKind::GaussianBlur)
+    }];
+    let zoom = Transform {
+        zoom: [2.0, 2.0],
+        ..Transform::default()
+    };
+    let stack = [
+        Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+        red_box([16.0, 16.0, 16.0, 16.0]),
+    ];
+    assert_folds_like_flattened(&stack, zoom, 1.0, &blur, 6, 60);
+    assert_folds_like_flattened(&stack, zoom, 0.5, BLACK_AND_WHITE, 3, 3);
+}
+
+#[test]
+fn a_folded_adjustment_shows_shadows_cast_from_outside_the_frame() {
+    let shadow = [vv_core::FilterValue {
+        radius: 0.0,
+        amount: 100.0,
+        offset: [20.0, -20.0],
+        ..vv_core::FilterValue::new(vv_core::FilterKind::DropShadow)
+    }];
+    assert_folds_like_flattened(
+        &[
+            Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+            Layer {
+                filters: &shadow,
+                ..red_box([0.0, 0.0, 52.0, 52.0])
+            },
+        ],
+        Transform {
+            zoom: [2.0, 2.0],
+            ..Transform::default()
+        },
+        1.0,
+        &[],
+        3,
+        3,
+    );
+}
+
+#[test]
+fn a_blurring_adjustment_below_a_folded_one_blurs_its_whole_frame() {
+    let blur = [vv_core::FilterValue {
+        radius: 4.0,
+        ..vv_core::FilterValue::new(vv_core::FilterKind::GaussianBlur)
+    }];
+    assert_folds_like_flattened(
+        &[
+            Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+            red_box([0.0, 0.0, 40.0, 40.0]),
+            adjustment(Transform::default(), 1.0, &blur),
+        ],
+        Transform {
+            zoom: [2.0, 2.0],
+            ..Transform::default()
+        },
+        1.0,
+        &[],
+        6,
+        60,
+    );
+}
+
+#[test]
+fn a_title_under_a_zoomed_adjustment_is_rasterized_larger() {
+    let compositor = Compositor::new_headless();
+    let output = OutputFrame::exact(160, 90);
+    let zoomed = |zoom: f32| {
+        output.through(&Transform {
+            zoom: [zoom, zoom],
+            ..Transform::default()
+        })
+    };
+    assert_eq!(compositor.title_raster_size(output), (160, 90));
+    assert_eq!(compositor.title_raster_size(zoomed(1.9)), (320, 180));
+    assert_eq!(compositor.title_raster_size(zoomed(0.5)), (160, 90));
+    assert_eq!(compositor.title_raster_size(zoomed(10.0)), (640, 360));
+}

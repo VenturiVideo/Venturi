@@ -23,7 +23,8 @@ struct TransformUniform {
     solid: vec4<f32>,
     // x: opacity of the whole layer (clip fades and clip
     // opacity). y: id of the compositing method (see `blend_shader_id`).
-    // z: opacity of an adjustment layer (`x` is then 1). w: 1 if it is one.
+    // z: opacity of an adjustment layer (`x` is then 1). w: 1 if it is one,
+    // 2 if its source is already drawn through its transform.
     extra: vec4<f32>,
     // x: 1 if U/V are interleaved in u_tex (NV12), v_tex then unused.
     planes: vec4<f32>,
@@ -35,6 +36,9 @@ struct TransformUniform {
     filter_params: array<vec4<f32>, 2>,
     // Further parameters of each slot (see `filter_extra` in compositor.rs).
     filter_extra: array<vec4<f32>, 8>,
+    // Rows of the affine map from the output uv to the frame the layer is
+    // drawn in (`View` in compositor.rs), offset in z.
+    view: array<vec4<f32>, 2>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -233,7 +237,11 @@ fn layer_point(in: VertexOutput) -> vec2<f32> {
     let angle = transform.fit_rot.z;
     let aspect = max(transform.color.z, 0.0001);
 
-    var q = in.uv - vec2<f32>(0.5, 0.5) - position - anchor;
+    let uv = vec2<f32>(
+        dot(transform.view[0].xy, in.uv) + transform.view[0].z,
+        dot(transform.view[1].xy, in.uv) + transform.view[1].z,
+    );
+    var q = uv - vec2<f32>(0.5, 0.5) - position - anchor;
     // The rotation must be done in an isotropic space, otherwise a non-square
     // frame would turn it into a shear.
     q = vec2<f32>(q.x * aspect, q.y);
@@ -390,7 +398,8 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         // The frame was composed in alpha-over onto a transparent
         // background: the color is already multiplied by the alpha, and
         // the alpha-over of this pass would multiply it again.
-        let texel = textureSample(y_tex, input_sampler, source_uv);
+        let texel_uv = select(source_uv, in.uv, transform.extra.w > 1.5);
+        let texel = textureSample(y_tex, input_sampler, texel_uv);
         rgb = clamp(texel.rgb / max(texel.a, 1.0 / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
         out_alpha = alpha * texel.a;
     } else {
