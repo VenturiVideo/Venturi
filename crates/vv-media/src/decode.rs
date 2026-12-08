@@ -381,6 +381,30 @@ impl Decoder {
         if let Some(frame) = self.still_image.clone() {
             return Ok(Some((idx, frame)));
         }
+        match self.keyframe_raw(idx)? {
+            Some((key_idx, mut raw)) => Ok(Some((key_idx, self.convert(&mut raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `keyframe_before`, on the GPU with `set_keep_on_gpu`.
+    pub fn keyframe_before_any(
+        &mut self,
+        idx: FrameIdx,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
+        if let Some(frame) = self.still_image.clone() {
+            return Ok(Some((idx, DecodedFrame::Cpu(frame))));
+        }
+        match self.keyframe_raw(idx)? {
+            Some((key_idx, mut raw)) => Ok(Some((key_idx, self.convert_any(&mut raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    fn keyframe_raw(
+        &mut self,
+        idx: FrameIdx,
+    ) -> Result<Option<(FrameIdx, ffmpeg::frame::Video)>, crate::MediaError> {
         self.skip_before = None;
         self.set_skip_nonref(false);
         self.pending = None;
@@ -423,8 +447,7 @@ impl Decoder {
             if received.is_err() {
                 return Ok(None);
             }
-            let (key_idx, mut raw) = self.raw_frame(decoded);
-            return Ok(Some((key_idx, self.convert(&mut raw)?)));
+            return Ok(Some(self.raw_frame(decoded)));
         }
         Ok(None)
     }
@@ -442,6 +465,21 @@ impl Decoder {
             return Ok(None);
         };
         let converted = self.convert(&mut raw);
+        self.pending = Some((idx, raw));
+        Ok(Some((idx, converted?)))
+    }
+
+    /// Like `landing_frame`, on the GPU with `set_keep_on_gpu`.
+    pub fn landing_any_frame(
+        &mut self,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
+        if let Some(frame) = self.still_image.clone() {
+            return Ok(Some((self.synthetic_idx, DecodedFrame::Cpu(frame))));
+        }
+        let Some((idx, mut raw)) = self.pending.take() else {
+            return Ok(None);
+        };
+        let converted = self.convert_any(&mut raw);
         self.pending = Some((idx, raw));
         Ok(Some((idx, converted?)))
     }
@@ -513,8 +551,8 @@ impl Decoder {
     }
 
     /// 8-bit Vulkan frames come out of `next_any_frame` as they are,
-    /// without the download to system memory. Not with `set_max_size`:
-    /// scaling them takes the CPU.
+    /// without the download to system memory, at full size: `HwFrame::target`
+    /// carries `set_max_size`.
     pub fn set_keep_on_gpu(&mut self, keep: bool) {
         self.keep_on_gpu = keep;
     }
@@ -734,11 +772,11 @@ impl Decoder {
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
     ) -> Result<DecodedFrame, crate::MediaError> {
-        if self.keep_on_gpu && self.max_size.is_none() && crate::hw::is_single_nv12_vulkan(decoded)
-        {
+        if self.keep_on_gpu && crate::hw::is_single_nv12_vulkan(decoded) {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
-            let frame = crate::hw::HwFrame::new(decoded, matrix, full_range);
+            let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
+            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range);
             return Ok(DecodedFrame::Gpu(Arc::new(frame)));
         }
         Ok(DecodedFrame::Cpu(self.convert(decoded)?))

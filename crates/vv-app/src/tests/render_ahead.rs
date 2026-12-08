@@ -3141,6 +3141,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3220,6 +3221,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3322,6 +3324,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3513,6 +3516,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         jumps: 0,
         window: &window,
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3572,6 +3576,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         jumps: 0,
         window: std::slice::from_ref(&segment),
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -4219,6 +4224,7 @@ fn fill_paced(
         0.0,
         target,
         pacing,
+        None,
     )
 }
 
@@ -4561,6 +4567,7 @@ fn paused_context<'a>(
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: true,
         pacing,
         decide_by: None,
@@ -4840,4 +4847,223 @@ fn decode_sizes_divide_the_shown_size_and_leave_a_native_one_alone() {
         shown: HashMap::from([(media, (3840, 2160))]),
     };
     assert_eq!(native.max_size(media, &item), None);
+}
+
+/// 1x playback as the viewer does it, on a real file: each 60 Hz refresh
+/// sets the target, builds the layers and composes them. Prints the share
+/// of refreshes with the frame at the playhead and the UI-thread cost.
+/// `VV_BENCH_CLIP=<path> VV_BENCH_HW=off|nvdec|vulkan cargo test --release -p vv-app bench_playback -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual measurement, not a correctness assertion"]
+fn bench_playback() {
+    let Ok(path) = std::env::var("VV_BENCH_CLIP") else {
+        return;
+    };
+    let mode = std::env::var("VV_BENCH_HW").unwrap_or_else(|_| "auto".into());
+    crate::hw_decode::apply(crate::hw_decode::HwDecodeMode::from_id(&mode).unwrap());
+    let secs: f64 = std::env::var("VV_BENCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(15.0);
+    let path = std::path::PathBuf::from(path);
+    let meta = vv_media::probe(&path).unwrap();
+    let mut project = Project::default();
+    let media = project.media_pool.insert(MediaItem {
+        content_hash: vv_media::content_fingerprint(&path).unwrap(),
+        path,
+        meta: meta.clone(),
+        compound: None,
+        folder: None,
+    });
+    let mut timeline = timeline_with(vec![Track {
+        kind: TrackKind::Video,
+        clips: vec![media_clip(1, media, 0, meta.duration_frames)],
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }]);
+    timeline.fps = meta.fps;
+    timeline.resolution = (meta.width, meta.height);
+    let fps = meta.fps.as_f64();
+    let timeline_id = project.timelines.insert(timeline.clone());
+    let budget = crate::DEFAULT_CACHE_BUDGET_BYTES;
+    let frame_bytes = vv_media::yuv420_frame_bytes(meta.width, meta.height) as f64;
+    let affordable_secs = budget as f64 * 0.85 / (frame_bytes * fps);
+    let scale = (affordable_secs / (DEFAULT_LOOKAHEAD_SECS + DEFAULT_BEHIND_SECS)).min(1.0);
+    // As the app: the compositor on the device the Vulkan decoder shares.
+    let zero_copy =
+        std::env::var_os("VV_BENCH_ZERO_COPY").and_then(|_| crate::export::open_zero_copy(None));
+    let compositor = match &zero_copy {
+        Some(z) => vv_render::Compositor::new(
+            &z.adapter,
+            Arc::new(z.device.clone()),
+            Arc::new(z.queue.clone()),
+            Default::default(),
+        ),
+        None => vv_render::Compositor::new_headless(),
+    };
+    let zero_copy = zero_copy.map(|z| ZeroCopy {
+        at_full_size: z.adapter.get_info().device_type
+            != vv_render::wgpu::DeviceType::IntegratedGpu,
+        importer: Arc::new(z.importer),
+        decoder: z.decoder,
+        enabled: Arc::new(true.into()),
+    });
+    let exclusion = zero_copy
+        .as_ref()
+        .and_then(|z| z.importer.decode_exclusion.clone());
+    let mode = format!(
+        "{mode}{}",
+        if zero_copy.is_some() {
+            " zero-copy"
+        } else {
+            ""
+        }
+    );
+    let mut render_ahead = RenderAhead::spawn_zero_copy(
+        project.clone(),
+        timeline_id,
+        budget,
+        None,
+        DEFAULT_LOOKAHEAD_SECS * scale,
+        DEFAULT_BEHIND_SECS * scale,
+        zero_copy,
+    );
+    let clip = timeline.tracks[0].clips[0].clone();
+    let divisor: u32 = std::env::var("VV_BENCH_DIVISOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let output = vv_render::OutputFrame::exact(meta.width, meta.height).reduced(divisor);
+    render_ahead.set_preview_divisor(divisor);
+
+    render_ahead.jump_to(0);
+    std::thread::sleep(Duration::from_secs(2));
+    let t0 = std::time::Instant::now();
+    let (mut shown, mut refreshes, mut miss_run, mut longest_miss) = (0, 0, 0, 0);
+    let (mut ui, mut layers_ms, mut render_ms) = (Vec::new(), 0.0, 0.0);
+    while t0.elapsed().as_secs_f64() < secs {
+        let tick = refreshes as f64 / fps;
+        if let Some(wait) = Duration::from_secs_f64(tick).checked_sub(t0.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let playhead = (t0.elapsed().as_secs_f64() * fps) as FrameIdx;
+        render_ahead.set_target(playhead);
+        let start = std::time::Instant::now();
+        let mut provider =
+            vv_session::frame_provider::GpuCompounds::new(&mut render_ahead, &compositor)
+                .with_preview_divisor(divisor);
+        let layers = vv_session::frame_provider::track_layers_at(
+            &project,
+            &timeline,
+            0,
+            &clip,
+            playhead,
+            timeline.resolution,
+            &mut provider,
+        )
+        .unwrap();
+        let hit = !layers.is_empty();
+        let layers = vv_session::frame_provider::stack_layers(
+            [(None, layers)],
+            &mut provider,
+            timeline.resolution,
+        );
+        let render: Vec<vv_render::Layer> = layers
+            .iter()
+            .map(vv_session::frame_provider::OwnedLayer::as_render)
+            .collect();
+        let built = std::time::Instant::now();
+        let guard = exclusion.as_ref().map(|l| l.lock().unwrap());
+        let texture = compositor.render_layers_to_texture(&render, output);
+        drop(guard);
+        let rendered = std::time::Instant::now();
+        compositor.read_rgba_texture(&texture, 1, 1);
+        layers_ms += (built - start).as_secs_f64() * 1000.0;
+        render_ms += (rendered - built).as_secs_f64() * 1000.0;
+        ui.push(start.elapsed().as_secs_f64() * 1000.0);
+        refreshes += 1;
+        if hit {
+            shown += 1;
+            miss_run = 0;
+        } else {
+            if miss_run == 0 {
+                eprintln!("miss from refresh {refreshes} (playhead {playhead})");
+            }
+            miss_run += 1;
+            longest_miss = longest_miss.max(miss_run);
+        }
+    }
+    ui.sort_by(f64::total_cmp);
+    let late = ((t0.elapsed().as_secs_f64() * fps) as usize).saturating_sub(refreshes);
+    eprintln!(
+        "RESULT {mode} /{divisor} {}x{}@{fps:.0}: layers {:.1} ms, render call {:.1} ms, shown {shown}/{refreshes}, longest miss {longest_miss}, refreshes dropped {late}, UI ms mean {:.1} p50 {:.1} p95 {:.1} max {:.1}",
+        meta.width,
+        meta.height,
+        layers_ms / ui.len() as f64,
+        render_ms / ui.len() as f64,
+        ui.iter().sum::<f64>() / ui.len() as f64,
+        ui[ui.len() / 2],
+        ui[ui.len() * 95 / 100],
+        ui[ui.len() - 1],
+    );
+}
+
+/// GPU cost of uploading one 4K NV12/I420 frame as the viewer does (three
+/// plane textures), alone.
+#[test]
+#[ignore = "manual measurement"]
+fn bench_upload_4k() {
+    let compositor = vv_render::Compositor::new_headless();
+    let device = compositor.device();
+    let queue = compositor.queue();
+    let (w, h) = (3840u32, 2160u32);
+    let planes = [(w, h), (w / 2, h / 2), (w / 2, h / 2)].map(|(w, h)| {
+        let t = device.create_texture(&eframe::wgpu::TextureDescriptor {
+            label: None,
+            size: eframe::wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format: eframe::wgpu::TextureFormat::R8Unorm,
+            usage: eframe::wgpu::TextureUsages::COPY_DST
+                | eframe::wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        (t, vec![7u8; (w * h) as usize])
+    });
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let t = std::time::Instant::now();
+        for (texture, bytes) in &planes {
+            let size = texture.size();
+            queue.write_texture(
+                texture.as_image_copy(),
+                bytes,
+                eframe::wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width),
+                    rows_per_image: Some(size.height),
+                },
+                size,
+            );
+        }
+        queue.submit([]);
+        device
+            .poll(eframe::wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "RESULT upload 4K I420: p50 {:.1} ms p95 {:.1} ms",
+        times[30], times[57]
+    );
 }

@@ -332,25 +332,24 @@ fn import(
     })
 }
 
-/// The compositor on a device the Vulkan decoder of `hw` shares, and `hw`
-/// with that decoder pointed at it. `None` to export as before.
-fn zero_copy_setup(
-    hw: &[vv_media::HwDevice],
-    precision: vv_core::ProcessingPrecision,
-) -> Option<(
-    vv_render::Compositor,
-    FrameImporter,
-    Vec<vv_media::HwDevice>,
-)> {
-    let position = hw
-        .iter()
-        .position(|d| matches!(d, vv_media::HwDevice::Vulkan(_)))?;
-    let vv_media::HwDevice::Vulkan(adapter_name) = &hw[position] else {
-        unreachable!()
-    };
-    let video = vv_render::video_interop::open(adapter_name.as_deref())?;
+/// A wgpu device FFmpeg's Vulkan decoders share, with what imports their
+/// frames and the decoder to open them with.
+pub struct ZeroCopyDevice {
+    pub instance: vv_render::wgpu::Instance,
+    pub adapter: vv_render::wgpu::Adapter,
+    pub device: vv_render::wgpu::Device,
+    pub queue: vv_render::wgpu::Queue,
+    pub importer: FrameImporter,
+    /// `HwDevice::VulkanShared` on `device`.
+    pub decoder: vv_media::HwDevice,
+}
+
+/// `None`, saying why on stderr, where the adapter has no Vulkan video decode.
+pub fn open_zero_copy(adapter_name: Option<&str>) -> Option<ZeroCopyDevice> {
+    let video = vv_render::video_interop::open(adapter_name)?;
     let importer = FrameImporter::new(&video);
     let vv_render::video_interop::VideoDevice {
+        instance,
         adapter,
         device,
         queue,
@@ -379,21 +378,86 @@ fn zero_copy_setup(
         },
         keepalive: Box::new(handles.features),
     };
-    // SAFETY: handles of `device`, which the compositor keeps alive past
-    // the decoders (see `export_timeline`); vv-render submits to its queue
-    // under the same lock as FFmpeg.
-    let shared = match unsafe { vv_media::wrap_vulkan_device(external) } {
-        Ok(shared) => shared,
+    // SAFETY: handles of `device`, which whoever composes on it keeps alive
+    // past the decoders; vv-render submits to its queue under the same lock
+    // as FFmpeg.
+    let decoder = match unsafe { vv_media::wrap_vulkan_device(external) } {
+        Ok(decoder) => decoder,
         Err(e) => {
             eprintln!("zero-copy decode unavailable: {e}");
             return None;
         }
     };
-    let compositor =
-        vv_render::Compositor::new(&adapter, Arc::new(device), Arc::new(queue), precision);
+    Some(ZeroCopyDevice {
+        instance,
+        adapter,
+        device,
+        queue,
+        importer,
+        decoder,
+    })
+}
+
+/// The compositor on a device the Vulkan decoder of `hw` shares, and `hw`
+/// with that decoder pointed at it. `None` to export as before.
+fn zero_copy_setup(
+    hw: &[vv_media::HwDevice],
+    precision: vv_core::ProcessingPrecision,
+) -> Option<(
+    vv_render::Compositor,
+    FrameImporter,
+    Vec<vv_media::HwDevice>,
+)> {
+    let position = hw
+        .iter()
+        .position(|d| matches!(d, vv_media::HwDevice::Vulkan(_)))?;
+    let vv_media::HwDevice::Vulkan(adapter_name) = &hw[position] else {
+        unreachable!()
+    };
+    let zero_copy = open_zero_copy(adapter_name.as_deref())?;
+    let compositor = vv_render::Compositor::new(
+        &zero_copy.adapter,
+        Arc::new(zero_copy.device),
+        Arc::new(zero_copy.queue),
+        precision,
+    );
     let mut hw = hw.to_vec();
-    hw[position] = shared;
-    Some((compositor, importer, hw))
+    hw[position] = zero_copy.decoder;
+    Some((compositor, zero_copy.importer, hw))
+}
+
+/// A frame of `importer`'s device scaled to `HwFrame::target` (see
+/// `FrameImporter::import_now`): for decoders whose device others submit
+/// to meanwhile.
+pub fn import_now(
+    importer: &FrameImporter,
+    frame: &Arc<vv_media::HwFrame>,
+) -> Result<vv_render::GpuYuvFrame, ExportError> {
+    let mut lock = frame
+        .lock_vulkan()
+        .ok_or_else(|| ExportError::failed("decoded frame is not a single Vulkan image"))?;
+    let state = lock.state();
+    let image = vv_render::video_interop::ExternalImage {
+        image: state.image,
+        layout: state.layout,
+        set_access: state.set_access,
+        queue_family: state.queue_family,
+        semaphore: state.semaphore,
+        semaphore_value: state.semaphore_value,
+    };
+    // SAFETY: an 8-bit NV12 image of the importer's device, locked with its
+    // state; the frame stays referenced until the copy is done.
+    unsafe {
+        importer.import_now(
+            image,
+            (frame.width, frame.height),
+            frame.target,
+            frame.matrix,
+            frame.full_range,
+            Box::new(frame.clone()),
+        )
+    }
+    .map_err(|e| ExportError::failed(format!("zero-copy import: {e}")))
 }
 
 /// Decoders kept open from one frame to the next, reopened only when the
