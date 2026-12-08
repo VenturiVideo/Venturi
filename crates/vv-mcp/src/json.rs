@@ -262,6 +262,9 @@ pub(crate) fn clip_detail_json(
     clip: &Clip,
 ) -> Value {
     let mut value = clip_json(project, timeline, track_index, clip);
-    value["effects"] = serde_json::to_value(&clip.effects).unwrap_or(Value::Null);
+    // Through text: `to_value` widens f32 to f64, turning 0.4 into 0.4000000059604645.
+    value["effects"] = serde_json::to_string(&clip.effects)
+        .and_then(|text| serde_json::from_str(&text))
+        .unwrap_or(Value::Null);
     value
 }

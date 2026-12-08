@@ -44,7 +44,7 @@ async fn tools_are_listed_with_schemas_and_errors_are_tool_errors() {
         .await
         .unwrap();
     assert_eq!(project.is_error, Some(false));
-    assert!(text(&project).contains("\"timelines\": []"));
+    assert!(text(&project).contains("\"timelines\":[]"));
 
     let failed = client
         .call_tool(

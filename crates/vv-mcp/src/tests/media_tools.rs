@@ -344,3 +344,9 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
         "empty range 10..10"
     );
 }
+
+#[test]
+fn confidence_is_rounded_without_f32_noise() {
+    assert_eq!(round_confidence(0.99).to_string(), "0.99");
+    assert_eq!(round_confidence(0.123).to_string(), "0.12");
+}

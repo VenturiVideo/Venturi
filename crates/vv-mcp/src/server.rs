@@ -53,7 +53,7 @@ impl VenturiServer {
             .unwrap_or_else(|_| Err(ToolError("Venturi stopped before answering".into())));
         Ok(match result {
             Ok(output) => {
-                let text = serde_json::to_string_pretty(&output.value)
+                let text = serde_json::to_string(&output.value)
                     .unwrap_or_else(|e| format!("unserializable result: {e}"));
                 let mut content = vec![ContentBlock::text(text)];
                 if let Some(png) = output.image_png {
