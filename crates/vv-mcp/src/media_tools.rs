@@ -115,6 +115,10 @@ fn round_db(value: f32) -> f64 {
     (value as f64 * 10.0).round() / 10.0
 }
 
+fn round_confidence(value: f32) -> f64 {
+    (value as f64 * 100.0).round() / 100.0
+}
+
 fn levels_output(
     levels: Vec<Level>,
     fps: vv_core::Rational,
@@ -237,7 +241,7 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
                     "s": (w.start * rate).floor() as i64,
                     "e": (w.end * rate).ceil() as i64,
                     "w": w.text,
-                    "c": (w.confidence * 100.0).round() / 100.0,
+                    "c": round_confidence(w.confidence),
                 })
             })
             .collect();

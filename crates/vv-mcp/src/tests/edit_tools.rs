@@ -380,7 +380,7 @@ fn set_clip_properties_checks_ranges_and_applies_everything() {
     let before = session.history.position();
     ok(
         &mut session,
-        ToolCall::SetClipProperties(props(Some(40.0), Some(10))),
+        ToolCall::SetClipProperties(props(Some(33.3), Some(10))),
     );
     assert_eq!(session.history.position(), before + 1);
     let detail = ok(
@@ -394,6 +394,8 @@ fn set_clip_properties_checks_ranges_and_applies_everything() {
     assert_eq!(detail["fade_in"], 10);
     assert_eq!(detail["effects"]["color"]["default"]["b"], 1.0);
     assert_eq!(detail["effects"]["matte"], "Luma");
+    let opacity = &detail["effects"]["transform"]["params"][12]["default"];
+    assert_eq!(opacity.to_string(), "33.3");
 }
 
 #[test]
