@@ -808,12 +808,16 @@ impl VenturiApp {
             lookahead_secs,
             behind_secs,
         );
-        render_ahead.set_preview_divisor(self.settings.preview_resolution.divisor());
+        render_ahead.set_preview_divisor(self.preview_divisor());
         (render_ahead, preview_media)
     }
 
+    fn preview_divisor(&self) -> u32 {
+        self.settings.preview_resolution.divisor(self.viewer_scale)
+    }
+
     pub(crate) fn apply_preview_resolution(&self) {
-        let divisor = self.settings.preview_resolution.divisor();
+        let divisor = self.preview_divisor();
         for render_ahead in self.render_aheads() {
             render_ahead.set_preview_divisor(divisor);
         }
@@ -1807,7 +1811,7 @@ impl VenturiApp {
         if depth >= vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
-        let divisor = self.settings.preview_resolution.divisor().max(1);
+        let divisor = self.preview_divisor().max(1);
         let mut bytes = 0;
         for (_, clip) in timeline.visible_video_clips() {
             let vv_core::ClipSource::Media(media_id) = clip.source else {
@@ -1965,7 +1969,7 @@ impl VenturiApp {
                 let timeline_size = timeline_size.unwrap_or(size);
                 let (out_w, out_h) = vv_render::fit_output_size(size, timeline_size);
                 vv_render::OutputFrame::scaled(out_w, out_h, timeline_size)
-                    .reduced(self.settings.preview_resolution.divisor())
+                    .reduced(self.preview_divisor())
             }
             None => {
                 let (w, h) = timeline_size.unwrap_or((16, 9));
@@ -2158,6 +2162,7 @@ impl VenturiApp {
             .render_ahead
             .as_ref()
             .is_some_and(|r| !r.is_caught_up() || r.is_standing_in());
+        let preview_divisor = self.preview_divisor();
         let render_ahead = self.render_ahead.as_mut()?;
         // Left over by another composition: the caller reads it for this one.
         render_ahead.take_served_keyframe();
@@ -2181,7 +2186,7 @@ impl VenturiApp {
                 _ => 1,
             };
             let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-                .with_preview_divisor(self.settings.preview_resolution.divisor());
+                .with_preview_divisor(preview_divisor);
             let track_layers = frame_provider::track_layers_at(
                 &self.session.project,
                 timeline,
@@ -2210,7 +2215,7 @@ impl VenturiApp {
             groups.push((clip.effects.matte, track_layers));
         }
         let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-            .with_preview_divisor(self.settings.preview_resolution.divisor());
+            .with_preview_divisor(preview_divisor);
         Some(frame_provider::stack_layers(
             groups,
             &mut provider,
@@ -4977,7 +4982,11 @@ impl VenturiApp {
                         self.viewer_geometry = Some((area, tex_size));
                         let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
                         if scale != self.viewer_scale {
+                            let divisor = self.preview_divisor();
                             self.viewer_scale = scale;
+                            if self.preview_divisor() != divisor {
+                                self.apply_preview_resolution();
+                            }
                             ui.ctx().request_repaint();
                         }
                         viewer_area = Some(area);

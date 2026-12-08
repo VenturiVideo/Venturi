@@ -690,18 +690,21 @@ pub struct Settings {
 /// resolution. Export always composes at full resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewResolution {
+    /// As many pixels as the viewer shows, at most the timeline's.
     #[default]
+    Auto,
     Full,
     Half,
     Quarter,
 }
 
 impl PreviewResolution {
-    pub const ALL: [PreviewResolution; 3] = [Self::Full, Self::Half, Self::Quarter];
+    pub const ALL: [PreviewResolution; 4] = [Self::Auto, Self::Full, Self::Half, Self::Quarter];
 
     /// Key in the settings file: must never be changed.
     pub fn id(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Full => "full",
             Self::Half => "half",
             Self::Quarter => "quarter",
@@ -712,9 +715,12 @@ impl PreviewResolution {
         Self::ALL.into_iter().find(|r| r.id() == id)
     }
 
-    pub fn divisor(self) -> u32 {
+    /// `viewer_scale`: screen pixels per timeline pixel in the viewer.
+    pub fn divisor(self, viewer_scale: f64) -> u32 {
         match self {
-            Self::Full => 1,
+            // Rounded down: never fewer pixels than the screen shows.
+            Self::Auto if viewer_scale > 0.0 => ((1.0 / viewer_scale).floor() as u32).clamp(1, 4),
+            Self::Auto | Self::Full => 1,
             Self::Half => 2,
             Self::Quarter => 4,
         }

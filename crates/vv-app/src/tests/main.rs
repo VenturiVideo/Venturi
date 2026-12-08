@@ -5441,6 +5441,20 @@ fn window_frame_bytes_follows_the_preview_resolution() {
 }
 
 #[test]
+fn auto_preview_resolution_follows_the_viewer_scale() {
+    let mut app = VenturiApp::default();
+    let media = hd_media(&mut app, 1, (1920, 1080));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Auto;
+    app.viewer_scale = 0.4;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(960, 540)
+    );
+}
+
+#[test]
 fn a_text_edit_leaves_the_animated_text_of_other_titles_to_keyframes() {
     let before = vv_core::TitleParams::default();
     let after = vv_core::TitleParams {
