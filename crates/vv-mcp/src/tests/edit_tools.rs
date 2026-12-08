@@ -28,8 +28,9 @@ fn solid(session: &mut Session, timeline: &str, at: i64, duration: i64) -> Strin
 fn tracks(session: &mut Session, timeline: &str) -> Value {
     ok(
         session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.into(),
+            tracks: None,
         }),
     )["tracks"]
         .clone()
@@ -467,8 +468,9 @@ fn links_and_markers() {
     );
     let markers = ok(
         &mut session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.clone(),
+            tracks: None,
         }),
     )["markers"]
         .clone();
@@ -484,8 +486,9 @@ fn unknown_ids_are_reported() {
         clip_id: "99".into(),
     });
     assert_eq!(error(&mut session, call), "no clip \"99\" in this timeline");
-    let call = ToolCall::GetTimeline(TimelineArgs {
+    let call = ToolCall::GetTimeline(GetTimelineArgs {
         timeline_id: "7".into(),
+        tracks: None,
     });
     assert_eq!(error(&mut session, call), "unknown timeline id \"7\"");
     assert!(matches!(
@@ -602,8 +605,9 @@ fn edits_are_refused_when_the_timeline_changed_since_the_agent_read_it() {
     let clip = solid(&mut session, &timeline, 0, 50);
     let read = ok(
         &mut session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.clone(),
+            tracks: None,
         }),
     )["revision"]
         .as_str()
@@ -856,4 +860,28 @@ fn masks_are_set_reported_and_validated() {
         clip_effects(&mut session, &timeline, &clip)["masks"],
         json!([])
     );
+}
+
+#[test]
+fn get_timeline_lists_only_what_differs_from_a_fresh_clip() {
+    let mut session = Session::default();
+    let timeline = with_timeline(&mut session);
+    let clip = solid(&mut session, &timeline, 0, 50);
+    let get = |only: Option<Vec<&str>>| {
+        ToolCall::GetTimeline(GetTimelineArgs {
+            timeline_id: timeline.clone(),
+            tracks: only.map(|names| names.into_iter().map(Into::into).collect()),
+        })
+    };
+    let video = &ok(&mut session, get(Some(vec!["v1"])))["tracks"];
+    assert_eq!(video.as_array().unwrap().len(), 1);
+    assert_eq!(
+        video[0],
+        json!({
+            "name": "V1",
+            "kind": "video",
+            "clips": [{"id": clip, "start": 0, "end": 50, "type": "solid_color"}],
+        })
+    );
+    assert!(error(&mut session, get(Some(vec!["A7"]))).starts_with("no track \"A7\""));
 }

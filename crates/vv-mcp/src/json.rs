@@ -149,8 +149,13 @@ pub(crate) fn track_name(project: &Project, timeline: TimelineId, track_index: u
     format!("{prefix}{}", timeline.track_number(track_index))
 }
 
-/// Tracks top to bottom as the agent addresses them, with their clips.
-pub(crate) fn timeline_detail_json(session: &Session, id: TimelineId) -> Value {
+/// Tracks top to bottom as the agent addresses them, with their clips;
+/// only the tracks in `only` when given.
+pub(crate) fn timeline_detail_json(
+    session: &Session,
+    id: TimelineId,
+    only: Option<&[usize]>,
+) -> Value {
     let project = &session.project;
     let timeline = &project.timelines[id];
     let mut value = timeline_json(session, id);
@@ -158,21 +163,36 @@ pub(crate) fn timeline_detail_json(session: &Session, id: TimelineId) -> Value {
         .tracks
         .iter()
         .enumerate()
+        .filter(|(index, _)| only.is_none_or(|only| only.contains(index)))
         .map(|(index, track)| {
-            json!({
+            let clips: Vec<_> = track
+                .clips
+                .iter()
+                .map(|clip| {
+                    let mut clip = clip_json(project, id, index, clip);
+                    clip.as_object_mut().map(|c| c.remove("track"));
+                    clip
+                })
+                .collect();
+            let mut value = json!({
                 "name": track_name(project, id, index),
                 "kind": match track.kind { TrackKind::Video => "video", TrackKind::Audio => "audio" },
-                "muted": track.muted,
-                "solo": track.solo,
-                "locked": track.locked,
-                "clips": track.clips.iter().map(|clip| clip_json(project, id, index, clip)).collect::<Vec<_>>(),
-            })
+                "clips": clips,
+            });
+            for (flag, on) in [("muted", track.muted), ("solo", track.solo), ("locked", track.locked)] {
+                if on {
+                    value[flag] = json!(true);
+                }
+            }
+            value
         })
         .collect();
     value["markers"] = timeline.markers.iter().map(marker_json).collect();
     value
 }
 
+/// A clip with only what differs from a fresh one: `get_timeline` lists
+/// hundreds of them.
 pub(crate) fn clip_json(
     project: &Project,
     timeline: TimelineId,
@@ -184,35 +204,47 @@ pub(crate) fn clip_json(
         "track": track_name(project, timeline, track_index),
         "start": clip.timeline_start,
         "end": clip.timeline_end(),
-        "length": clip.timeline_len,
-        "link_group": clip.linked_group.map(|g| g.0.to_string()),
-        "disabled": clip.disabled,
-        "fade_in": clip.fade_in,
-        "fade_out": clip.fade_out,
-        "clip_color": clip.display_color.map(color_name),
-        "effects": effect_names(clip),
     });
-    value["source"] = match &clip.source {
+    match &clip.source {
         ClipSource::Media(media_id) => {
-            let name = project
-                .media_pool
-                .get(*media_id)
-                .map(|item| vv_session::file_label(&item.path));
-            json!({ "type": "media", "media_id": key_to_string(*media_id), "name": name })
+            value["media"] = json!(key_to_string(*media_id));
+            value["source_in"] = json!(clip.source_in());
+            value["source_out"] = json!(clip.source_out());
+            let audio = project.timelines[timeline].tracks[track_index].kind == TrackKind::Audio;
+            if audio && clip.audio_stream_index != 0 {
+                value["audio_stream"] = json!(clip.audio_stream_index);
+            }
         }
-        ClipSource::SolidColor => json!({ "type": "solid_color" }),
-        ClipSource::Text => json!({
-            "type": "title",
-            "text": clip.effects.title.as_ref().map(|t| t.content.value_at(clip.source_in())),
-        }),
-        ClipSource::Adjustment => json!({ "type": "adjustment" }),
-    };
-    if let ClipSource::Media(_) = clip.source {
-        value["source_in"] = json!(clip.source_in());
-        value["source_out"] = json!(clip.source_out());
-        if project.timelines[timeline].tracks[track_index].kind == TrackKind::Audio {
-            value["audio_stream"] = json!(clip.audio_stream_index);
+        ClipSource::SolidColor => value["type"] = json!("solid_color"),
+        ClipSource::Text => {
+            value["type"] = json!("title");
+            value["text"] = json!(
+                clip.effects
+                    .title
+                    .as_ref()
+                    .map(|t| t.content.value_at(clip.source_in()))
+            );
         }
+        ClipSource::Adjustment => value["type"] = json!("adjustment"),
+    }
+    if let Some(group) = clip.linked_group {
+        value["link_group"] = json!(group.0.to_string());
+    }
+    if clip.disabled {
+        value["disabled"] = json!(true);
+    }
+    if clip.fade_in != 0 {
+        value["fade_in"] = json!(clip.fade_in);
+    }
+    if clip.fade_out != 0 {
+        value["fade_out"] = json!(clip.fade_out);
+    }
+    if let Some(color) = clip.display_color {
+        value["clip_color"] = json!(color_name(color));
+    }
+    let effects = effect_names(clip);
+    if !effects.is_empty() {
+        value["effects"] = json!(effects);
     }
     if clip.speed() != Rational::one() {
         value["speed"] = json!(clip.speed().as_f64());

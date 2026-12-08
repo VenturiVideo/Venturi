@@ -6,14 +6,11 @@ use std::rc::Rc;
 
 use super::*;
 use crate::settings::TranscriptProgress;
-use vv_core::{Clip, Timeline};
-use vv_session::transcript::{self, Cache, Language, Progress, TimelineWord, Token};
+use vv_core::Timeline;
+use vv_session::transcript::{
+    self, Cache, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
+};
 
-/// `(content_hash, audio stream)`.
-type StreamKey = (u64, usize);
-
-/// Less than this left to transcribe of a clip is rounding, not speech.
-const MIN_MISSING_SECS: f64 = 0.05;
 /// A pause this long sits on a line of its own.
 const PARAGRAPH_SECS: f64 = 1.5;
 const LOW_CONFIDENCE: f32 = 0.6;
@@ -105,12 +102,6 @@ struct HeaderAction {
 }
 
 /// What a stream needs transcribed: the media ranges its clips play.
-struct Need {
-    key: StreamKey,
-    path: PathBuf,
-    ranges: Vec<Range<f64>>,
-}
-
 #[derive(Default)]
 pub(crate) struct TranscriptPanel {
     track: Option<usize>,
@@ -156,16 +147,6 @@ fn audio_tracks(tl: &Timeline) -> Vec<usize> {
         .collect()
 }
 
-fn media_clips(tl: &Timeline, track: usize) -> impl Iterator<Item = (&Clip, MediaId)> {
-    tl.tracks[track]
-        .clips
-        .iter()
-        .filter_map(|c| match c.source {
-            vv_core::ClipSource::Media(media) => Some((c, media)),
-            _ => None,
-        })
-}
-
 impl TranscriptPanel {
     pub(crate) fn job_language(&self) -> Option<&'static str> {
         self.job.as_ref().map(|job| job.language.code)
@@ -189,65 +170,22 @@ impl VenturiApp {
         let tracks = audio_tracks(tl);
         let panel = &mut self.transcript_panel;
         if !panel.track.is_some_and(|t| tracks.contains(&t)) {
-            panel.track = tracks
-                .iter()
-                .copied()
-                .find(|&t| media_clips(tl, t).next().is_some())
-                .or(tracks.first().copied());
+            panel.track = transcript::spoken_track(tl);
         }
         panel.track
     }
 
     fn transcript_needs(&self, timeline_id: TimelineId, track: usize) -> Vec<Need> {
         let project = &self.session.project;
-        let tl = &project.timelines[timeline_id];
-        let fps = tl.fps.as_f64();
-        let mut needs: Vec<Need> = Vec::new();
-        for (clip, media) in media_clips(tl, track) {
-            let Some(item) = project.media_pool.get(media) else {
-                continue;
-            };
-            if item.compound.is_some() || clip.freeze.is_some() {
-                continue;
-            }
-            let key = (item.content_hash, clip.audio_stream_index);
-            let range = clip.media_secs_at(clip.timeline_start, fps)
-                ..clip.media_secs_at(clip.timeline_end(), fps);
-            match needs.iter_mut().find(|n| n.key == key) {
-                Some(need) => need.ranges.push(range),
-                None => needs.push(Need {
-                    key,
-                    path: item.path.clone(),
-                    ranges: vec![range],
-                }),
-            }
-        }
-        needs
+        let length = project.timelines[timeline_id].total_frames();
+        transcript::track_needs(project, timeline_id, track, 0..length, 0)
     }
 
-    /// The words the track plays, in timeline order, from the caches read so
-    /// far.
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {
-        let project = &self.session.project;
-        let tl = &project.timelines[timeline_id];
-        let fps = tl.fps.as_f64();
-        let mut clips: Vec<_> = media_clips(tl, track).collect();
-        clips.sort_by_key(|(c, _)| c.timeline_start);
-        clips
-            .into_iter()
-            .flat_map(|(clip, media)| {
-                project
-                    .media_pool
-                    .get(media)
-                    .and_then(|item| {
-                        self.transcript_panel
-                            .streams
-                            .get(&(item.content_hash, clip.audio_stream_index))
-                    })
-                    .map(|cache| transcript::clip_words(clip, fps, &cache.words))
-                    .unwrap_or_default()
-            })
-            .collect()
+        let streams = &self.transcript_panel.streams;
+        transcript::track_words(&self.session.project, timeline_id, track, |key| {
+            streams.get(&key).map(|cache| cache.words.as_slice())
+        })
     }
 
     /// The language picked in the panel while installed, else the default.
@@ -420,9 +358,7 @@ impl VenturiApp {
                 return false;
             };
             let (a, b) = (clip.media_secs_at(from, fps), clip.media_secs_at(to, fps));
-            transcript::gaps(&cache.spans, a.min(b)..a.max(b))
-                .iter()
-                .all(|(start, end)| end - start <= MIN_MISSING_SECS)
+            transcript::missing(&cache.spans, a.min(b)..a.max(b)).is_empty()
         })
     }
 
@@ -505,11 +441,7 @@ impl VenturiApp {
                 let ranges: Vec<_> = need
                     .ranges
                     .iter()
-                    .filter(|r| {
-                        transcript::gaps(spans, (*r).clone())
-                            .iter()
-                            .any(|(s, e)| e - s > MIN_MISSING_SECS)
-                    })
+                    .filter(|r| !transcript::missing(spans, (*r).clone()).is_empty())
                     .cloned()
                     .collect();
                 (!ranges.is_empty()).then_some(Need { ranges, ..need })

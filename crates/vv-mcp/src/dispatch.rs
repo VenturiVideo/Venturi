@@ -112,7 +112,20 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::GetProject => Ok(ToolOutput::json(project_json(session))),
         ToolCall::GetTimeline(args) => {
             let timeline = ids::timeline_id(&session.project, &args.timeline_id)?;
-            Ok(ToolOutput::json(timeline_detail_json(session, timeline)))
+            let only = args
+                .tracks
+                .map(|names| {
+                    names
+                        .iter()
+                        .map(|name| ids::track_index(&session.project, timeline, name))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            Ok(ToolOutput::json(timeline_detail_json(
+                session,
+                timeline,
+                only.as_deref(),
+            )))
         }
         ToolCall::GetClip(args) => {
             let project = &session.project;

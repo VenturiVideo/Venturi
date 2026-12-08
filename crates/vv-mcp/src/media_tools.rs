@@ -15,6 +15,8 @@ use crate::ids;
 use crate::tools::*;
 
 const MAX_WINDOWS: i64 = 20_000;
+/// Longer than any word, hesitations included.
+const EDGE_WORD_SECS: f64 = 3.0;
 const DEFAULT_RENDER_WIDTH: u32 = 960;
 
 fn fail(message: impl Into<String>) -> Dispatch {
@@ -156,8 +158,8 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
                 Err(e) => return Dispatch::Handled(Err(e)),
             };
             let item = &project.media_pool[media];
-            if item.compound.is_some() {
-                return fail("that media is a timeline: pass it as `timeline_id`");
+            if let Some(timeline) = item.compound {
+                return fail(compound_media(timeline));
             }
             let stream = args.stream.unwrap_or(0);
             let streams = if item.meta.has_audio {
@@ -196,38 +198,45 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
 }
 
 pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
+    if args.pause.is_some_and(|pause| pause < 1) {
+        return fail("`pause` must be at least one frame");
+    }
+    match (args.media_id.clone(), args.timeline_id.clone()) {
+        (Some(media), None) => transcribe_media(session, media, args),
+        (None, Some(timeline)) => transcribe_timeline(session, timeline, args),
+        _ => fail("pass either `media_id` or `timeline_id`"),
+    }
+}
+
+fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -> Dispatch {
     let project = &session.project;
-    let media = match ids::media_id(project, &args.media_id) {
+    let media = match ids::media_id(project, &media_id) {
         Ok(id) => id,
         Err(e) => return Dispatch::Handled(Err(e)),
     };
+    if args.track.is_some() {
+        return fail("`track` is for `timeline_id`");
+    }
     let item = &project.media_pool[media];
-    if item.compound.is_some() {
-        return fail("that media is a timeline: transcribe the media its clips use");
+    if let Some(timeline) = item.compound {
+        return fail(compound_media(timeline));
     }
     let stream = args.stream.unwrap_or(0);
     let streams = item.meta.audio_stream_count();
     if stream >= streams {
         return fail(format!("the media has {streams} audio streams"));
     }
-    let duration = item.meta.duration_frames;
-    let start = args.start.unwrap_or(0).max(0);
-    let end = args.end.unwrap_or(duration).min(duration);
-    if end <= start {
-        return fail(format!("empty range {start}..{end}"));
-    }
-    if args.pause.is_some_and(|pause| pause < 1) {
-        return fail("`pause` must be at least one frame");
-    }
+    let (start, end) = match frame_range(&args, item.meta.duration_frames) {
+        Ok(range) => range,
+        Err(e) => return fail(e),
+    };
     let language = match transcript_language(args.language.as_deref()) {
         Ok(language) => language,
         Err(e) => return fail(e),
     };
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
-    let pause = args
-        .pause
-        .unwrap_or_else(|| (fps.as_f64() / 2.0).round() as i64);
-    let (media_id, detail) = (args.media_id, args.detail);
+    let pause = default_pause(&args, fps);
+    let detail = args.detail;
     on_worker(session, move || {
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
@@ -236,8 +245,16 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
                 std::ops::ControlFlow::Continue(())
             })
             .map_err(ToolError)?;
-        let detail = detail.unwrap_or(TranscriptDetail::Phrases);
-        let (key, fields, items) = transcript_items(&words, rate, detail, pause);
+        let words: Vec<_> = words
+            .into_iter()
+            .map(|w| FrameWord {
+                start: w.start * rate,
+                end: w.end * rate,
+                text: w.text,
+                confidence: w.confidence,
+                clip: None,
+            })
+            .collect();
         let mut value = json!({
             "media_id": media_id,
             "stream": stream,
@@ -245,17 +262,147 @@ pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
             "fps": crate::json::fps_json(fps),
             "start": start,
             "end": end,
-            "fields": fields,
         });
-        value[key] = items.into();
+        add_transcript(&mut value, &words, detail, pause);
         Ok(ToolOutput::json(value))
     })
 }
 
+fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeArgs) -> Dispatch {
+    use vv_session::transcript;
+    let project = &session.project;
+    let timeline = match ids::timeline_id(project, &timeline_id) {
+        Ok(id) => id,
+        Err(e) => return Dispatch::Handled(Err(e)),
+    };
+    if args.stream.is_some() {
+        return fail("`stream` is for `media_id`: each clip plays its own");
+    }
+    let tl = &project.timelines[timeline];
+    let track = match &args.track {
+        Some(name) => match ids::track_index(project, timeline, name) {
+            Ok(t) if tl.tracks[t].kind == vv_core::TrackKind::Audio => t,
+            Ok(_) => return fail("`track` must be an audio track (A1, A2, ...)"),
+            Err(e) => return Dispatch::Handled(Err(e)),
+        },
+        None => match transcript::spoken_track(tl) {
+            Some(t) => t,
+            None => return fail("the timeline has no audio track"),
+        },
+    };
+    let (start, end) = match frame_range(&args, tl.total_frames()) {
+        Ok(range) => range,
+        Err(e) => return fail(e),
+    };
+    let language = match transcript_language(args.language.as_deref()) {
+        Ok(language) => language,
+        Err(e) => return fail(e),
+    };
+    let fps = tl.fps;
+    let pause = default_pause(&args, fps);
+    let detail = args.detail;
+    let track_name = crate::json::track_name(project, timeline, track);
+    let revision = session.timeline_revision(timeline);
+    let snapshot = project.clone();
+    on_worker(session, move || {
+        // Words are kept by their middle before being cut at the clip edges:
+        // those cut there come whole only from a range wider than the window.
+        let margin = (EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
+        let needs = transcript::track_needs(&snapshot, timeline, track, start..end, margin);
+        for need in &needs {
+            for range in &need.ranges {
+                let (hash, stream) = need.key;
+                transcript::media_transcript(
+                    &need.path,
+                    hash,
+                    stream,
+                    language,
+                    range.clone(),
+                    |_| std::ops::ControlFlow::Continue(()),
+                )
+                .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
+            }
+        }
+        let caches: std::collections::HashMap<_, _> = needs
+            .iter()
+            .map(|n| (n.key, transcript::cached(n.key.0, n.key.1, language)))
+            .collect();
+        let words: Vec<_> = transcript::track_words(&snapshot, timeline, track, |key| {
+            caches.get(&key).map(|cache| cache.words.as_slice())
+        })
+        .into_iter()
+        .filter(|w| (start as f64..end as f64).contains(&((w.start + w.end) / 2.0)))
+        .map(|w| FrameWord {
+            start: w.start,
+            end: w.end,
+            text: w.text,
+            confidence: w.confidence,
+            clip: Some(w.clip),
+        })
+        .collect();
+        let mut value = json!({
+            "timeline_id": timeline_id,
+            "track": track_name,
+            "revision": revision,
+            "language": language.code,
+            "fps": crate::json::fps_json(fps),
+            "start": start,
+            "end": end,
+        });
+        add_transcript(&mut value, &words, detail, pause);
+        Ok(ToolOutput::json(value))
+    })
+}
+
+fn compound_media(timeline: TimelineId) -> String {
+    format!(
+        "that media is timeline {}: pass `timeline_id` {0}",
+        ids::key_to_string(timeline)
+    )
+}
+
+/// `[start, end)` asked, default `[0, length)`, clamped to it.
+fn frame_range(args: &TranscribeArgs, length: i64) -> Result<(i64, i64), String> {
+    let start = args.start.unwrap_or(0).max(0);
+    let end = args.end.unwrap_or(length).min(length);
+    if start < end {
+        Ok((start, end))
+    } else {
+        Err(format!("empty range {start}..{end}"))
+    }
+}
+
+fn default_pause(args: &TranscribeArgs, fps: vv_core::Rational) -> i64 {
+    args.pause
+        .unwrap_or_else(|| (fps.as_f64() / 2.0).round() as i64)
+}
+
+/// A word in fractional frames of what was transcribed.
+struct FrameWord {
+    start: f64,
+    end: f64,
+    text: String,
+    confidence: f32,
+    /// The timeline clip playing it: a cut ends a phrase, since an edited
+    /// timeline has few pauses left.
+    clip: Option<vv_core::ClipId>,
+}
+
+fn add_transcript(
+    value: &mut serde_json::Value,
+    words: &[FrameWord],
+    detail: Option<TranscriptDetail>,
+    pause: i64,
+) {
+    let detail = detail.unwrap_or(TranscriptDetail::Phrases);
+    let (key, fields, items) = transcript_items(words, detail, pause);
+    value["fields"] = json!(fields);
+    value[key] = items.into();
+}
+
 /// The result's list key, the names of its tuple slots, and the tuples.
 fn transcript_items(
-    words: &[vv_session::transcript::Word],
-    rate: f64,
+    words: &[FrameWord],
     detail: TranscriptDetail,
     pause: i64,
 ) -> (
@@ -263,29 +410,26 @@ fn transcript_items(
     &'static [&'static str],
     Vec<serde_json::Value>,
 ) {
-    let frames = |w: &vv_session::transcript::Word| {
-        (
-            (w.start * rate).floor() as i64,
-            (w.end * rate).ceil() as i64,
-        )
-    };
+    let frames = |w: &FrameWord| (w.start.floor() as i64, w.end.ceil() as i64);
     match detail {
         TranscriptDetail::Phrases => {
-            // Pauses are measured in seconds: frames rounded outwards shrink them.
-            let pause = pause as f64 / rate;
+            // Measured before rounding: frames rounded outwards shrink pauses.
+            let pause = pause as f64;
             let mut phrases: Vec<(i64, i64, String)> = Vec::new();
-            let mut last_end = f64::NEG_INFINITY;
+            let mut last: Option<&FrameWord> = None;
             for word in words {
                 let (s, e) = frames(word);
+                let joined =
+                    last.is_some_and(|l| word.start - l.end < pause && word.clip == l.clip);
                 match phrases.last_mut() {
-                    Some(last) if word.start - last_end < pause => {
+                    Some(last) if joined => {
                         last.1 = e;
                         last.2.push(' ');
                         last.2.push_str(&word.text);
                     }
                     _ => phrases.push((s, e, word.text.clone())),
                 }
-                last_end = word.end;
+                last = Some(word);
             }
             let items = phrases.into_iter().map(|(s, e, text)| json!([s, e, text]));
             ("phrases", &["s", "e", "text"], items.collect())

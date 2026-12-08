@@ -23,11 +23,11 @@ with ripple keeps audio and video in sync. \
 Every result describing a timeline carries its `revision`; pass it back as `if_revision` \
 when editing, so an edit computed on a timeline that changed meanwhile (the user may be \
 editing it too) is refused instead of landing in the wrong place. \
-To cut by words (repeated takes, a script), `transcribe` the media ranges the timeline \
-uses (clips' source_in/source_out), not whole files: phrases (words between pauses) \
-come with their media frames, so cut with delete_ranges and media_id, each edge in the \
-gap between two phrases; for a cut inside a phrase, ask its range again with \
-detail `words`. \
+To cut by words (repeated takes, a script), `transcribe` the timeline: its phrases \
+(words between pauses or cuts) come in timeline frames, so cut them with delete_ranges \
+and the `revision` it returned, all the ranges of one read in one call, each edge in the \
+gap between two phrases; for a cut inside a phrase, ask its range again with detail \
+`words`. \
 Details in docs/MCP.md, section Transcribing.";
 
 type ToolReturn = Result<CallToolResult, ErrorData>;
@@ -78,9 +78,9 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "A timeline in full: tracks (name, kind, muted/solo/locked) with their clips (id, start, end exclusive, source media and its in/out frames, link group, fades, which effects are set) and markers."
+        description = "A timeline: tracks (name, kind; muted/solo/locked only when set) with their clips and markers. A clip has id, start, end exclusive, `media` (the media id; its name is in get_project) with `source_in`/`source_out` frames, or `type` (solid_color, title with `text`, adjustment); then only what differs from a fresh clip: link_group, audio_stream (default 0), disabled, fade_in/fade_out, clip_color, effects (the names of those set; get_clip has their values), speed, freeze_frame. `tracks` (e.g. [\"V1\"]) lists only those: linked audio tracks usually repeat the video's cuts."
     )]
-    async fn get_timeline(&self, Parameters(args): Parameters<TimelineArgs>) -> ToolReturn {
+    async fn get_timeline(&self, Parameters(args): Parameters<GetTimelineArgs>) -> ToolReturn {
         self.call(ToolCall::GetTimeline(args)).await
     }
 
@@ -284,7 +284,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "Words spoken in an audio stream of a media, as tuples named by `fields`, in media frames: `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second): enough to spot repeated takes and cut between phrases. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU and is cached per media and language, so asking again for a range already transcribed is instant."
+        description = "Words spoken, as tuples named by `fields`: in an audio stream of a media (its frames), or on an audio track of a timeline (`timeline_id`, `track` default the first with media; its frames, after every cut, with the timeline's `revision`). `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second) or, on a timeline, two clips: enough to spot repeated takes and cut between phrases. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU, only on what no earlier request transcribed: the cache is per media and language and shared with the editor's Transcript panel, so what the panel shows, or anything asked before, answers at once, on the timeline too after cutting it."
     )]
     async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
         self.call(ToolCall::Transcribe(args)).await
