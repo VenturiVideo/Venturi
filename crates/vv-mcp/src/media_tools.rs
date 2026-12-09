@@ -1,16 +1,18 @@
 //! Tools that decode or encode media: they run on a worker thread over a
 //! snapshot of the project, so the host keeps answering meanwhile.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock, mpsc};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
 use serde_json::json;
 use vv_core::edit::ClipRef;
-use vv_core::{FrameIdx, ProcessingPrecision, Project, TimelineId};
+use vv_core::{ClipSource, FrameIdx, ProcessingPrecision, Project, TimelineId};
 use vv_session::Session;
 use vv_session::analysis::{FLOOR_DB, Level};
 use vv_session::export::{ExportError, ExportSettings};
-use vv_session::silence::{self, SilenceParams};
+use vv_session::silence::{self, SilenceParams, StreamKey};
+use vv_session::transcript::{self, Word};
 
 use crate::dispatch::{Dispatch, Pending, SessionStep};
 use crate::ids;
@@ -284,7 +286,6 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
 }
 
 fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeArgs) -> Dispatch {
-    use vv_session::transcript;
     let project = &session.project;
     let timeline = match ids::timeline_id(project, &timeline_id) {
         Ok(id) => id,
@@ -340,19 +341,23 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                 .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
             }
         }
-        let unheard: std::collections::HashMap<_, Vec<_>> = needs
+        let streams: HashMap<StreamKey, (Vec<Word>, Arc<silence::SpeechAnalysis>)> = needs
             .iter()
             .map(|n| {
                 let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
                 let speech =
                     silence::stream_speech(&n.path, n.key, |_| std::ops::ControlFlow::Continue(()))
                         .map_err(|e| ToolError(format!("{}: {e}", n.path.display())))?;
-                Ok((n.key, silence::with_unheard_words(&words, &speech)))
+                Ok((n.key, (words, speech)))
             })
             .collect::<Result<_, ToolError>>()?;
-        let words: Vec<_> = transcript::track_words(&snapshot, timeline, track, |key| {
-            unheard.get(&key).map(Vec::as_slice)
-        })
+        let words: Vec<_> = transcript::track_words(
+            &snapshot,
+            timeline,
+            track,
+            |key| streams.get(&key).map(|(words, _)| words.as_slice()),
+            |key| streams.get(&key).map(|(_, speech)| Arc::clone(speech)),
+        )
         .into_iter()
         .filter(|w| (start as f64..end as f64).contains(&((w.start + w.end) / 2.0)))
         .map(|w| FrameWord {
@@ -495,8 +500,11 @@ fn silence_result(
     params: &SilenceParams,
     apply: bool,
 ) -> ToolResult {
-    let ranges = silence::target_cuts(&session.project, timeline, targets, params)
-        .ok_or_else(|| ToolError("the audio analysis was lost".into()))?;
+    let words = transcript_words(&session.project, timeline, targets);
+    let ranges = silence::target_cuts(&session.project, timeline, targets, params, |key| {
+        words.get(&key).map(Vec::as_slice)
+    })
+    .ok_or_else(|| ToolError("the audio analysis was lost".into()))?;
     let removed: FrameIdx = ranges.iter().map(|&(s, e)| e - s).sum();
     let mut value = json!({
         "timeline_id": timeline_id,
@@ -532,6 +540,41 @@ fn silence_result(
             Ok(value)
         },
     )
+}
+
+/// The cached transcript words of the target streams, for the streams the
+/// current engine has transcribed something of: find_silences never
+/// transcribes on its own, and a stream with nothing cached cuts as the
+/// analysis alone says.
+fn transcript_words(
+    project: &Project,
+    timeline: TimelineId,
+    targets: &[ClipRef],
+) -> HashMap<StreamKey, Vec<Word>> {
+    let tl = &project.timelines[timeline];
+    let engine = transcript::engine();
+    let language = match engine {
+        transcript::Engine::Parakeet => None,
+        transcript::Engine::Ctc => transcript::default_language(),
+    };
+    let mut words = HashMap::new();
+    for &(track, id) in targets {
+        let Some(clip) = tl.clip(track, id) else {
+            continue;
+        };
+        let ClipSource::Media(media) = clip.source else {
+            continue;
+        };
+        let Some(item) = project.media_pool.get(media) else {
+            continue;
+        };
+        let key = (item.content_hash, clip.audio_stream_index);
+        let cache = transcript::cached(key.0, key.1, engine, language);
+        if !cache.words.is_empty() || !cache.spans.is_empty() {
+            words.insert(key, cache.words);
+        }
+    }
+    words
 }
 
 fn compound_media(timeline: TimelineId) -> String {

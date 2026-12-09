@@ -9,7 +9,8 @@ use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
 use vv_session::silence;
 use vv_session::transcript::{
-    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
+    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, Word,
+    media_clips,
 };
 
 /// A pause this long sits on a line of its own.
@@ -160,6 +161,17 @@ impl TranscriptPanel {
             .map(|job| job.language.map_or(crate::langpacks::PARAKEET, |l| l.code))
     }
 
+    /// The words the panel has loaded of a stream, `None` where it has
+    /// none or nothing was transcribed of it.
+    pub(crate) fn cached_words(&self, key: &StreamKey) -> Option<&[Word]> {
+        let cache = self.streams.get(key)?;
+        if cache.words.is_empty() && cache.spans.is_empty() {
+            None
+        } else {
+            Some(&cache.words)
+        }
+    }
+
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
         match &self.matches {
             Some((k, query, matches)) if *k == key && *query == self.search => Rc::clone(matches),
@@ -190,22 +202,20 @@ impl VenturiApp {
     }
 
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {
-        let streams = &self.transcript_panel.streams;
         // Unheard speech shows only where the stream is analyzed already:
         // the panel never starts a decode itself.
-        let unheard: HashMap<StreamKey, Vec<_>> = streams
-            .iter()
-            .map(|(key, cache)| {
-                let words = match silence::cached_speech(*key) {
-                    Some(speech) => silence::with_unheard_words(&cache.words, &speech),
-                    None => cache.words.clone(),
-                };
-                (*key, words)
-            })
-            .collect();
-        transcript::track_words(&self.session.project, timeline_id, track, |key| {
-            unheard.get(&key).map(Vec::as_slice)
-        })
+        transcript::track_words(
+            &self.session.project,
+            timeline_id,
+            track,
+            |key| {
+                self.transcript_panel
+                    .streams
+                    .get(&key)
+                    .map(|cache| cache.words.as_slice())
+            },
+            silence::cached_speech,
+        )
     }
 
     /// The language picked in the panel while installed, else the default.

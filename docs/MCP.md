@@ -152,7 +152,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
-| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: step 5 of [Cleaning a recording](#cleaning-a-recording), after the cuts by words |
+| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: step 5 of [Cleaning a recording](#cleaning-a-recording), after the cuts by words. Words of an existing transcript are never cut: transcribe first to protect quiet words |
 
 ### Export
 
@@ -228,9 +228,14 @@ To clean a recording (pauses, retakes, false starts):
    next phrase with the same opening words is a false start too: e.g.
    *"e un serial che attualmente si trova alla versione"* then *"E un campo
    serial che è sequenziale e aumenta quando modifichiamo lo stato."* — cut
-   the first whole, keep only the complete version. A `[?]` is speech the
-   engine did not transcribe, usually a false start: cut it whole too,
-   unless it sits inside a kept sentence.
+   the first whole, keep only the complete version. A sentence followed by
+   one that starts the same way and says the same thing in other words is an
+   earlier take too — e.g. *"E un serial che attualmente si trova alla
+   versione 8."* then *"E un campo serial che è sequenziale e aumenta quando
+   modifichiamo lo stato."*, or *"poi c'è tutta una serie di campi."* then
+   *"poi ci sono tutti i valori sullo stato delle risorse"*: keep the last.
+   A `[?]` is speech the engine did not transcribe, usually a false start:
+   cut it whole too, unless it sits inside a kept sentence.
 3. Inside a phrase: when the same words appear twice in a row or the speaker
    restarts the sentence — example: *"ma poi è bello come ogni poi è bello
    come ogni concetto"* — call `transcribe` again on just that phrase's range
@@ -242,10 +247,11 @@ To clean a recording (pauses, retakes, false starts):
 5. `find_silences` on the edited timeline with `"apply": true` (and
    `if_revision` if you have one): last, so the pauses are measured on the
    final material and no fragment of pause is left behind. Keep the default
-   threshold: lowering it to save a quiet word keeps breaths as speech; if a
-   quiet word was cut, restore it with `undo` and narrower `delete_ranges`
-   instead. Do not measure pauses yourself with `get_audio_levels`, which is
-   for other loudness questions.
+   threshold: lowering it to save a quiet word keeps breaths as speech. It
+   does not cut the words of an existing transcript, so do not hand-edit its
+   ranges: if a word still looks cut, check with `transcribe` `detail`
+   `words` before touching anything. Do not measure pauses yourself with
+   `get_audio_levels`, which is for other loudness questions.
 6. `transcribe` again and check the text reads as one clean take: no word
    cut off, no word left alone.
 

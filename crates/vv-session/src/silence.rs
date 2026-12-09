@@ -11,6 +11,8 @@ use vv_core::{Clip, ClipId, ClipSource, FrameIdx, Project, TimelineId, TrackKind
 use vv_transcribe::Word;
 use vv_vad::{SAMPLE_RATE, Vad, WINDOW_SECS};
 
+use crate::transcript::clip_words;
+
 /// `[start, end)` in timeline frames.
 pub type FrameRange = (FrameIdx, FrameIdx);
 /// `(content_hash, audio stream)`.
@@ -230,12 +232,17 @@ pub fn missing_streams(
 }
 
 /// The timeline ranges to remove from `targets`; `None` while one of their
-/// streams is not analyzed.
-pub fn target_cuts(
+/// streams is not analyzed. `words_of` gives the words a cached transcript
+/// has of each stream: a word a clip plays is speech, never cut, and a
+/// speech stretch too short to be marked "[?]" at a clip edge with no word
+/// on it — what a cut left of a word — is not speech either. Streams without
+/// a transcript cut as the analysis alone says.
+pub fn target_cuts<'w>(
     project: &Project,
     timeline: TimelineId,
     targets: &[(usize, ClipId)],
     params: &SilenceParams,
+    words_of: impl Fn(StreamKey) -> Option<&'w [Word]>,
 ) -> Option<Vec<FrameRange>> {
     let tl = project.timelines.get(timeline)?;
     let fps = tl.fps.as_f64();
@@ -250,18 +257,34 @@ pub fn target_cuts(
         let Some(item) = project.media_pool.get(media) else {
             continue;
         };
-        let speech = cached_speech((item.content_hash, clip.audio_stream_index))?;
+        let key = (item.content_hash, clip.audio_stream_index);
+        let speech = cached_speech(key)?;
         let spans = non_speech_spans(&speech, params.threshold);
-        clips.push((
-            (clip.timeline_start, clip.timeline_end()),
-            clip_ranges(clip, fps, &spans),
-        ));
+        let mut ranges = clip_ranges(clip, fps, &spans);
+        if let Some(words) = words_of(key) {
+            let words = clip_words(clip, fps, words)
+                .iter()
+                .map(|w| (w.start.floor() as FrameIdx, w.end.ceil() as FrameIdx))
+                .collect::<Vec<_>>();
+            ranges = subtract(&ranges, &words);
+            let span = (clip.timeline_start, clip.timeline_end());
+            let slivers: Vec<FrameRange> = subtract(&[span], &union(ranges.iter().copied()))
+                .into_iter()
+                .filter(|&(start, end)| {
+                    (end - start) as f64 / fps < MIN_UNHEARD_SECS
+                        && (start == span.0 || end == span.1)
+                        && !words.iter().any(|&(ws, we)| ws < end && start < we)
+                })
+                .collect();
+            ranges.extend(slivers);
+        }
+        clips.push(((clip.timeline_start, clip.timeline_end()), ranges));
     }
     Some(timeline_cuts(&clips, fps, params))
 }
 
 /// Windows `[start, end)` with speech.
-fn speech_runs(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(usize, usize)> {
+pub(crate) fn speech_runs(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(usize, usize)> {
     let probabilities = &analysis.probabilities;
     let release = (threshold - HYSTERESIS).max(0.01);
     let min_windows = (MIN_SPEECH_SECS / WINDOW_SECS).ceil() as usize;
@@ -323,10 +346,10 @@ pub fn non_speech_spans(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(f64, 
 }
 
 /// Speech left uncovered by the transcript for at least this long.
-pub const MIN_UNHEARD_SECS: f64 = 0.3;
+pub const MIN_UNHEARD_SECS: f64 = 0.25;
 /// Word bounds are that loose: a word is marked late at its start and early
 /// at its end.
-const WORD_MARGIN_SECS: f64 = 0.1;
+pub(crate) const WORD_MARGIN_SECS: f64 = 0.1;
 
 /// `words`, plus a pseudo-word (text `[?]`, confidence 0) over each stretch
 /// of at least `MIN_UNHEARD_SECS` of speech — found at the default threshold,

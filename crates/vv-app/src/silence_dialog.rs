@@ -89,6 +89,7 @@ impl VenturiApp {
             dialog.timeline_id,
             &dialog.targets,
             &self.silence_params,
+            |key| self.transcript_panel.cached_words(&key),
         )
     }
 

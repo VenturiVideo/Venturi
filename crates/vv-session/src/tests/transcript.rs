@@ -360,9 +360,13 @@ fn track_words_are_where_the_timeline_plays_them() {
         word(1.2, 1.4, "cut"),
         word(2.2, 2.4, "b"),
     ];
-    let placed = track_words(&project, timeline, 1, |key| {
-        (key == (7, 0)).then_some(&words[..])
-    });
+    let placed = track_words(
+        &project,
+        timeline,
+        1,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
     let found: Vec<_> = placed
         .iter()
         .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
@@ -414,14 +418,115 @@ fn a_split_clip_lists_a_word_once_spanning_both_halves() {
         master: Default::default(),
     });
     let words = [word(0.9, 1.1, "split")];
-    let placed = track_words(&project, timeline, 0, |key| {
-        (key == (7, 0)).then_some(&words[..])
-    });
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
     assert_eq!(placed.len(), 1);
     assert_eq!(placed[0].text, "split");
     // From the first half's start to the second half's end: 22.5..27.5.
     assert!((placed[0].start - 22.5).abs() < 1e-9, "{}", placed[0].start);
     assert!((placed[0].end - 27.5).abs() < 1e-9, "{}", placed[0].end);
+}
+
+/// Two clips back to back on one stream: the first plays media 0–2 s, the
+/// second 2–4 s, at 25 fps — the shape a cut by words leaves: the second
+/// clip starts right where the first one's last word ends.
+fn clips_after_a_cut() -> (Project, TimelineId) {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "cut.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 8,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out, at) in [(0, 50, 0), (50, 100, 50)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            at,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    (project, timeline)
+}
+
+/// Speech over the whole first 2.3 s: past "uno"'s end, into the clip the
+/// cut left after it.
+fn speech_past_a_word_end() -> SpeechAnalysis {
+    SpeechAnalysis {
+        probabilities: std::iter::repeat_n(0.9, 72)
+            .chain(std::iter::repeat_n(0.0, 53))
+            .collect(),
+        levels_db: std::iter::repeat_n(-20.0, 72)
+            .chain(std::iter::repeat_n(-60.0, 53))
+            .collect(),
+    }
+}
+
+/// The speech a cut left after a word's end: no word of the clip lists it,
+/// so it is "[?]", however little of the word's widening reaches into it.
+#[test]
+fn track_words_marks_the_speech_a_cut_left_after_a_word() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.9, "uno")];
+    let speech = speech_past_a_word_end();
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "[?]"], "{placed:?}");
+    // The stretch 2.0–2.304 s of the second clip's media: frames 50..57.6.
+    assert!((placed[1].start - 50.0).abs() < 1e-9, "{}", placed[1].start);
+    assert!((placed[1].end - 57.6).abs() < 1e-9, "{}", placed[1].end);
+    assert_eq!(placed[1].confidence, 0.0);
+}
+
+/// A word of the clip covers the stretch: nothing is marked.
+#[test]
+fn track_words_marks_nothing_when_a_word_of_the_clip_covers_it() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.9, "uno"), word(2.0, 2.3, "dopo")];
+    let speech = speech_past_a_word_end();
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "dopo"], "{placed:?}");
 }
 
 /// The whole session path on a real clip, through the engine the build

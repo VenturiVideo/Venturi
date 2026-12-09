@@ -1,6 +1,6 @@
 use super::*;
 use std::ops::ControlFlow;
-use vv_core::{ClipId, ClipSource, Id, MediaId, Rational};
+use vv_core::{ClipId, ClipSource, Id, MediaId, MediaItem, MediaMeta, Rational, Timeline, Track};
 
 const W: f64 = WINDOW_SECS;
 const INF: f64 = f64::INFINITY;
@@ -188,6 +188,150 @@ fn speech_touching_a_clip_edge_keeps_no_tail_from_the_next_clip() {
         timeline_cuts(&clips, 60.0, &params(0.0, 0.1, 0.1)),
         [(0, 14), (100, 109)]
     );
+}
+
+/// One audio clip playing media seconds `source_offset / fps` to
+/// `(source_offset + len) / fps` at `fps`; its stream's speech is cached.
+fn clip_project(
+    hash: u64,
+    fps: Rational,
+    source_offset: FrameIdx,
+    len: FrameIdx,
+    speech: &SpeechAnalysis,
+) -> (Project, TimelineId, ClipId) {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(MediaItem {
+        path: "clip.wav".into(),
+        meta: MediaMeta {
+            duration_frames: source_offset + len,
+            fps,
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: hash,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = Track::new(TrackKind::Audio);
+    let clip_id = project.alloc_clip_id();
+    audio.clips.push(Clip::from_source_range(
+        clip_id,
+        ClipSource::Media(media),
+        source_offset,
+        source_offset + len,
+        0,
+        Rational::one(),
+    ));
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps,
+        resolution: (64, 48),
+        tracks: vec![Track::new(TrackKind::Video), audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    cache_speech((hash, 0), Arc::new(speech.clone()));
+    (project, timeline, clip_id)
+}
+
+#[test]
+fn a_word_the_vad_misses_inside_a_pause_is_not_cut() {
+    // Speech 0–0.8 s, pause 0.8–2.4 s, speech 2.4–4 s; "quiet" sits in the
+    // pause the VAD does not hear. At 25 fps the 0.1 s pads are 3 frames.
+    let speech = analysis(&[(0.9, -20.0, 25), (0.0, -60.0, 50), (0.9, -20.0, 50)]);
+    let (project, timeline, clip_id) = clip_project(101, Rational::new(25, 1), 0, 100, &speech);
+    let words = [word(1.2, 1.6, "quiet")];
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |key| (key == (101, 0)).then_some(&words[..]),
+    )
+    .unwrap();
+    // The pause is cut in two around the word, pads kept next to both.
+    assert_eq!(cuts, [(23, 27), (43, 57)]);
+}
+
+#[test]
+fn with_no_transcript_the_cuts_are_as_the_analysis_alone_gives() {
+    let speech = analysis(&[(0.9, -20.0, 25), (0.0, -60.0, 50), (0.9, -20.0, 50)]);
+    let (project, timeline, clip_id) = clip_project(102, Rational::new(25, 1), 0, 100, &speech);
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |_| None,
+    )
+    .unwrap();
+    assert_eq!(cuts, [(23, 57)]);
+}
+
+#[test]
+fn a_short_speech_stretch_at_a_clip_edge_is_cut_when_no_word_is_on_it() {
+    // At 50 fps the clip plays media 2–4 s and the VAD speech ends at
+    // 2.08 s: 4 frames (0.08 s) of speech sit at the clip's start, the
+    // leftover of a cut made by words.
+    let speech = analysis(&[(0.0, -60.0, 59), (0.9, -20.0, 6), (0.0, -60.0, 135)]);
+    let (project, timeline, clip_id) = clip_project(103, Rational::new(50, 1), 100, 100, &speech);
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |_| Some(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        cuts,
+        [(0, 100)],
+        "the stretch is not speech: the clip goes whole"
+    );
+
+    // With a word on it, the stretch stays speech, plus its tail.
+    let words = [word(1.99, 2.05, "ciao")];
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |key| (key == (103, 0)).then_some(&words[..]),
+    )
+    .unwrap();
+    assert_eq!(cuts, [(9, 100)]);
+
+    // The rule uses the unheard threshold: speech 0.32–0.64 s, clip from
+    // media 0.44 s — the 0.2 s stretch at the clip's start is cut.
+    let speech = analysis(&[(0.0, -60.0, 10), (0.9, -20.0, 10), (0.0, -60.0, 100)]);
+    let (project, timeline, clip_id) = clip_project(104, Rational::new(50, 1), 22, 100, &speech);
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |_| Some(&[]),
+    )
+    .unwrap();
+    assert_eq!(cuts, [(0, 100)]);
+
+    // Same speech, clip from media 0.34 s: the 0.3 s stretch stays speech.
+    let (project, timeline, clip_id) = clip_project(105, Rational::new(50, 1), 17, 100, &speech);
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |_| Some(&[]),
+    )
+    .unwrap();
+    assert_eq!(cuts, [(20, 100)]);
 }
 
 fn word(start: f64, end: f64, text: &str) -> Word {
