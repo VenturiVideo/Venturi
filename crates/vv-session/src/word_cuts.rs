@@ -13,7 +13,7 @@ use crate::transcript::TimelineWord;
 
 /// The default `max_pause`: a pause between two kept items longer than this
 /// shrinks to it.
-pub const DEFAULT_MAX_PAUSE_SECS: f64 = 0.4;
+pub const DEFAULT_MAX_PAUSE_SECS: f64 = 0.3;
 /// An edge is refined within this many seconds of its planned place.
 const SEARCH_SECS: f64 = 0.12;
 /// The shortest excess over `max_pause` that earns a cut, and the distance

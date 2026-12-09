@@ -880,7 +880,7 @@ pub struct CutWordsArgs {
     /// empty: only the pauses get shortened.
     pub remove: Vec<[i64; 2]>,
     /// A pause between two kept items longer than this shrinks to it, in
-    /// seconds. Default 0.4; 0 is refused.
+    /// seconds. Default 0.3; 0 is refused.
     #[serde(default)]
     pub max_pause: Option<f64>,
 }
