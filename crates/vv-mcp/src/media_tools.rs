@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock, mpsc};
 
 use serde_json::json;
+use vv_core::edit::ClipRef;
 use vv_core::{FrameIdx, ProcessingPrecision, Project, TimelineId};
 use vv_session::Session;
 use vv_session::analysis::{FLOOR_DB, Level};
 use vv_session::export::{ExportError, ExportSettings};
+use vv_session::silence::{self, SilenceParams};
 
-use crate::dispatch::{Dispatch, Pending};
+use crate::dispatch::{Dispatch, Pending, SessionStep};
 use crate::ids;
 use crate::tools::*;
 
@@ -365,6 +367,163 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         add_transcript(&mut value, &words, detail, pause);
         Ok(ToolOutput::json(value))
     })
+}
+
+pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Dispatch {
+    let (timeline, targets, params) = match silence_request(session, &args) {
+        Ok(request) => request,
+        Err(e) => return Dispatch::Handled(Err(e)),
+    };
+    let revision = session.timeline_revision(timeline);
+    let epoch = session.epoch();
+    let missing = silence::missing_streams(&session.project, timeline, &targets);
+    let apply = args.apply;
+    let finish: SessionStep = Box::new(move |session| {
+        // The targets and the ranges are of the timeline as it was read.
+        if session.epoch() != epoch || session.timeline_revision(timeline) != revision {
+            return Err(ToolError(
+                "the timeline changed while its audio was analyzed: call again, \
+                 the analysis is kept and answers at once"
+                    .into(),
+            ));
+        }
+        silence_result(
+            session,
+            args.timeline_id,
+            timeline,
+            &targets,
+            &params,
+            apply,
+        )
+    });
+    if missing.is_empty() {
+        return Dispatch::Handled(finish(session));
+    }
+    let (tx, rx) = mpsc::channel();
+    let waker = session.waker();
+    std::thread::spawn(move || {
+        let analyzed = missing.iter().try_for_each(|need| {
+            silence::stream_speech(
+                &need.path,
+                need.key,
+                |_| std::ops::ControlFlow::Continue(()),
+            )
+            .map(drop)
+            .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))
+        });
+        let _ = tx.send(analyzed.map(|()| finish));
+        waker.wake();
+    });
+    Dispatch::Deferred(Pending::ThenSession(rx))
+}
+
+fn silence_request(
+    session: &Session,
+    args: &FindSilencesArgs,
+) -> Result<(TimelineId, Vec<ClipRef>, SilenceParams), ToolError> {
+    let project = &session.project;
+    let timeline = ids::timeline_id(project, &args.timeline_id)?;
+    ids::check_revision(session, timeline, args.if_revision.as_deref())?;
+    let defaults = SilenceParams::default();
+    let params = SilenceParams {
+        threshold: args.threshold.unwrap_or(defaults.threshold),
+        min_silence_secs: args.min_silence_secs.unwrap_or(defaults.min_silence_secs),
+        head_secs: args.head_secs.unwrap_or(defaults.head_secs),
+        tail_secs: args.tail_secs.unwrap_or(defaults.tail_secs),
+    };
+    if !(params.threshold > 0.0 && params.threshold < 1.0) {
+        return Err(ToolError("`threshold` must be between 0 and 1".into()));
+    }
+    for (name, secs) in [
+        ("min_silence_secs", params.min_silence_secs),
+        ("head_secs", params.head_secs),
+        ("tail_secs", params.tail_secs),
+    ] {
+        if !(secs.is_finite() && secs >= 0.0) {
+            return Err(ToolError(format!("`{name}` must be 0 or more")));
+        }
+    }
+    let tl = &project.timelines[timeline];
+    let targets = match (&args.track, &args.clip_ids) {
+        (Some(_), Some(_)) => {
+            return Err(ToolError("pass either `track` or `clip_ids`".into()));
+        }
+        (None, Some(clip_ids)) => silence::audio_targets(
+            project,
+            timeline,
+            &ids::clip_refs(project, timeline, clip_ids)?,
+        ),
+        // Only that track: speech on a linked one would hide its pauses.
+        (track, None) => {
+            let track = match track {
+                Some(name) => {
+                    let t = ids::track_index(project, timeline, name)?;
+                    if tl.tracks[t].kind != vv_core::TrackKind::Audio {
+                        return Err(ToolError(
+                            "`track` must be an audio track (A1, A2, ...)".into(),
+                        ));
+                    }
+                    t
+                }
+                None => vv_session::transcript::spoken_track(tl)
+                    .ok_or_else(|| ToolError("the timeline has no audio track".into()))?,
+            };
+            vv_session::transcript::media_clips(tl, track)
+                .map(|(c, _)| (track, c.id))
+                .collect()
+        }
+    };
+    if targets.is_empty() {
+        return Err(ToolError("no audio clip of a media file to analyze".into()));
+    }
+    Ok((timeline, targets, params))
+}
+
+fn silence_result(
+    session: &mut Session,
+    timeline_id: String,
+    timeline: TimelineId,
+    targets: &[ClipRef],
+    params: &SilenceParams,
+    apply: bool,
+) -> ToolResult {
+    let ranges = silence::target_cuts(&session.project, timeline, targets, params)
+        .ok_or_else(|| ToolError("the audio analysis was lost".into()))?;
+    let removed: FrameIdx = ranges.iter().map(|&(s, e)| e - s).sum();
+    let mut value = json!({
+        "timeline_id": timeline_id,
+        "fps": crate::json::fps_json(session.project.timelines[timeline].fps),
+        "params": {
+            "threshold": params.threshold,
+            "min_silence_secs": params.min_silence_secs,
+            "head_secs": params.head_secs,
+            "tail_secs": params.tail_secs,
+        },
+        "ranges": ranges.iter().map(|&(s, e)| [s, e]).collect::<Vec<_>>(),
+        "total_frames": removed,
+        "applied": false,
+    });
+    if !apply || ranges.is_empty() {
+        value["revision"] = json!(session.timeline_revision(timeline));
+        return Ok(ToolOutput::json(value));
+    }
+    crate::edit_tools::one_step(
+        session,
+        timeline,
+        Some(vv_core::CommandLabel::RemoveSilences),
+        |s| {
+            vv_core::edit::delete_ranges(
+                &mut s.project,
+                &mut s.history,
+                timeline,
+                &ranges,
+                &vv_core::edit::RangeDelete::Ripple,
+            );
+            value["applied"] = json!(true);
+            value["timeline"] = crate::json::timeline_json(s, timeline);
+            Ok(value)
+        },
+    )
 }
 
 fn compound_media(timeline: TimelineId) -> String {

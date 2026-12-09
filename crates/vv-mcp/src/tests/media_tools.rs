@@ -472,3 +472,133 @@ fn transcript_comes_as_phrases_or_word_tuples() {
         r#"[25,30,"dalle"]"#
     );
 }
+
+/// Synthesized speech with pauses at 0–1.04 s, 2.87–4.27 s and 5.41 s–end.
+fn speech_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../vv-session/src/tests/fixtures/speech.opus")
+}
+
+fn silences(timeline: &str) -> FindSilencesArgs {
+    FindSilencesArgs {
+        timeline_id: timeline.into(),
+        if_revision: None,
+        track: None,
+        clip_ids: None,
+        threshold: None,
+        min_silence_secs: None,
+        head_secs: None,
+        tail_secs: None,
+        apply: false,
+    }
+}
+
+#[test]
+fn find_silences_lists_the_pauses_then_removes_them() {
+    let mut session = Session::default();
+    let media = media_id(&import(&mut session, &[&speech_fixture()]));
+    let timeline = timeline_from(&mut session, &media);
+    insert(&mut session, &timeline, &media, 0);
+    let length = |session: &Session| {
+        let id = crate::ids::timeline_id(&session.project, &timeline).unwrap();
+        session.project.timelines[id].total_frames()
+    };
+    let before = length(&session);
+
+    let found = run_deferred(&mut session, ToolCall::FindSilences(silences(&timeline)))
+        .unwrap()
+        .value;
+    let defaults = vv_session::silence::SilenceParams::default();
+    assert_eq!(
+        found["params"]["min_silence_secs"],
+        defaults.min_silence_secs
+    );
+    assert_eq!(found["applied"], false);
+    let ranges = found["ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(
+        ranges[0][0], 0,
+        "the pause before the first word is cut whole"
+    );
+    assert_eq!(length(&session), before);
+
+    // The analysis is kept: the second call answers at once.
+    let applied = ok(
+        &mut session,
+        ToolCall::FindSilences(FindSilencesArgs {
+            if_revision: Some(found["revision"].as_str().unwrap().into()),
+            apply: true,
+            ..silences(&timeline)
+        }),
+    );
+    assert_eq!(applied["ranges"], found["ranges"]);
+    assert_eq!(applied["applied"], true);
+    let removed = applied["total_frames"].as_i64().unwrap();
+    assert!(removed > 0);
+    assert_eq!(length(&session), before - removed);
+
+    ok(&mut session, ToolCall::Undo);
+    assert_eq!(length(&session), before);
+}
+
+#[test]
+fn find_silences_refuses_what_it_cannot_analyze() {
+    let dir = test_dir("find-silences-args");
+    let mut session = Session::default();
+    let video = media_id(&import(&mut session, &[&numbered_frames(&dir)]));
+    let timeline = timeline_from(&mut session, &video);
+    insert(&mut session, &timeline, &video, 0);
+    let call = |args| ToolCall::FindSilences(args);
+    assert_eq!(
+        error(&mut session, call(silences(&timeline))),
+        "no audio clip of a media file to analyze"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                track: Some("V1".into()),
+                ..silences(&timeline)
+            })
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                track: Some("A1".into()),
+                clip_ids: Some(vec![]),
+                ..silences(&timeline)
+            })
+        ),
+        "pass either `track` or `clip_ids`"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                threshold: Some(1.5),
+                ..silences(&timeline)
+            })
+        ),
+        "`threshold` must be between 0 and 1"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                head_secs: Some(-0.1),
+                ..silences(&timeline)
+            })
+        ),
+        "`head_secs` must be 0 or more"
+    );
+    assert!(!call(silences(&timeline)).mutates());
+    assert!(
+        call(FindSilencesArgs {
+            apply: true,
+            ..silences(&timeline)
+        })
+        .mutates()
+    );
+}

@@ -1,14 +1,18 @@
 //! Silence removal: where a media stream has speech, by voice activity
 //! detection, and the timeline ranges without it.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use vv_core::{Clip, FrameIdx};
+use vv_core::{Clip, ClipId, ClipSource, FrameIdx, Project, TimelineId, TrackKind};
 use vv_vad::{SAMPLE_RATE, Vad, WINDOW_SECS};
 
 /// `[start, end)` in timeline frames.
 pub type FrameRange = (FrameIdx, FrameIdx);
+/// `(content_hash, audio stream)`.
+pub type StreamKey = (u64, usize);
 
 /// Shorter detections are not speech: a cough, a knock.
 const MIN_SPEECH_SECS: f64 = 0.1;
@@ -120,6 +124,125 @@ impl Default for SilenceParams {
     }
 }
 
+/// Shared by the editor and the agents for the whole process: an analysis
+/// is the slow part.
+static SPEECH: LazyLock<Mutex<HashMap<StreamKey, Arc<SpeechAnalysis>>>> =
+    LazyLock::new(Default::default);
+
+pub fn cached_speech(key: StreamKey) -> Option<Arc<SpeechAnalysis>> {
+    SPEECH.lock().unwrap().get(&key).cloned()
+}
+
+/// `media_speech`, unless already done.
+pub fn stream_speech(
+    path: &Path,
+    key: StreamKey,
+    on_progress: impl FnMut(f64) -> ControlFlow<()>,
+) -> Result<Arc<SpeechAnalysis>, String> {
+    if let Some(speech) = cached_speech(key) {
+        return Ok(speech);
+    }
+    let speech = Arc::new(media_speech(path, key.1, on_progress)?);
+    SPEECH.lock().unwrap().insert(key, speech.clone());
+    Ok(speech)
+}
+
+/// The audio clips with media among `picked`; a picked video clip stands
+/// for the audio linked to it.
+pub fn audio_targets(
+    project: &Project,
+    timeline: TimelineId,
+    picked: &[(usize, ClipId)],
+) -> Vec<(usize, ClipId)> {
+    let tl = &project.timelines[timeline];
+    let groups: Vec<_> = picked
+        .iter()
+        .filter_map(|&(track, id)| tl.clip(track, id)?.linked_group)
+        .collect();
+    let mut audio = Vec::new();
+    for (track_index, track) in tl.tracks.iter().enumerate() {
+        if track.kind != TrackKind::Audio {
+            continue;
+        }
+        for c in &track.clips {
+            let chosen = picked.contains(&(track_index, c.id))
+                || c.linked_group.is_some_and(|g| groups.contains(&g));
+            if chosen && matches!(c.source, ClipSource::Media(_)) {
+                audio.push((track_index, c.id));
+            }
+        }
+    }
+    audio
+}
+
+/// A stream to analyze: its file and its duration in seconds.
+pub struct Need {
+    pub key: StreamKey,
+    pub path: PathBuf,
+    pub secs: f64,
+}
+
+/// The streams `targets` play that are not analyzed yet, each once.
+pub fn missing_streams(
+    project: &Project,
+    timeline: TimelineId,
+    targets: &[(usize, ClipId)],
+) -> Vec<Need> {
+    let tl = &project.timelines[timeline];
+    let mut missing: Vec<Need> = Vec::new();
+    for &(track, id) in targets {
+        let Some(clip) = tl.clip(track, id) else {
+            continue;
+        };
+        let ClipSource::Media(media) = clip.source else {
+            continue;
+        };
+        let Some(item) = project.media_pool.get(media) else {
+            continue;
+        };
+        let key = (item.content_hash, clip.audio_stream_index);
+        if cached_speech(key).is_none() && !missing.iter().any(|m| m.key == key) {
+            missing.push(Need {
+                key,
+                path: item.path.clone(),
+                secs: item.meta.duration_frames as f64 / item.meta.fps.as_f64(),
+            });
+        }
+    }
+    missing
+}
+
+/// The timeline ranges to remove from `targets`; `None` while one of their
+/// streams is not analyzed.
+pub fn target_cuts(
+    project: &Project,
+    timeline: TimelineId,
+    targets: &[(usize, ClipId)],
+    params: &SilenceParams,
+) -> Option<Vec<FrameRange>> {
+    let tl = project.timelines.get(timeline)?;
+    let fps = tl.fps.as_f64();
+    let mut clips = Vec::new();
+    for &(track, id) in targets {
+        let Some(clip) = tl.clip(track, id) else {
+            continue;
+        };
+        let ClipSource::Media(media) = clip.source else {
+            continue;
+        };
+        let Some(item) = project.media_pool.get(media) else {
+            continue;
+        };
+        let speech = cached_speech((item.content_hash, clip.audio_stream_index))?;
+        let spans = non_speech_spans(&speech, params.threshold);
+        clips.push((
+            (clip.timeline_start, clip.timeline_end()),
+            clip_ranges(clip, fps, &spans),
+        ));
+    }
+    Some(timeline_cuts(&clips, fps, params))
+}
+
 /// Windows `[start, end)` with speech.
 fn speech_runs(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(usize, usize)> {
     let probabilities = &analysis.probabilities;
@@ -222,10 +345,10 @@ pub fn timeline_cuts(
         })
         .filter_map(|(mut start, mut end)| {
             if speech.iter().any(|&(_, e)| e == start) {
-                start += frames(params.tail_secs);
+                start = start.saturating_add(frames(params.tail_secs));
             }
             if speech.iter().any(|&(s, _)| s == end) {
-                end -= frames(params.head_secs);
+                end = end.saturating_sub(frames(params.head_secs));
             }
             (start < end).then_some((start, end))
         })

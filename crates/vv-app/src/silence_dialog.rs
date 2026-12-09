@@ -4,15 +4,12 @@
 use std::ops::ControlFlow;
 
 use super::*;
-use vv_session::silence::{self, SpeechAnalysis};
-
-/// `(content_hash, audio stream)`.
-type StreamKey = (u64, usize);
+use vv_session::silence;
 
 enum AnalysisEvent {
     /// Seconds analyzed of the stream in progress.
     Progress(f64),
-    Done(StreamKey, Result<SpeechAnalysis, String>),
+    Done(Result<(), String>),
 }
 
 pub(crate) struct SilenceDialog {
@@ -38,54 +35,21 @@ impl VenturiApp {
             return;
         };
         let project = &self.session.project;
-        let tl = &project.timelines[timeline_id];
-        // A selected video clip stands for the audio linked to it.
-        let groups: Vec<_> = targets
-            .iter()
-            .filter_map(|&(track, id)| tl.clip(track, id)?.linked_group)
-            .collect();
-        let mut audio = Vec::new();
-        for (track_index, track) in tl.tracks.iter().enumerate() {
-            if track.kind != TrackKind::Audio {
-                continue;
-            }
-            for c in &track.clips {
-                let picked = targets.contains(&(track_index, c.id))
-                    || c.linked_group.is_some_and(|g| groups.contains(&g));
-                if picked && matches!(c.source, vv_core::ClipSource::Media(_)) {
-                    audio.push((track_index, c.id));
-                }
-            }
-        }
-        let targets = audio;
+        let targets = silence::audio_targets(project, timeline_id, &targets);
         if targets.is_empty() {
             return;
         }
-        let mut missing: Vec<(StreamKey, PathBuf, f64)> = Vec::new();
-        for &(track, id) in &targets {
-            let clip = tl.clip(track, id).unwrap();
-            let vv_core::ClipSource::Media(media) = clip.source else {
-                continue;
-            };
-            let Some(item) = project.media_pool.get(media) else {
-                continue;
-            };
-            let key = (item.content_hash, clip.audio_stream_index);
-            if !self.silence_speech.contains_key(&key) && !missing.iter().any(|m| m.0 == key) {
-                let secs = item.meta.duration_frames as f64 / item.meta.fps.as_f64();
-                missing.push((key, item.path.clone(), secs));
-            }
-        }
+        let missing = silence::missing_streams(project, timeline_id, &targets);
         let (tx, events) = mpsc::channel();
         let analyzing = missing.len();
-        let total_secs = missing.iter().map(|m| m.2).sum();
+        let total_secs = missing.iter().map(|m| m.secs).sum();
         if !missing.is_empty() {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                for (key, path, _) in missing {
+                for need in missing {
                     let mut reported = 0.0;
                     // Stops when the dialog is closed and drops the receiver.
-                    let speech = silence::media_speech(&path, key.1, |secs| {
+                    let speech = silence::stream_speech(&need.path, need.key, |secs| {
                         if secs - reported < 1.0 {
                             return ControlFlow::Continue(());
                         }
@@ -96,7 +60,7 @@ impl VenturiApp {
                             Err(_) => ControlFlow::Break(()),
                         }
                     });
-                    if tx.send(AnalysisEvent::Done(key, speech)).is_err() {
+                    if tx.send(AnalysisEvent::Done(speech.map(drop))).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -120,29 +84,12 @@ impl VenturiApp {
         if dialog.analyzing > 0 || dialog.error.is_some() {
             return None;
         }
-        let project = &self.session.project;
-        let tl = project.timelines.get(dialog.timeline_id)?;
-        let fps = tl.fps.as_f64();
-        let clips: Vec<_> = dialog
-            .targets
-            .iter()
-            .filter_map(|&(track, id)| {
-                let clip = tl.clip(track, id)?;
-                let vv_core::ClipSource::Media(media) = clip.source else {
-                    return None;
-                };
-                let item = project.media_pool.get(media)?;
-                let speech = self
-                    .silence_speech
-                    .get(&(item.content_hash, clip.audio_stream_index))?;
-                let spans = silence::non_speech_spans(speech, self.silence_params.threshold);
-                Some((
-                    (clip.timeline_start, clip.timeline_end()),
-                    silence::clip_ranges(clip, fps, &spans),
-                ))
-            })
-            .collect();
-        Some(silence::timeline_cuts(&clips, fps, &self.silence_params))
+        silence::target_cuts(
+            &self.session.project,
+            dialog.timeline_id,
+            &dialog.targets,
+            &self.silence_params,
+        )
     }
 
     pub(crate) fn show_silence_dialog(&mut self, ctx: &egui::Context) {
@@ -152,15 +99,12 @@ impl VenturiApp {
         for event in dialog.events.try_iter() {
             match event {
                 AnalysisEvent::Progress(secs) => dialog.current_secs = secs,
-                AnalysisEvent::Done(key, result) => {
+                AnalysisEvent::Done(result) => {
                     dialog.analyzing = dialog.analyzing.saturating_sub(1);
                     dialog.done_secs += dialog.current_secs;
                     dialog.current_secs = 0.0;
-                    match result {
-                        Ok(speech) => {
-                            self.silence_speech.insert(key, speech);
-                        }
-                        Err(e) => dialog.error = Some(e),
+                    if let Err(e) = result {
+                        dialog.error = Some(e);
                     }
                 }
             }
