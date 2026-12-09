@@ -115,6 +115,22 @@ fn utterances_of_silence_are_none() {
     assert!(utterances(&silence(5.0), 30).is_empty());
 }
 
+/// A 40 s tone at about -35 dBFS: quieter than the cap, so no hop counts as
+/// speech, but not silence: the fallback splits the file.
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_fall_back_to_split_when_quiet_but_not_silent() {
+    let audio: Vec<f32> = (0..(40 * RATE))
+        .map(|i| 0.025 * (i as f32 * 0.05).sin())
+        .collect();
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    assert!(
+        ranges.iter().all(|r| r.1 - r.0 <= MAX_HOPS * HOP),
+        "{ranges:?}"
+    );
+}
+
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 #[test]
 fn utterances_merge_a_click_into_the_previous_piece() {

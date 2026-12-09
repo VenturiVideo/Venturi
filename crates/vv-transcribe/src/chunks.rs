@@ -72,7 +72,8 @@ pub(crate) fn split(samples: &[f32]) -> Vec<(usize, usize)> {
 /// `FLOOR_PERCENT`-th percentile of the hop levels is its noise floor, and a
 /// hop is quiet below `(floor + MARGIN_DB).clamp(PAUSE_DB, MAX_QUIET_DB)`.
 /// The pieces cover the file without overlaps: the leading and trailing quiet
-/// audio goes to the first and the last piece.
+/// audio goes to the first and the last piece. Audio with no speech run at all
+/// but a hop at or above `PAUSE_DB` is not silent and falls back to `split`.
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 pub(crate) fn utterances(samples: &[f32], min_pause_hops: usize) -> Vec<(usize, usize)> {
     let db = hop_db(samples);
@@ -111,6 +112,11 @@ pub(crate) fn utterances(samples: &[f32], min_pause_hops: usize) -> Vec<(usize, 
         }
     }
     if merged.is_empty() {
+        // Quieter than the cap but not silence: fall back to `split` rather
+        // than drop the file.
+        if db.iter().any(|&level| level >= PAUSE_DB) {
+            return split(samples);
+        }
         return vec![];
     }
 

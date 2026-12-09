@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 
 /// A directory unique to this run, removed on drop: a panic leaves nothing
-/// behind, and a reused pid or clock cannot collide with a stale one.
+/// behind, and a name collision takes the next name rather than reusing a
+/// stale directory.
 struct TestDir(std::path::PathBuf);
 
 impl TestDir {
@@ -13,14 +14,28 @@ impl TestDir {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
+        let parent = std::env::temp_dir();
+        fs::create_dir_all(&parent).unwrap();
+        let base = format!(
             "vv-parakeet-{}-{}-{}",
             std::process::id(),
             nanos,
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        TestDir(dir)
+        );
+        // `create_dir_all` would accept an existing directory, and the drop
+        // would then delete stale files: retry the next free name instead.
+        let mut dir = parent.join(&base);
+        let mut attempt = 0;
+        loop {
+            match fs::create_dir(&dir) {
+                Ok(()) => return TestDir(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    dir = parent.join(format!("{base}-{attempt}"));
+                }
+                Err(e) => panic!("{}: {e}", dir.display()),
+            }
+        }
     }
 }
 
