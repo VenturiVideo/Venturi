@@ -1,6 +1,6 @@
 //! `cargo run --release -p vv-transcribe --example transcribe_wav -- speech.wav [weights dir]`
 //! with a 16-bit mono 16 kHz WAV: prints one word per line. `VV_LANGUAGE`
-//! picks the model, default `it`.
+//! picks the model, default `it`; `VV_LM`, a language model to decode with.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -29,14 +29,19 @@ fn main() -> Result<(), String> {
     let language =
         vv_transcribe::language(&std::env::var("VV_LANGUAGE").unwrap_or_else(|_| "it".into()))
             .ok_or("unknown VV_LANGUAGE")?;
-    let weights = vv_transcribe::download::ensure_weights(&dir, language, |done, total| {
+    let weights = vv_transcribe::download::ensure(&dir, &language.weights(), |done, total| {
         eprint!("\rdownloading {}/{} MB", done >> 20, total >> 20);
         ControlFlow::Continue(())
     })?;
     let model = vv_transcribe::Model::load(&weights, language)?;
     eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
+    let lm = std::env::var("VV_LM")
+        .ok()
+        .map(|path| vv_transcribe::lm::LanguageModel::open(path.as_ref()))
+        .transpose()?;
     let started = Instant::now();
-    let words = vv_transcribe::transcribe(&model, &samples, |_| ControlFlow::Continue(()))?;
+    let words =
+        vv_transcribe::transcribe(&model, lm.as_ref(), &samples, |_| ControlFlow::Continue(()))?;
     let secs = samples.len() as f64 / vv_transcribe::SAMPLE_RATE as f64;
     eprintln!(
         "{secs:.0}s of audio in {:.1}s",

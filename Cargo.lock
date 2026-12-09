@@ -5013,6 +5013,7 @@ dependencies = [
 name = "vv-transcribe"
 version = "0.8.6"
 dependencies = [
+ "memmap2",
  "serde",
  "serde_json",
  "sha2",

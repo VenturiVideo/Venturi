@@ -1,12 +1,15 @@
 //! Speech to text with word times, verbatim: a CTC model (wav2vec2 XLSR-53
 //! fine-tuned on one language) writes what it hears, false starts and
 //! cut-off words included, and places each word within a frame (20 ms). Run
-//! by tract, like the VAD.
+//! by tract, like the VAD. With the language's KenLM model, a beam search
+//! spells the words from its vocabulary.
 
+mod beam;
 mod chunks;
 mod ctc;
 pub mod download;
 pub mod languages;
+pub mod lm;
 mod model;
 
 use std::ops::ControlFlow;
@@ -53,6 +56,7 @@ fn normalized(samples: &[f32]) -> Vec<f32> {
 /// far, in no particular order of the pieces, and can stop the work.
 pub fn transcribe(
     model: &Model,
+    lm: Option<&lm::LanguageModel>,
     samples: &[f32],
     mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
@@ -78,15 +82,18 @@ pub fn transcribe(
                     let words = model.logits(normalized(&samples[from..to])).map(|logits| {
                         let offset = from as f64 / SAMPLE_RATE as f64;
                         let secs_per_frame = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
-                        ctc::decode(&logits, &model.vocab)
-                            .into_iter()
-                            .map(|w| Word {
-                                start: offset + w.start as f64 * secs_per_frame,
-                                end: offset + w.end as f64 * secs_per_frame,
-                                text: w.text,
-                                confidence: w.confidence,
-                            })
-                            .collect()
+                        match lm {
+                            Some(lm) => beam::decode(&logits, &model.vocab, lm),
+                            None => ctc::decode(&logits, &model.vocab),
+                        }
+                        .into_iter()
+                        .map(|w| Word {
+                            start: offset + w.start as f64 * secs_per_frame,
+                            end: offset + w.end as f64 * secs_per_frame,
+                            text: w.text,
+                            confidence: w.confidence,
+                        })
+                        .collect()
                     });
                     let report = words.map(|words| {
                         *results[i].lock().unwrap() = Some(words);

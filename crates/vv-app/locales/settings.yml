@@ -69,6 +69,18 @@ settings.transcript_size:
 settings.transcript_download:
   en: Download
   it: Scarica
+settings.transcript_spelling_download:
+  en: "Spelling (%{size} GB)"
+  it: "Ortografia (%{size} GB)"
+settings.transcript_spelling_on:
+  en: Spelling
+  it: Ortografia
+settings.transcript_spelling_hint:
+  en: "A language model: transcripts spell words as the language does, instead of as they sound. False starts and cut-off words stay; a word it does not know, such as a technical term, may come out as a known one that sounds alike. What is transcribed already is transcribed again when next needed."
+  it: "Un modello della lingua: le trascrizioni scrivono le parole come si scrivono, invece che come suonano. False partenze e parole troncate restano; una parola che non conosce, come un termine tecnico, può uscire come una nota dal suono simile. Quanto è già trascritto viene ritrascritto quando serve di nuovo."
+settings.transcript_spelling_remove_hint:
+  en: "Deletes the language model from this computer: words are spelled as they sound again"
+  it: "Elimina il modello della lingua da questo computer: le parole tornano a essere scritte come suonano"
 settings.mcp_enabled:
   en: Let AI agents work in this window (MCP)
   it: Consenti agli agenti AI di lavorare in questa finestra (MCP)

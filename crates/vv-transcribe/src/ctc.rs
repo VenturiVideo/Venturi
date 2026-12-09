@@ -15,7 +15,7 @@ pub(crate) struct FrameWord {
 
 /// The model often emits no delimiter across a pause: this many blank
 /// frames (0.2 s) end a word too.
-const SPLITTING_BLANKS: usize = 10;
+pub(crate) const SPLITTING_BLANKS: usize = 10;
 
 fn softmax_max(logits: &[f32]) -> (usize, f32) {
     let (best, max) = logits

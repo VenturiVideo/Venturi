@@ -36,7 +36,10 @@ pub struct Cache {
 /// What is transcribed of a stream so far in `language`, without
 /// transcribing anything.
 pub fn cached(content_hash: u64, stream: usize, language: &Language) -> Cache {
-    load_cache(&cache_path(content_hash, stream, language), language)
+    load_cache(
+        &cache_path(content_hash, stream, language),
+        &model_id(language),
+    )
 }
 
 fn models_dir() -> PathBuf {
@@ -46,7 +49,24 @@ fn models_dir() -> PathBuf {
 /// Whether the weights of `language` are downloaded: transcribing in it
 /// needs no network.
 pub fn installed(language: &Language) -> bool {
-    vv_transcribe::download::weights_present(&models_dir(), language)
+    vv_transcribe::download::present(&models_dir(), &language.weights())
+}
+
+/// Whether the language model of `language` is downloaded: transcripts
+/// then spell words from its vocabulary.
+pub fn lm_installed(language: &Language) -> bool {
+    language
+        .lm_file()
+        .is_some_and(|file| vv_transcribe::download::present(&models_dir(), &file))
+}
+
+/// The transcripts of another are redone.
+fn model_id(language: &Language) -> String {
+    if lm_installed(language) {
+        format!("{}+lm", language.repo)
+    } else {
+        language.repo.into()
+    }
 }
 
 pub fn installed_languages() -> Vec<&'static Language> {
@@ -59,7 +79,18 @@ pub fn install(
     language: &Language,
     on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
 ) -> Result<(), String> {
-    vv_transcribe::download::ensure_weights(&models_dir(), language, on_progress).map(drop)
+    vv_transcribe::download::ensure(&models_dir(), &language.weights(), on_progress).map(drop)
+}
+
+/// Downloads the language model of `language` unless it is there.
+pub fn install_lm(
+    language: &Language,
+    on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let file = language
+        .lm_file()
+        .ok_or_else(|| format!("{} has no language model", language.name))?;
+    vv_transcribe::download::ensure(&models_dir(), &file, on_progress).map(drop)
 }
 
 /// Next to the weights rather than in the app's settings: an MCP server
@@ -84,9 +115,18 @@ pub fn set_default_language(language: &Language) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Deletes the weights of `language`; its transcripts stay cached.
+/// Deletes the weights of `language` and its language model; its
+/// transcripts stay cached.
 pub fn uninstall(language: &Language) -> Result<(), String> {
-    vv_transcribe::download::remove_weights(&models_dir(), language)
+    uninstall_lm(language)?;
+    vv_transcribe::download::remove(&models_dir(), &language.weights())
+}
+
+pub fn uninstall_lm(language: &Language) -> Result<(), String> {
+    match language.lm_file() {
+        Some(file) => vv_transcribe::download::remove(&models_dir(), &file),
+        None => Ok(()),
+    }
 }
 
 fn cache_path(content_hash: u64, stream: usize, language: &Language) -> PathBuf {
@@ -96,13 +136,13 @@ fn cache_path(content_hash: u64, stream: usize, language: &Language) -> PathBuf 
     ))
 }
 
-fn load_cache(path: &Path, language: &Language) -> Cache {
+fn load_cache(path: &Path, model: &str) -> Cache {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
-        .filter(|cache| cache.model == language.repo)
+        .filter(|cache| cache.model == model)
         .unwrap_or_else(|| Cache {
-            model: language.repo.into(),
+            model: model.into(),
             ..Cache::default()
         })
 }
@@ -205,17 +245,12 @@ fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, Str
 
 /// Adds the words of `span` to the cache on disk, under a lock: an MCP
 /// server may be transcribing other parts of the same stream meanwhile.
-fn commit(
-    path: &Path,
-    language: &Language,
-    span: (f64, f64),
-    words: Vec<Word>,
-) -> Result<Cache, String> {
+fn commit(path: &Path, model: &str, span: (f64, f64), words: Vec<Word>) -> Result<Cache, String> {
     let dir = path.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = std::fs::File::create(path.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut cache = load_cache(path, language);
+    let mut cache = load_cache(path, model);
     cache
         .words
         .retain(|w| !(span.0..span.1).contains(&midpoint(w)));
@@ -227,7 +262,8 @@ fn commit(
 }
 
 /// The words of `range` (seconds of the stream) in `language`, those whose
-/// middle falls in it. Downloads the language's model if needed.
+/// middle falls in it. Downloads the language's model if needed, and
+/// decodes with its language model if that is installed.
 pub fn media_transcript(
     path: &Path,
     content_hash: u64,
@@ -237,14 +273,23 @@ pub fn media_transcript(
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
     let cache_file = cache_path(content_hash, stream, language);
-    let mut cache = load_cache(&cache_file, language);
+    let model_id = model_id(language);
+    let mut cache = load_cache(&cache_file, &model_id);
     let todo = missing(&cache.spans, range.clone());
     if !todo.is_empty() {
         let weights =
-            vv_transcribe::download::ensure_weights(&models_dir(), language, |bytes, total| {
+            vv_transcribe::download::ensure(&models_dir(), &language.weights(), |bytes, total| {
                 on_progress(Progress::Downloading { bytes, total })
             })?;
         let model = vv_transcribe::Model::shared(&weights, language)?;
+        let lm = match language.lm_file() {
+            Some(file) if model_id != language.repo => {
+                Some(vv_transcribe::lm::LanguageModel::shared(
+                    &vv_transcribe::download::path(&models_dir(), &file),
+                )?)
+            }
+            _ => None,
+        };
         let windows = todo.iter().flat_map(|&(start, end)| {
             let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
             (0..count).map(move |i| {
@@ -257,7 +302,7 @@ pub fn media_transcript(
         for (start, end) in windows {
             let from = (start - MARGIN_SECS).max(0.0);
             let samples = decode(path, stream, from..end + MARGIN_SECS)?;
-            let words = vv_transcribe::transcribe(&model, &samples, |secs| {
+            let words = vv_transcribe::transcribe(&model, lm.as_deref(), &samples, |secs| {
                 let secs = (secs - (start - from)).clamp(0.0, end - start);
                 on_progress(Progress::Transcribing {
                     secs: done + secs,
@@ -274,7 +319,7 @@ pub fn media_transcript(
                 })
                 .filter(|w| (start..end).contains(&midpoint(w)))
                 .collect();
-            cache = commit(&cache_file, language, (start, end), words)?;
+            cache = commit(&cache_file, &model_id, (start, end), words)?;
         }
     }
     Ok(cache
