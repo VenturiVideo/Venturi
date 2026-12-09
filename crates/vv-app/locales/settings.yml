@@ -69,6 +69,24 @@ settings.transcript_size:
 settings.transcript_download:
   en: Download
   it: Scarica
+settings.engine:
+  en: Engine
+  it: Motore
+settings.engine_parakeet:
+  en: "Parakeet (GPU, all languages)"
+  it: "Parakeet (GPU, tutte le lingue)"
+settings.engine_parakeet_hint:
+  en: "Detects the language itself, spells words well, and keeps false starts and repeats. Runs on any GPU through Vulkan, on the CPU otherwise."
+  it: "Rileva da sé la lingua, scrive bene le parole e conserva incizi e ripetizioni. Funziona su qualsiasi GPU tramite Vulkan, sulla CPU negli altri casi."
+settings.engine_ctc:
+  en: "Per-language model (CPU)"
+  it: "Modello per lingua (CPU)"
+settings.engine_languages_note:
+  en: "The languages below are used only by the per-language engine."
+  it: "Le lingue qui sotto servono solo al motore per lingua."
+settings.engine_in_use:
+  en: "A Parakeet transcription is going on"
+  it: "È in corso una trascrizione con Parakeet"
 settings.mcp_enabled:
   en: Let AI agents work in this window (MCP)
   it: Consenti agli agenti AI di lavorare in questa finestra (MCP)

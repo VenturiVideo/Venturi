@@ -1,0 +1,9 @@
+NVIDIA Parakeet TDT 0.6B v3
+by NVIDIA, licence CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+Source: https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+ONNX conversion by istupakov: https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx
+Downloaded at first use; not modified.
+
+ONNX Runtime
+Copyright (c) Microsoft Corporation
+MIT licence: https://github.com/microsoft/onnxruntime

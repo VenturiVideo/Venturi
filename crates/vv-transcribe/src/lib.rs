@@ -18,6 +18,9 @@ compile_error!(
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 pub mod parakeet;
 
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+pub mod parakeet_download;
+
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -29,7 +32,18 @@ pub use model::Model;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 /// The model's graph and vocabs are built in: their notice and Apache-2.0
-/// license go to everyone who gets the app.
+/// license go to everyone who gets the app. With a Parakeet feature, the
+/// downloaded model's notice and ONNX Runtime's go too.
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+pub const NOTICE: &str = concat!(
+    include_str!("../model/NOTICE"),
+    "\n",
+    include_str!("../model/LICENSE-APACHE"),
+    "\n",
+    include_str!("../model/NOTICE-parakeet"),
+);
+
+#[cfg(not(any(feature = "parakeet-webgpu", feature = "parakeet-cuda")))]
 pub const NOTICE: &str = concat!(
     include_str!("../model/NOTICE"),
     "\n",

@@ -73,6 +73,12 @@ cargo build -p vv-app --release  # release (optimised, much slower to compile)
 The first build is slow (`ffmpeg-next`'s bindgen + compiling `wgpu`);
 subsequent ones are incremental.
 
+With `--features parakeet-webgpu`, the app also offers the Parakeet
+transcription engine (settings, Transcript): one multilingual model on the
+GPU, downloaded at first use. The feature only exists on x86_64, where the
+prebuilt WebGPU backend is; `vv-transcribe` also has `parakeet-cuda`, for
+NVIDIA GPUs through CUDA.
+
 ## Run
 
 ```sh

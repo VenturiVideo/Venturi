@@ -8,7 +8,7 @@ use super::*;
 use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
 use vv_session::transcript::{
-    self, Cache, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
+    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
 
 /// A pause this long sits on a line of its own.
@@ -32,7 +32,9 @@ struct Job {
     events: mpsc::Receiver<JobEvent>,
     progress: Option<Progress>,
     keys: Vec<StreamKey>,
-    language: &'static Language,
+    engine: Engine,
+    /// `None` under Parakeet, which detects the language itself.
+    language: Option<&'static Language>,
 }
 
 #[derive(Clone, Copy)]
@@ -149,7 +151,9 @@ fn audio_tracks(tl: &Timeline) -> Vec<usize> {
 
 impl TranscriptPanel {
     pub(crate) fn job_language(&self) -> Option<&'static str> {
-        self.job.as_ref().map(|job| job.language.code)
+        self.job
+            .as_ref()
+            .map(|job| job.language.map_or(crate::langpacks::PARAKEET, |l| l.code))
     }
 
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
@@ -199,7 +203,8 @@ impl VenturiApp {
     fn start_transcription(
         &mut self,
         ctx: &egui::Context,
-        language: &'static Language,
+        engine: Engine,
+        language: Option<&'static Language>,
         needs: Vec<Need>,
     ) {
         let (tx, events) = mpsc::channel();
@@ -216,6 +221,7 @@ impl VenturiApp {
                         &need.path,
                         need.key.0,
                         need.key.1,
+                        engine,
                         language,
                         range.clone(),
                         |progress| {
@@ -249,12 +255,14 @@ impl VenturiApp {
             events,
             progress: None,
             keys,
+            engine,
             language,
         });
         self.transcript_panel.error = None;
     }
 
     pub(crate) fn poll_transcription(&mut self) {
+        let engine = self.langpacks.engine();
         let panel = &mut self.transcript_panel;
         let Some(job) = &mut panel.job else {
             return;
@@ -267,11 +275,11 @@ impl VenturiApp {
             }
         }
         if let Some(result) = finished {
-            // Of another language if it was switched meanwhile: read when
-            // switched back.
-            if panel.streams_language == Some(job.language.code) {
+            // Of another language or engine if it was switched meanwhile:
+            // read when switched back.
+            if panel.streams_language == job.language.map(|l| l.code) && engine == job.engine {
                 for &key in &job.keys {
-                    let cache = transcript::cached(key.0, key.1, job.language);
+                    let cache = transcript::cached(key.0, key.1, job.engine, job.language);
                     panel.streams.insert(key, cache);
                     panel.streams_revision += 1;
                 }
@@ -408,7 +416,11 @@ impl VenturiApp {
             ui.label(t!("transcript.no_audio"));
             return None;
         };
-        let language = self.transcript_language();
+        let engine = self.langpacks.engine();
+        let language = match engine {
+            Engine::Parakeet => None,
+            Engine::Ctc => self.transcript_language(),
+        };
         let panel = &mut self.transcript_panel;
         if panel.streams_language != language.map(|l| l.code) {
             panel.streams_language = language.map(|l| l.code);
@@ -416,7 +428,7 @@ impl VenturiApp {
             panel.streams_revision += 1;
             panel.selection = None;
         }
-        let Some(language) = language else {
+        if language.is_none() && engine == Engine::Ctc {
             let action = self.transcript_header(ui, timeline_id, track, None, 0.0);
             if action.open_settings {
                 self.open_settings(settings_dialog::Section::Transcript);
@@ -424,13 +436,13 @@ impl VenturiApp {
             ui.separator();
             ui.label(t!("transcript.no_language"));
             return None;
-        };
+        }
         let needs = self.transcript_needs(timeline_id, track);
         let panel = &mut self.transcript_panel;
         for need in &needs {
             if let std::collections::hash_map::Entry::Vacant(entry) = panel.streams.entry(need.key)
             {
-                entry.insert(transcript::cached(need.key.0, need.key.1, language));
+                entry.insert(transcript::cached(need.key.0, need.key.1, engine, language));
                 panel.streams_revision += 1;
             }
         }
@@ -455,13 +467,12 @@ impl VenturiApp {
         let panel = &self.transcript_panel;
         let here = (self.session.epoch(), timeline_id, track);
         if !missing.is_empty() && panel.job.is_none() && panel.auto == Some(here) {
-            self.start_transcription(ui.ctx(), language, missing);
+            self.start_transcription(ui.ctx(), engine, language, missing);
         } else {
-            let action =
-                self.transcript_header(ui, timeline_id, track, Some(language), missing_secs);
+            let action = self.transcript_header(ui, timeline_id, track, language, missing_secs);
             if action.transcribe {
                 self.transcript_panel.auto = Some(here);
-                self.start_transcription(ui.ctx(), language, missing);
+                self.start_transcription(ui.ctx(), engine, language, missing);
             }
             if action.cut {
                 self.cut_transcript_selection();
@@ -485,6 +496,7 @@ impl VenturiApp {
         let mut action = HeaderAction::default();
         let cut = self.transcript_cut();
         let installed = self.langpacks.installed().to_vec();
+        let engine = self.langpacks.engine();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
         let panel = &mut self.transcript_panel;
@@ -556,7 +568,7 @@ impl VenturiApp {
                     _ => t!("transcript.cut_hint"),
                 })
                 .clicked();
-            if language.is_none() {
+            if language.is_none() && engine == Engine::Ctc {
                 action.open_settings = ui
                     .button(t!("transcript.get_language"))
                     .on_hover_text(t!("transcript.get_language_hint"))

@@ -234,17 +234,23 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
         Ok(language) => language,
         Err(e) => return fail(e),
     };
+    let engine = vv_session::transcript::engine();
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
     let pause = default_pause(&args, fps);
     let detail = args.detail;
     on_worker(session, move || {
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
-        let words =
-            vv_session::transcript::media_transcript(&path, hash, stream, language, range, |_| {
-                std::ops::ControlFlow::Continue(())
-            })
-            .map_err(ToolError)?;
+        let words = vv_session::transcript::media_transcript(
+            &path,
+            hash,
+            stream,
+            engine,
+            language,
+            range,
+            |_| std::ops::ControlFlow::Continue(()),
+        )
+        .map_err(ToolError)?;
         let words: Vec<_> = words
             .into_iter()
             .map(|w| FrameWord {
@@ -258,7 +264,7 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
         let mut value = json!({
             "media_id": media_id,
             "stream": stream,
-            "language": language.code,
+            "language": language.map(|l| l.code),
             "fps": crate::json::fps_json(fps),
             "start": start,
             "end": end,
@@ -298,6 +304,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         Ok(language) => language,
         Err(e) => return fail(e),
     };
+    let engine = transcript::engine();
     let fps = tl.fps;
     let pause = default_pause(&args, fps);
     let detail = args.detail;
@@ -316,6 +323,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                     &need.path,
                     hash,
                     stream,
+                    engine,
                     language,
                     range.clone(),
                     |_| std::ops::ControlFlow::Continue(()),
@@ -325,7 +333,12 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         }
         let caches: std::collections::HashMap<_, _> = needs
             .iter()
-            .map(|n| (n.key, transcript::cached(n.key.0, n.key.1, language)))
+            .map(|n| {
+                (
+                    n.key,
+                    transcript::cached(n.key.0, n.key.1, engine, language),
+                )
+            })
             .collect();
         let words: Vec<_> = transcript::track_words(&snapshot, timeline, track, |key| {
             caches.get(&key).map(|cache| cache.words.as_slice())
@@ -344,7 +357,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
             "timeline_id": timeline_id,
             "track": track_name,
             "revision": revision,
-            "language": language.code,
+            "language": language.map(|l| l.code),
             "fps": crate::json::fps_json(fps),
             "start": start,
             "end": end,
@@ -451,10 +464,12 @@ fn transcript_items(
     }
 }
 
+/// The language to transcribe in: the one asked for, or the default. `None`
+/// for the Parakeet engine, which detects the language itself.
 fn transcript_language(
     code: Option<&str>,
-) -> Result<&'static vv_session::transcript::Language, String> {
-    use vv_session::transcript::{LANGUAGES, default_language, language};
+) -> Result<Option<&'static vv_session::transcript::Language>, String> {
+    use vv_session::transcript::{Engine, LANGUAGES, default_language, engine, language};
     let codes = || {
         LANGUAGES
             .iter()
@@ -463,10 +478,11 @@ fn transcript_language(
             .join(", ")
     };
     match code {
-        Some(code) => {
-            language(code).ok_or_else(|| format!("no model for `{code}`: pass one of {}", codes()))
-        }
-        None => default_language().ok_or_else(|| {
+        Some(code) => language(code)
+            .map(Some)
+            .ok_or_else(|| format!("no model for `{code}`: pass one of {}", codes())),
+        None if engine() == Engine::Parakeet => Ok(None),
+        None => default_language().map(Some).ok_or_else(|| {
             format!(
                 "no transcription language is installed: pass `language` (one of {}) to \
                  download it (1.2 GB), or install one in Venturi's settings",

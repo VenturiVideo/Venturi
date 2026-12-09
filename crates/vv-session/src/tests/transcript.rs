@@ -93,18 +93,31 @@ fn a_cache_of_another_model_is_discarded() {
 fn the_cache_file_and_model_are_separate_per_engine() {
     let italian = language("it").unwrap();
     assert_eq!(
-        cache_file_name(7, 0, italian, Engine::Ctc),
-        "0000000000000007_0_it.json"
+        cache_file_name(7, 0, Some(italian), Engine::Ctc).as_deref(),
+        Some("0000000000000007_0_it.json")
     );
     assert_eq!(
-        cache_file_name(7, 0, italian, Engine::Parakeet),
-        "0000000000000007_0_it_parakeet.json"
+        cache_file_name(7, 0, None, Engine::Parakeet).as_deref(),
+        Some("0000000000000007_0_parakeet.json"),
+        "Parakeet's cache carries no language: it detects it"
     );
-    assert_eq!(model_name(Engine::Ctc, italian), italian.repo);
     assert_eq!(
-        model_name(Engine::Parakeet, italian),
-        "parakeet-tdt-0.6b-v3"
+        cache_file_name(7, 0, None, Engine::Ctc),
+        None,
+        "the CTC engine has no file without a language"
     );
+    assert_eq!(model_name(Engine::Ctc, Some(italian)), italian.repo);
+    assert_eq!(model_name(Engine::Parakeet, None), "parakeet-tdt-0.6b-v3");
+}
+
+#[test]
+fn the_engine_round_trips_through_its_name() {
+    for engine in [Engine::Ctc, Engine::Parakeet] {
+        assert_eq!(parse_engine(engine.name()), Some(engine));
+    }
+    assert_eq!(parse_engine(" parakeet "), Some(Engine::Parakeet));
+    assert_eq!(parse_engine("gpu"), None);
+    assert_eq!(Engine::default(), Engine::Ctc);
 }
 
 #[test]
@@ -352,12 +365,20 @@ fn a_headless_transcript_of_a_real_clip() {
     // Two content hashes: the second call finds no cache and must load
     // the model again.
     for content_hash in [0, 1] {
-        let words = media_transcript(&wav, content_hash, 0, language, 0.0..30.0, |progress| {
-            if let Progress::Transcribing { secs, total } = progress {
-                eprintln!("{secs:.1}/{total:.1} s");
-            }
-            ControlFlow::Continue(())
-        })
+        let words = media_transcript(
+            &wav,
+            content_hash,
+            0,
+            engine(),
+            Some(language),
+            0.0..30.0,
+            |progress| {
+                if let Progress::Transcribing { secs, total } = progress {
+                    eprintln!("{secs:.1}/{total:.1} s");
+                }
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         for w in &words {
             println!(

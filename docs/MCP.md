@@ -250,6 +250,13 @@ Transcribe again after cutting: it answers at once.
 picked in Venturi's settings (Transcript), or the only language installed.
 A language not installed yet is downloaded first.
 
+Which engine transcribes is the Engine setting (Transcript), or the
+`VV_TRANSCRIBE_ENGINE` environment variable (`ctc` or `parakeet`): the
+per-language models described below, or Parakeet, one multilingual model
+that runs on the GPU and falls back to the CPU. Parakeet detects the
+language itself, so `language` is ignored; it keeps false starts and
+repeated takes, and writes punctuation.
+
 - **Verbatim, with times to about 20 ms.** The model is a CTC one, one per
   language (for Italian
   [wav2vec2-large-xlsr-53-italian](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian)):

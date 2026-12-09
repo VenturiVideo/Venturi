@@ -6,10 +6,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
-use vv_session::transcript::{self, Language};
+use vv_session::transcript::{self, Engine, Language};
+
+/// What `in_use` holds while a Parakeet job runs, and what the settings
+/// confirm against: no language code can be it.
+pub(crate) const PARAKEET: &str = "parakeet";
 
 struct Download {
     language: &'static Language,
+    bytes: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    done: mpsc::Receiver<Result<(), String>>,
+}
+
+/// The model download, of which only one goes on at a time.
+struct ParakeetDownload {
     bytes: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     done: mpsc::Receiver<Result<(), String>>,
@@ -21,7 +32,9 @@ pub(crate) struct Langpacks {
     loaded: bool,
     installed: Vec<&'static Language>,
     default: Option<&'static Language>,
+    engine: Engine,
     downloads: Vec<Download>,
+    parakeet: Option<ParakeetDownload>,
     /// Of the transcription going on: removing it would make the job
     /// download it again.
     pub(crate) in_use: Option<&'static str>,
@@ -49,12 +62,26 @@ impl Langpacks {
         self.loaded = true;
         self.installed = transcript::installed_languages();
         self.default = transcript::default_language();
+        self.engine = transcript::engine();
     }
 
     /// In the order of `transcript::LANGUAGES`.
     pub(crate) fn installed(&mut self) -> &[&'static Language] {
         self.load();
         &self.installed
+    }
+
+    /// The engine transcribing, as last read from disk.
+    pub(crate) fn engine(&mut self) -> Engine {
+        self.load();
+        self.engine
+    }
+
+    pub(crate) fn set_engine(&mut self, engine: Engine) {
+        match transcript::set_engine(engine) {
+            Ok(()) => self.engine = engine,
+            Err(e) => self.error = Some(e),
+        }
     }
 
     pub(crate) fn is_installed(&mut self, language: &Language) -> bool {
@@ -133,6 +160,61 @@ impl Langpacks {
         self.refresh();
     }
 
+    /// `(bytes, total)` of the Parakeet model download, if one is going on.
+    pub(crate) fn parakeet_progress(&self) -> Option<(u64, u64)> {
+        let download = self.parakeet.as_ref()?;
+        (!download.cancel.load(Ordering::Relaxed)).then_some((
+            download.bytes.load(Ordering::Relaxed),
+            transcript::parakeet_size(),
+        ))
+    }
+
+    pub(crate) fn download_parakeet(&mut self, ctx: &egui::Context) {
+        if self.parakeet_progress().is_some() {
+            return;
+        }
+        let bytes = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, done) = mpsc::channel();
+        let (thread_bytes, thread_cancel, ctx) = (bytes.clone(), cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut last_mb = 0;
+            let result = transcript::install_parakeet(|done, _| {
+                thread_bytes.store(done, Ordering::Relaxed);
+                if done >> 20 != last_mb {
+                    last_mb = done >> 20;
+                    ctx.request_repaint();
+                }
+                if thread_cancel.load(Ordering::Relaxed) {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.error = None;
+        self.parakeet = Some(ParakeetDownload {
+            bytes,
+            cancel,
+            done,
+        });
+    }
+
+    /// Hidden at once, like the language downloads'.
+    pub(crate) fn cancel_parakeet(&mut self) {
+        if let Some(download) = &self.parakeet {
+            download.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn remove_parakeet(&mut self) {
+        if let Err(e) = transcript::uninstall_parakeet() {
+            self.error = Some(e);
+        }
+    }
+
     /// Picks up the downloads that ended.
     pub(crate) fn poll(&mut self) {
         let mut ended = false;
@@ -155,6 +237,24 @@ impl Langpacks {
         });
         if ended {
             self.refresh();
+        }
+        // Copied out before the slot goes: no refresh here, or the engine
+        // could switch under a transcription going on.
+        let parakeet = self
+            .parakeet
+            .as_ref()
+            .and_then(|d| match d.done.try_recv() {
+                Ok(result) => Some((result, d.cancel.load(Ordering::Relaxed))),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some((Ok(()), true)),
+            });
+        if let Some((result, cancelled)) = parakeet {
+            self.parakeet = None;
+            if let Err(e) = result
+                && !cancelled
+            {
+                error = Some(format!("Parakeet: {e}"));
+            }
         }
         if error.is_some() {
             self.error = error;

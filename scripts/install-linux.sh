@@ -38,7 +38,8 @@ refresh_caches() {
 }
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    rm -f "$PREFIX/bin/vv-app" "$BIN" "$DESKTOP" "$MIME/packages/venturi.xml"
+    rm -f "$PREFIX/bin/vv-app" "$BIN" "$DESKTOP" "$MIME/packages/venturi.xml" \
+        "$PREFIX/lib/libwebgpu_dawn.so"
     for icon in "$ICONS"/*/apps/venturi.{png,svg}; do
         rm -f -- "$icon"
     done
@@ -48,11 +49,23 @@ if [ "$UNINSTALL" -eq 1 ]; then
 fi
 
 TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+# Parakeet runs on the GPU where the prebuilt WebGPU backend exists: on
+# x86_64. Other architectures build without the Parakeet engine.
 if [ ! -x "$TARGET_DIR/release/vv-app" ]; then
-    cargo build -p vv-app --release
+    if [ "$(uname -m)" = "x86_64" ]; then
+        cargo build -p vv-app --release --features parakeet-webgpu
+    else
+        cargo build -p vv-app --release
+    fi
 fi
 
 install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
+if [ -e "$TARGET_DIR/release/libwebgpu_dawn.so" ]; then
+    # Where the binary's runpath ($ORIGIN/../lib) looks for it; install
+    # follows the symlink ort's copy-dylibs leaves into its cache.
+    install -Dm644 "$TARGET_DIR/release/libwebgpu_dawn.so" \
+        "$PREFIX/lib/libwebgpu_dawn.so"
+fi
 LEGACY_REPLACED=0
 if [ -e "$PREFIX/bin/vv-app" ]; then
     rm -f "$PREFIX/bin/vv-app"

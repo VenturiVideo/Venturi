@@ -37,9 +37,11 @@ fn main() {
     }
 
     // ort's copy-dylibs puts libwebgpu_dawn.so next to the binary, but
-    // nothing points the loader there: $ORIGIN does. The linker must get
-    // it literally, for the dynamic linker to expand at run time.
+    // nothing points the loader there: $ORIGIN does, and $ORIGIN/../lib
+    // for the installs that keep libraries apart from the binary
+    // ($PREFIX/lib, the AppImage's usr/lib). The linker must get it
+    // literally, for the dynamic linker to expand at run time.
     if std::env::var_os("CARGO_FEATURE_PARAKEET_WEBGPU").is_some() {
-        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN:$ORIGIN/../lib");
     }
 }

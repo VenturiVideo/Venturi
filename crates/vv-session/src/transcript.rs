@@ -1,6 +1,6 @@
 //! Transcripts of media streams, word by word with their times. Cached per
-//! file, stream and language: a request transcribes only what no earlier one
-//! did.
+//! file, stream and language — or engine, since Parakeet detects the
+//! language itself: a request transcribes only what no earlier one did.
 
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -22,42 +22,142 @@ const WINDOW_SECS: f64 = 120.0;
 /// The engine writing the transcripts: the CTC model under tract, or
 /// Parakeet on the GPU. Their caches never mix: file names and `model`
 /// fields differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Engine {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Engine {
+    /// The per-language models, run on the CPU under tract.
+    #[default]
     Ctc,
+    /// Parakeet, which detects the language itself.
     Parakeet,
 }
 
-/// Parakeet transcribes, unless `VV_TRANSCRIBE_ENGINE=ctc` picks CTC;
-/// without the feature the crate cannot run Parakeet, so always CTC.
-fn use_parakeet() -> bool {
-    #[cfg(feature = "parakeet-webgpu")]
-    {
-        !std::env::var("VV_TRANSCRIBE_ENGINE").is_ok_and(|engine| engine == "ctc")
+impl Engine {
+    /// The name it is saved and overridden under.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ctc => "ctc",
+            Self::Parakeet => "parakeet",
+        }
     }
-    #[cfg(not(feature = "parakeet-webgpu"))]
-    {
-        false
+
+    /// Whether this build can run it: only Parakeet needs a feature.
+    fn available(self) -> bool {
+        self == Self::Ctc || parakeet_available()
     }
 }
 
-fn engine() -> Engine {
-    if use_parakeet() {
-        Engine::Parakeet
-    } else {
-        Engine::Ctc
+/// The engine a saved value or `VV_TRANSCRIBE_ENGINE` names, if any.
+fn parse_engine(value: &str) -> Option<Engine> {
+    match value.trim() {
+        "ctc" => Some(Engine::Ctc),
+        "parakeet" => Some(Engine::Parakeet),
+        _ => None,
     }
+}
+
+/// Next to the default language: an MCP server without the app follows
+/// it, too.
+fn engine_path() -> PathBuf {
+    models_dir().join("engine")
+}
+
+/// The engine transcribing: `VV_TRANSCRIBE_ENGINE` overrides, then the
+/// saved choice, then Parakeet when its model is installed, else CTC. An
+/// unknown or unavailable choice is ignored, as if it were not set.
+pub fn engine() -> Engine {
+    let picked = std::env::var("VV_TRANSCRIBE_ENGINE")
+        .ok()
+        .and_then(|engine| parse_engine(&engine))
+        .or_else(|| {
+            std::fs::read_to_string(engine_path())
+                .ok()
+                .and_then(|engine| parse_engine(&engine))
+        })
+        .filter(|engine| engine.available());
+    picked.unwrap_or_else(|| {
+        if parakeet_available() && parakeet_installed() {
+            Engine::Parakeet
+        } else {
+            Engine::Ctc
+        }
+    })
+}
+
+/// Saves `engine` as the choice, next to the models.
+pub fn set_engine(engine: Engine) -> Result<(), String> {
+    let path = engine_path();
+    std::fs::create_dir_all(models_dir())
+        .and_then(|()| std::fs::write(&path, engine.name()))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The Parakeet model: its folder under `models_dir()`, and the name its
 /// caches carry.
 const PARAKEET_MODEL: &str = "parakeet-tdt-0.6b-v3";
 
+#[cfg(feature = "parakeet-webgpu")]
+fn parakeet_dir() -> PathBuf {
+    models_dir().join(PARAKEET_MODEL)
+}
+
+/// Whether this build can run Parakeet: only with the `parakeet-webgpu`
+/// feature.
+pub fn parakeet_available() -> bool {
+    cfg!(feature = "parakeet-webgpu")
+}
+
+/// Whether the Parakeet model is downloaded.
+#[cfg(feature = "parakeet-webgpu")]
+pub fn parakeet_installed() -> bool {
+    vv_transcribe::parakeet_download::installed(&parakeet_dir())
+}
+#[cfg(not(feature = "parakeet-webgpu"))]
+pub fn parakeet_installed() -> bool {
+    false
+}
+
+/// Downloads the Parakeet model unless it is there; `on_progress(bytes,
+/// total)` can stop the download.
+#[cfg(feature = "parakeet-webgpu")]
+pub fn install_parakeet(
+    on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<(), String> {
+    vv_transcribe::parakeet_download::install(&parakeet_dir(), on_progress)
+}
+#[cfg(not(feature = "parakeet-webgpu"))]
+pub fn install_parakeet(
+    _on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> Result<(), String> {
+    Err("the Parakeet engine needs the parakeet-webgpu feature".into())
+}
+
+/// Deletes the Parakeet model; its transcripts stay cached.
+#[cfg(feature = "parakeet-webgpu")]
+pub fn uninstall_parakeet() -> Result<(), String> {
+    vv_transcribe::parakeet_download::uninstall(&parakeet_dir())
+}
+#[cfg(not(feature = "parakeet-webgpu"))]
+pub fn uninstall_parakeet() -> Result<(), String> {
+    Err("the Parakeet engine needs the parakeet-webgpu feature".into())
+}
+
+/// The Parakeet model's size on disk; 0 where the feature is off.
+pub fn parakeet_size() -> u64 {
+    #[cfg(feature = "parakeet-webgpu")]
+    {
+        vv_transcribe::parakeet_download::TOTAL_SIZE
+    }
+    #[cfg(not(feature = "parakeet-webgpu"))]
+    {
+        0
+    }
+}
+
 /// The model a cache was written by: the engine's, so the words of one
 /// engine are never read as the other's.
-fn model_name(engine: Engine, language: &Language) -> String {
+fn model_name(engine: Engine, language: Option<&Language>) -> String {
     match engine {
-        Engine::Ctc => language.repo.into(),
+        Engine::Ctc => language.map_or_else(String::new, |language| language.repo.into()),
         Engine::Parakeet => PARAKEET_MODEL.into(),
     }
 }
@@ -77,14 +177,23 @@ pub struct Cache {
     pub words: Vec<Word>,
 }
 
-/// What is transcribed of a stream so far in `language`, without
-/// transcribing anything.
-pub fn cached(content_hash: u64, stream: usize, language: &Language) -> Cache {
-    let engine = engine();
-    load_cache(
-        &cache_path(content_hash, stream, language, engine),
-        &model_name(engine, language),
-    )
+/// What `engine` has transcribed of a stream so far, without transcribing
+/// anything: empty where it has none. `language` is the one the CTC engine
+/// needs; Parakeet detects the language itself and ignores it.
+pub fn cached(
+    content_hash: u64,
+    stream: usize,
+    engine: Engine,
+    language: Option<&Language>,
+) -> Cache {
+    let language = match engine {
+        Engine::Parakeet => None,
+        Engine::Ctc => language,
+    };
+    let Some(cache_file) = cache_path(content_hash, stream, language, engine) else {
+        return Cache::default();
+    };
+    load_cache(&cache_file, &model_name(engine, language))
 }
 
 fn models_dir() -> PathBuf {
@@ -137,26 +246,32 @@ pub fn uninstall(language: &Language) -> Result<(), String> {
     vv_transcribe::download::remove_weights(&models_dir(), language)
 }
 
-/// The cache file's name: the stream, the language, and a `_parakeet`
-/// suffix when Parakeet wrote it, so the two engines keep apart.
+/// The cache file's name: the stream, the language, or `parakeet` for the
+/// engine that detects the language itself, so the two engines keep apart.
+/// `None` for the CTC engine without a language: it has no file to read.
 fn cache_file_name(
     content_hash: u64,
     stream: usize,
-    language: &Language,
+    language: Option<&Language>,
     engine: Engine,
-) -> String {
-    let suffix = match engine {
-        Engine::Ctc => "",
-        Engine::Parakeet => "_parakeet",
-    };
-    format!(
-        "{content_hash:016x}_{stream}_{}{suffix}.json",
-        language.code
-    )
+) -> Option<String> {
+    match engine {
+        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet.json")),
+        Engine::Ctc => Some(format!(
+            "{content_hash:016x}_{stream}_{}.json",
+            language?.code
+        )),
+    }
 }
 
-fn cache_path(content_hash: u64, stream: usize, language: &Language, engine: Engine) -> PathBuf {
-    vv_media::cache_dir("transcripts").join(cache_file_name(content_hash, stream, language, engine))
+fn cache_path(
+    content_hash: u64,
+    stream: usize,
+    language: Option<&Language>,
+    engine: Engine,
+) -> Option<PathBuf> {
+    let name = cache_file_name(content_hash, stream, language, engine)?;
+    Some(vv_media::cache_dir("transcripts").join(name))
 }
 
 fn load_cache(path: &Path, model: &str) -> Cache {
@@ -311,15 +426,16 @@ impl EngineModel {
     }
 }
 
-/// The model `engine` transcribes with: the CTC weights are downloaded if
-/// missing, the Parakeet model is only read, never downloaded.
+/// The model `engine` transcribes with: its weights are downloaded if
+/// missing — the install skips the files already there — then read.
 fn engine_model(
     engine: Engine,
-    language: &'static Language,
+    language: Option<&'static Language>,
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<EngineModel, String> {
     match engine {
         Engine::Ctc => {
+            let language = language.ok_or("the CTC engine transcribes one language at a time")?;
             let weights = vv_transcribe::download::ensure_weights(
                 &models_dir(),
                 language,
@@ -330,7 +446,10 @@ fn engine_model(
             )?))
         }
         #[cfg(feature = "parakeet-webgpu")]
-        Engine::Parakeet => Ok(EngineModel::Parakeet(parakeet_shared()?)),
+        Engine::Parakeet => {
+            install_parakeet(|bytes, total| on_progress(Progress::Downloading { bytes, total }))?;
+            Ok(EngineModel::Parakeet(parakeet_shared()?))
+        }
         #[cfg(not(feature = "parakeet-webgpu"))]
         Engine::Parakeet => Err("the Parakeet engine needs the parakeet-webgpu feature".into()),
     }
@@ -342,42 +461,52 @@ fn engine_model(
 #[cfg(feature = "parakeet-webgpu")]
 fn parakeet_shared() -> Result<Arc<vv_transcribe::parakeet::Model>, String> {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     static SHARED: Mutex<Option<Arc<vv_transcribe::parakeet::Model>>> = Mutex::new(None);
+    static WARNED: AtomicBool = AtomicBool::new(false);
     // The lock is held across the load, so concurrent callers wait rather
     // than load a second model.
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(model) = shared.as_ref() {
         return Ok(model.clone());
     }
-    let dir = models_dir().join(PARAKEET_MODEL);
-    let encoder = dir.join("encoder-model.onnx");
-    if !encoder.is_file() {
-        return Err(format!(
-            "the Parakeet model is not installed: {} is missing",
-            encoder.display()
-        ));
-    }
-    let model = Arc::new(vv_transcribe::parakeet::Model::load(
-        &dir,
-        vv_transcribe::parakeet::Device::Gpu,
-    )?);
+    let dir = parakeet_dir();
+    let model =
+        match vv_transcribe::parakeet::Model::load(&dir, vv_transcribe::parakeet::Device::Gpu) {
+            Ok(model) => model,
+            Err(e) => {
+                // No GPU to reach (no adapter, old driver): say so once, then
+                // carry on on the CPU, which is slower but always there.
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    eprintln!("[parakeet] could not load on the GPU ({e}); running on the CPU");
+                }
+                vv_transcribe::parakeet::Model::load(&dir, vv_transcribe::parakeet::Device::Cpu)?
+            }
+        };
+    let model = Arc::new(model);
     *shared = Some(model.clone());
     Ok(model)
 }
 
-/// The words of `range` (seconds of the stream) in `language`, those whose
-/// middle falls in it. The CTC model is downloaded if needed; Parakeet
-/// must be installed already.
+/// The words of `range` (seconds of the stream) `engine` transcribes, those
+/// whose middle falls in it. The model is downloaded if needed; Parakeet
+/// ignores `language`, detecting it itself.
 pub fn media_transcript(
     path: &Path,
     content_hash: u64,
     stream: usize,
-    language: &'static Language,
+    engine: Engine,
+    language: Option<&'static Language>,
     range: Range<f64>,
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let engine = engine();
-    let cache_file = cache_path(content_hash, stream, language, engine);
+    let language = match engine {
+        Engine::Parakeet => None,
+        Engine::Ctc => language,
+    };
+    let Some(cache_file) = cache_path(content_hash, stream, language, engine) else {
+        return Err("no transcription language: the CTC engine needs one".into());
+    };
     let cache_model = model_name(engine, language);
     let mut cache = load_cache(&cache_file, &cache_model);
     let todo = missing(&cache.spans, range.clone());
