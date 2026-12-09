@@ -5,5 +5,4 @@ ONNX conversion by istupakov: https://huggingface.co/istupakov/parakeet-tdt-0.6b
 Downloaded at first use; not modified.
 
 ONNX Runtime
-Copyright (c) Microsoft Corporation
-MIT licence: https://github.com/microsoft/onnxruntime
+https://github.com/microsoft/onnxruntime

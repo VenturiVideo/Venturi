@@ -77,7 +77,7 @@ settings.engine_parakeet:
   it: "Parakeet (GPU, tutte le lingue)"
 settings.engine_parakeet_hint:
   en: "Detects the language itself, spells words well, and keeps false starts and repeats. Runs on any GPU through Vulkan, on the CPU otherwise."
-  it: "Rileva da sé la lingua, scrive bene le parole e conserva incizi e ripetizioni. Funziona su qualsiasi GPU tramite Vulkan, sulla CPU negli altri casi."
+  it: "Rileva da sé la lingua, scrive bene le parole e conserva falsi inizi e ripetizioni. Funziona su qualsiasi GPU tramite Vulkan, sulla CPU negli altri casi."
 settings.engine_ctc:
   en: "Per-language model (CPU)"
   it: "Modello per lingua (CPU)"

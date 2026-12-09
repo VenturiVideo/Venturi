@@ -41,6 +41,8 @@ pub const NOTICE: &str = concat!(
     include_str!("../model/LICENSE-APACHE"),
     "\n",
     include_str!("../model/NOTICE-parakeet"),
+    "\n",
+    include_str!("../model/LICENSE-onnxruntime"),
 );
 
 #[cfg(not(any(feature = "parakeet-webgpu", feature = "parakeet-cuda")))]

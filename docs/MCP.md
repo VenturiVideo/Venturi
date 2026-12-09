@@ -254,8 +254,8 @@ Which engine transcribes is the Engine setting (Transcript), or the
 `VV_TRANSCRIBE_ENGINE` environment variable (`ctc` or `parakeet`): the
 per-language models described below, or Parakeet, one multilingual model
 that runs on the GPU and falls back to the CPU. Parakeet detects the
-language itself, so `language` is ignored; it keeps false starts and
-repeated takes, and writes punctuation.
+language itself, so `language` is ignored and the response's `language` is
+then `null`; it keeps false starts and repeated takes, and writes punctuation.
 
 - **Verbatim, with times to about 20 ms.** The model is a CTC one, one per
   language (for Italian

@@ -316,16 +316,20 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
         detail: None,
         pause: None,
     };
-    assert_eq!(
-        error(
-            &mut session,
-            ToolCall::Transcribe(TranscribeArgs {
-                language: Some("xx".into()),
-                ..args(&audio, None, None, None)
-            })
-        ),
-        "no model for `xx`: pass one of en, es, fr, de, it, pt, nl, pl, ru, hu, el"
-    );
+    // Parakeet detects the language itself and ignores `language`, so an
+    // unknown code is refused only by CTC.
+    if vv_session::transcript::engine() == vv_session::transcript::Engine::Ctc {
+        assert_eq!(
+            error(
+                &mut session,
+                ToolCall::Transcribe(TranscribeArgs {
+                    language: Some("xx".into()),
+                    ..args(&audio, None, None, None)
+                })
+            ),
+            "no model for `xx`: pass one of en, es, fr, de, it, pt, nl, pl, ru, hu, el"
+        );
+    }
     assert_eq!(
         error(
             &mut session,

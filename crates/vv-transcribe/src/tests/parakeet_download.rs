@@ -1,4 +1,41 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+/// A directory unique to this run, removed on drop: a panic leaves nothing
+/// behind, and a reused pid or clock cannot collide with a stale one.
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vv-parakeet-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        TestDir(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
 
 #[test]
 fn the_sizes_add_up_to_the_total() {
@@ -23,8 +60,7 @@ fn the_files_are_the_five_the_model_needs() {
 
 #[test]
 fn installed_checks_the_five_files_and_sizes() {
-    let dir = std::env::temp_dir().join(format!("vv-parakeet-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = TestDir::new();
     assert!(!installed(&dir));
     for (n, (file, size, _)) in FILES.iter().enumerate() {
         // Sparse: only the length matters to `installed`.
@@ -44,5 +80,4 @@ fn installed_checks_the_five_files_and_sizes() {
     // A truncated file is not installed.
     fs::write(dir.join("vocab.txt"), vec![0u8; 10]).unwrap();
     assert!(!installed(&dir));
-    fs::remove_dir_all(&dir).unwrap();
 }

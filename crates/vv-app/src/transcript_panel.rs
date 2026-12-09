@@ -111,6 +111,9 @@ pub(crate) struct TranscriptPanel {
     language: Option<&'static Language>,
     /// The language of `streams`.
     streams_language: Option<&'static str>,
+    /// The engine `streams` is cached under: with no CTC language installed
+    /// `streams_language` is `None` for both engines.
+    streams_engine: Engine,
     /// Each stream's cache in `streams_language`, as last read from disk.
     streams: HashMap<StreamKey, Cache>,
     job: Option<Job>,
@@ -422,8 +425,9 @@ impl VenturiApp {
             Engine::Ctc => self.transcript_language(),
         };
         let panel = &mut self.transcript_panel;
-        if panel.streams_language != language.map(|l| l.code) {
+        if panel.streams_language != language.map(|l| l.code) || panel.streams_engine != engine {
             panel.streams_language = language.map(|l| l.code);
+            panel.streams_engine = engine;
             panel.streams.clear();
             panel.streams_revision += 1;
             panel.selection = None;

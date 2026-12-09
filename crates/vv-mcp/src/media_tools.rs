@@ -230,11 +230,11 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
         Ok(range) => range,
         Err(e) => return fail(e),
     };
-    let language = match transcript_language(args.language.as_deref()) {
+    let engine = vv_session::transcript::engine();
+    let language = match transcript_language(engine, args.language.as_deref()) {
         Ok(language) => language,
         Err(e) => return fail(e),
     };
-    let engine = vv_session::transcript::engine();
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
     let pause = default_pause(&args, fps);
     let detail = args.detail;
@@ -300,11 +300,11 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         Ok(range) => range,
         Err(e) => return fail(e),
     };
-    let language = match transcript_language(args.language.as_deref()) {
+    let engine = transcript::engine();
+    let language = match transcript_language(engine, args.language.as_deref()) {
         Ok(language) => language,
         Err(e) => return fail(e),
     };
-    let engine = transcript::engine();
     let fps = tl.fps;
     let pause = default_pause(&args, fps);
     let detail = args.detail;
@@ -465,11 +465,16 @@ fn transcript_items(
 }
 
 /// The language to transcribe in: the one asked for, or the default. `None`
-/// for the Parakeet engine, which detects the language itself.
+/// for the Parakeet engine, which detects the language itself and so takes
+/// no language, asked or not.
 fn transcript_language(
+    engine: vv_session::transcript::Engine,
     code: Option<&str>,
 ) -> Result<Option<&'static vv_session::transcript::Language>, String> {
-    use vv_session::transcript::{Engine, LANGUAGES, default_language, engine, language};
+    use vv_session::transcript::{Engine, LANGUAGES, default_language, language};
+    if engine == Engine::Parakeet {
+        return Ok(None);
+    }
     let codes = || {
         LANGUAGES
             .iter()
@@ -481,7 +486,6 @@ fn transcript_language(
         Some(code) => language(code)
             .map(Some)
             .ok_or_else(|| format!("no model for `{code}`: pass one of {}", codes())),
-        None if engine() == Engine::Parakeet => Ok(None),
         None => default_language().map(Some).ok_or_else(|| {
             format!(
                 "no transcription language is installed: pass `language` (one of {}) to \

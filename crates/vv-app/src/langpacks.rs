@@ -79,7 +79,9 @@ impl Langpacks {
 
     pub(crate) fn set_engine(&mut self, engine: Engine) {
         match transcript::set_engine(engine) {
-            Ok(()) => self.engine = engine,
+            // The effective engine, not the picked one: `VV_TRANSCRIBE_ENGINE`
+            // overrides it, and an unavailable choice falls back.
+            Ok(()) => self.engine = transcript::engine(),
             Err(e) => self.error = Some(e),
         }
     }
