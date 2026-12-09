@@ -118,7 +118,7 @@ fn a_restart_with_no_gap_is_cut_to_the_quietest_audio() {
 }
 
 #[test]
-fn an_edge_within_two_frames_of_a_clip_edge_snaps_to_it() {
+fn an_edge_near_a_clip_edge_snaps_to_it() {
     let items = [
         item(0.0, 90.0, "uno"),
         item(92.0, 100.0, "brutto"),
@@ -236,4 +236,149 @@ fn a_dropped_item_next_to_the_head_or_tail_margin_is_removed_whole() {
     let plan = plan_word_cuts(&items, &[[10, 19], [34, 43]], 0.4, FPS, 50, &[]);
     assert_eq!(plan.cuts, [(0, 19), (34, 50)]);
     assert_eq!(plan.dropped, ["uno", "tre"]);
+}
+
+#[test]
+fn a_pause_slightly_over_max_pause_is_left_alone() {
+    let items = [item(0.0, 10.0, "uno"), item(22.0, 32.0, "due")];
+    // The 12-frame pause exceeds max_pause (10 frames at 25 fps) by 2,
+    // less than MIN_PAUSE_CUT_SECS: left alone.
+    let plan = plan_word_cuts(&items, &[], 0.4, FPS, 32, &[]);
+    assert!(plan.cuts.is_empty());
+    assert!(plan.dropped.is_empty());
+}
+
+/// Cause (b): a second pass over a timeline a previous plan already
+/// cleaned — the pauses sit at `max_pause` plus the few frames refinement
+/// left over, the clip edges are where the previous cuts were: nothing
+/// left to cut.
+#[test]
+fn a_second_pass_on_the_cleaned_timeline_cuts_nothing() {
+    let items = [item(0.0, 10.0, "uno"), item(23.0, 33.0, "due")];
+    let quiet = Vec::new();
+    let clips = [
+        ClipAudio {
+            span: (0, 12),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &quiet,
+        },
+        ClipAudio {
+            span: (12, 33),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &quiet,
+        },
+    ];
+    // The 13-frame pause is over max_pause by 0.12 s: not cut again near
+    // the clip edge at 12.
+    let plan = plan_word_cuts(&items, &[], 0.4, FPS, 33, &clips);
+    assert!(plan.cuts.is_empty());
+}
+
+#[test]
+fn an_edge_five_frames_from_a_clip_edge_snaps_to_it() {
+    let items = [item(0.0, 40.0, "uno"), item(70.0, 100.0, "due")];
+    let quiet = Vec::new();
+    let clips = [
+        ClipAudio {
+            span: (0, 65),
+            media_at_start: 0.0,
+            frames_per_media_sec: 50.0,
+            levels_db: &quiet,
+        },
+        ClipAudio {
+            span: (65, 100),
+            media_at_start: 0.0,
+            frames_per_media_sec: 50.0,
+            levels_db: &quiet,
+        },
+    ];
+    // At 50 fps the 30-frame gap shrinks to the planned cut [50, 60]; its
+    // end edge sits 5 frames (0.1 s) from the clip edge at 65 with only
+    // pause between, and snaps onto it instead of leaving a 5-frame
+    // island.
+    let plan = plan_word_cuts(&items, &[], 0.4, 50.0, 100, &clips);
+    assert_eq!(plan.cuts, [(50, 65)]);
+}
+
+#[test]
+fn two_cuts_four_frames_apart_stay_apart_for_a_short_kept_word() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(19.0, 20.0, "bello"),
+        item(29.0, 40.0, "tre"),
+    ];
+    // At 30 fps both 9-frame pauses exceed max_pause + MIN_PAUSE_CUT_SECS
+    // (7.5 frames): the cuts are planned [11.5, 17.5] and [21.5, 27.5], 4
+    // frames apart. "bello" is one frame — shorter than twice the word
+    // margin — but its middle third is protected: the cuts stay apart.
+    let plan = plan_word_cuts(&items, &[], 0.1, 30.0, 40, &[]);
+    assert_eq!(plan.cuts, [(12, 18), (22, 28)]);
+}
+
+/// Two cuts 4 frames apart (under `MIN_PAUSE_CUT_SECS` at 60 fps) with a
+/// 6-frame kept word between: merging them into one range would swallow the
+/// word, so the middle third keeps them apart.
+#[test]
+fn two_cuts_four_frames_apart_do_not_merge_across_a_six_frame_kept_word() {
+    let word = item(10.0, 16.0, "Si");
+    let kept = [&word];
+    let mut cuts = vec![(0, 10), (14, 20)];
+    merge(&mut cuts, &kept, 60.0);
+    assert_eq!(cuts, [(0, 10), (14, 20)]);
+}
+
+/// A cut edge 8 frames from a clip edge with a 6-frame kept word between:
+/// snapping onto the clip edge would cut the word whole, so the edge stays.
+#[test]
+fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(12.0, 32.0, "brutto"),
+        item(34.0, 40.0, "Si"),
+        item(50.0, 60.0, "tre"),
+    ];
+    let quiet = Vec::new();
+    let clips = [
+        ClipAudio {
+            span: (0, 40),
+            media_at_start: 0.0,
+            frames_per_media_sec: 60.0,
+            levels_db: &quiet,
+        },
+        ClipAudio {
+            span: (40, 60),
+            media_at_start: 0.0,
+            frames_per_media_sec: 60.0,
+            levels_db: &quiet,
+        },
+    ];
+    // The gap [10, 34] is cut down to [12, 32]; its end edge sits 8 frames
+    // from the clip edge at 40 with "Si" [34, 40] in between: no snap, the
+    // word survives.
+    let plan = plan_word_cuts(&items, &[[12, 32]], 0.4, 60.0, 60, &clips);
+    assert_eq!(plan.cuts, [(12, 32)]);
+    assert_eq!(plan.dropped, ["brutto"]);
+}
+
+/// A quiet audio window over the middle of a 6-frame kept word: the edge
+/// moves to the window's part outside the word's middle third, never into
+/// it.
+#[test]
+fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
+    let word = item(30.0, 36.0, "Si");
+    let kept = [&word];
+    let quiet = levels(40, 17..18, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 60),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &quiet,
+    }];
+    let edge = refine_edge(30.0, f64::NEG_INFINITY..f64::INFINITY, &kept, &clips, 60.0);
+    assert!(
+        edge > 34.0,
+        "edge {edge} inside the word's middle third [32, 34]"
+    );
 }

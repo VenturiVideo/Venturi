@@ -16,9 +16,10 @@ use crate::transcript::TimelineWord;
 pub const DEFAULT_MAX_PAUSE_SECS: f64 = 0.4;
 /// An edge is refined within this many seconds of its planned place.
 const SEARCH_SECS: f64 = 0.12;
-/// An edge within this many frames of a clip edge snaps onto it: a cut
-/// leaves no 1-frame clips.
-const SNAP_FRAMES: FrameIdx = 2;
+/// The shortest excess over `max_pause` that earns a cut, and the distance
+/// within which a cut edge snaps onto a clip edge or merges into a nearby
+/// cut: slivers shorter than this are left alone.
+const MIN_PAUSE_CUT_SECS: f64 = 0.15;
 
 /// One clip's audio level over its timeline span: `levels_db[i]` is the RMS
 /// (dBFS) of the media seconds `i * WINDOW_SECS` to `(i + 1) * WINDOW_SECS`.
@@ -46,10 +47,10 @@ fn middle(item: &TimelineWord) -> f64 {
 
 /// Where to cut to drop every item whose middle falls inside a `remove`
 /// range (`[s, e)` timeline frames, as `transcribe` returned them) and
-/// shorten the pauses between kept items to `max_pause_secs`. `items` are
-/// in timeline order, as `transcript::track_words` returns them; `length`
-/// is the timeline's length in frames; `clips` gives the audio level around
-/// each cut edge.
+/// shorten pauses between kept items that exceed `max_pause_secs` to it.
+/// `items` are in timeline order, as `transcript::track_words` returns them;
+/// `length` is the timeline's length in frames; `clips` gives the audio
+/// level around each cut edge.
 pub fn plan_word_cuts(
     items: &[TimelineWord],
     remove: &[[i64; 2]],
@@ -60,6 +61,7 @@ pub fn plan_word_cuts(
 ) -> CutPlan {
     let max_pause = max_pause_secs * fps;
     let half = max_pause / 2.0;
+    let min_cut = MIN_PAUSE_CUT_SECS * fps;
     let mut kept: Vec<&TimelineWord> = Vec::new();
     let mut dropped: Vec<&TimelineWord> = Vec::new();
     for item in items {
@@ -107,7 +109,7 @@ pub fn plan_word_cuts(
                     .filter(|d| (end..item.start).contains(&middle(d)))
                     .copied()
                     .collect();
-                let (start, stop) = gap_cut(end, item.start, &between, half, max_pause);
+                let (start, stop) = gap_cut(end, item.start, &between, half, max_pause, min_cut);
                 if start < stop {
                     planned.push((start, stop, between));
                 }
@@ -165,14 +167,14 @@ pub fn plan_word_cuts(
             (planned_start, planned_end)
         };
         let (start, end) = (
-            snap(start.round() as FrameIdx, clips),
-            snap(end.round() as FrameIdx, clips),
+            snap(start.round() as FrameIdx, &kept, fps, clips),
+            snap(end.round() as FrameIdx, &kept, fps, clips),
         );
         if start < end {
             cuts.push((start, end));
         }
     }
-    merge(&mut cuts);
+    merge(&mut cuts, &kept, fps);
     CutPlan {
         cuts,
         dropped: dropped.iter().map(|w| w.text.clone()).collect(),
@@ -180,19 +182,20 @@ pub fn plan_word_cuts(
 }
 
 /// The cut emptying the gap between two kept items: the gap as it is when
-/// nothing was dropped in it and it is no longer than `max_pause`, else
-/// shrunk so `max_pause` of pause remains, always containing the dropped
-/// items whole.
+/// nothing was dropped in it and it is no longer than `max_pause + min_cut`
+/// (a pause only slightly over `max_pause` stays whole), else shrunk so
+/// `max_pause` of pause remains, always containing the dropped items whole.
 fn gap_cut(
     end: f64,
     start: f64,
     dropped: &[&TimelineWord],
     half: f64,
     max_pause: f64,
+    min_cut: f64,
 ) -> (f64, f64) {
     let gap = (start - end).max(0.0);
     if dropped.is_empty() {
-        return if gap > max_pause {
+        return if gap >= max_pause + min_cut {
             (end + half, start - half)
         } else {
             (end, end)
@@ -211,8 +214,8 @@ fn gap_cut(
 
 /// Moves `edge` to the centre of the quietest audio window near it: within
 /// `SEARCH_SECS` around it and inside `allowed`, never inside a kept item's
-/// inner span — the outer `WORD_MARGIN_SECS` of a word may be silence — and
-/// never across a clip edge. The edge itself when no window qualifies.
+/// protected span — the outer `WORD_MARGIN_SECS` of a word may be silence —
+/// and never across a clip edge. The edge itself when no window qualifies.
 fn refine_edge(
     edge: f64,
     allowed: Range<f64>,
@@ -224,12 +227,7 @@ fn refine_edge(
         (edge - SEARCH_SECS * fps).max(allowed.start)..(edge + SEARCH_SECS * fps).min(allowed.end);
     let holes: Vec<(f64, f64)> = kept
         .iter()
-        .map(|k| {
-            (
-                k.start + WORD_MARGIN_SECS * fps,
-                k.end - WORD_MARGIN_SECS * fps,
-            )
-        })
+        .map(|k| protected_span(k, WORD_MARGIN_SECS * fps))
         .filter(|&(s, e)| s < e)
         .collect();
     let mut best: Option<(f32, f64)> = None;
@@ -271,13 +269,46 @@ fn refine_edge(
     best.map(|(_, centre)| centre).unwrap_or(edge)
 }
 
-/// An edge within `SNAP_FRAMES` of a clip edge snaps onto it.
-fn snap(edge: FrameIdx, clips: &[ClipAudio]) -> FrameIdx {
+/// An edge within `MIN_PAUSE_CUT_SECS` of a clip edge snaps onto it, when
+/// no kept item's protected span lies between: a cut leaves no sliver clips.
+fn snap(edge: FrameIdx, kept: &[&TimelineWord], fps: f64, clips: &[ClipAudio]) -> FrameIdx {
+    let reach = MIN_PAUSE_CUT_SECS * fps;
     clips
         .iter()
         .flat_map(|clip| [clip.span.0, clip.span.1])
-        .find(|&clip_edge| (edge - clip_edge).abs() <= SNAP_FRAMES)
+        .find(|&clip_edge| {
+            ((edge - clip_edge).unsigned_abs() as f64) < reach
+                && !kept_protected_between(
+                    (edge.min(clip_edge)) as f64,
+                    (edge.max(clip_edge)) as f64,
+                    kept,
+                    fps,
+                )
+        })
         .unwrap_or(edge)
+}
+
+/// The span of a kept item cuts must stay out of: its inner span, or for a
+/// word too short for one its middle third — never empty, so short kept
+/// words ("e", "Si") are never cut.
+fn protected_span(item: &TimelineWord, margin: f64) -> (f64, f64) {
+    let (start, end) = (item.start + margin, item.end - margin);
+    if start < end {
+        (start, end)
+    } else {
+        let third = (item.end - item.start) / 3.0;
+        (item.start + third, item.end - third)
+    }
+}
+
+/// True when a kept item's protected span reaches into `(from, to)`.
+fn kept_protected_between(from: f64, to: f64, kept: &[&TimelineWord], fps: f64) -> bool {
+    let margin = WORD_MARGIN_SECS * fps;
+    from < to
+        && kept.iter().any(|k| {
+            let (start, end) = protected_span(k, margin);
+            start < end && start < to && end > from
+        })
 }
 
 /// `[from, to)` minus the holes, in order.
@@ -303,13 +334,19 @@ fn subtract(from: f64, to: f64, holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
     parts
 }
 
-/// Overlapping or touching ranges become one.
-fn merge(cuts: &mut Vec<(FrameIdx, FrameIdx)>) {
+/// Overlapping, touching, or within `MIN_PAUSE_CUT_SECS` with no kept item's
+/// protected span between: one range.
+fn merge(cuts: &mut Vec<(FrameIdx, FrameIdx)>, kept: &[&TimelineWord], fps: f64) {
     cuts.sort();
     let mut merged: Vec<(FrameIdx, FrameIdx)> = Vec::with_capacity(cuts.len());
     for (start, end) in cuts.drain(..) {
         match merged.last_mut() {
-            Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+            Some((_, last_end))
+                if ((start - *last_end) as f64) < MIN_PAUSE_CUT_SECS * fps
+                    && !kept_protected_between(*last_end as f64, start as f64, kept, fps) =>
+            {
+                *last_end = (*last_end).max(end);
+            }
             _ => merged.push((start, end)),
         }
     }
