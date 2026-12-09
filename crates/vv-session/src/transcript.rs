@@ -2,6 +2,7 @@
 //! file, stream and language — or engine, since Parakeet detects the
 //! language itself: a request transcribes only what no earlier one did.
 
+use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,9 @@ use crate::silence::{
 const MARGIN_SECS: f64 = 1.0;
 /// Transcribed and saved at a time: a cancel or an error loses at most this.
 const WINDOW_SECS: f64 = 120.0;
+/// Longer than any word, hesitations included: how far a transcription
+/// reaches past a range's edges to hear the words at them whole.
+pub const EDGE_WORD_SECS: f64 = 3.0;
 
 /// The engine writing the transcripts: the CTC model under tract, or
 /// Parakeet on the GPU. Their caches never mix: file names and `model`
@@ -545,7 +549,11 @@ pub fn media_transcript(
                     end: w.end + from,
                     ..w
                 })
-                .filter(|w| (start..end).contains(&midpoint(w)))
+                // Every word the window overlaps, not only those it holds
+                // whole: `commit` keeps the ones crossing its edges out of
+                // the next window's words, and dropping them here would lose
+                // them from the cache.
+                .filter(|w| w.end > start && w.start < end)
                 .collect();
             cache = commit(&cache_file, &cache_model, (start, end), words)?;
         }
@@ -741,6 +749,9 @@ pub fn track_words<'a>(
     clips.sort_by_key(|(c, _)| c.timeline_start);
     let mut placed: Vec<TimelineWord> = Vec::new();
     let mut unheard: Vec<TimelineWord> = Vec::new();
+    // Each stream's speech runs, found once: the clips of a plain split
+    // share one stream and would run the detection again per clip.
+    let mut runs: HashMap<StreamKey, Vec<(usize, usize)>> = HashMap::new();
     // A plain split lists the word across its edge twice: the second
     // listing extends the first instead of repeating it.
     let mut last: Option<PreviousClip> = None;
@@ -783,7 +794,10 @@ pub fn track_words<'a>(
             && !clip.disabled
             && let Some(analysis) = speech_of(key)
         {
-            unheard.extend(unheard_words(clip, fps, &analysis, &listed));
+            let runs = runs
+                .entry(key)
+                .or_insert_with(|| speech_runs(&analysis, SilenceParams::default().threshold));
+            unheard.extend(unheard_words(clip, fps, runs, &listed));
         }
         last = Some(PreviousClip { clip, key, slots });
     }
@@ -795,11 +809,12 @@ pub fn track_words<'a>(
 }
 
 /// The "[?]" words for the speech `clip` plays that no word of `listed`
-/// covers, in timeline frames.
+/// covers, in timeline frames. `runs` are the stream's speech runs, as
+/// `speech_runs` finds them.
 fn unheard_words(
     clip: &Clip,
     timeline_fps: f64,
-    analysis: &SpeechAnalysis,
+    runs: &[(usize, usize)],
     listed: &[&Word],
 ) -> Vec<TimelineWord> {
     let (media_from, media_to) = (
@@ -809,7 +824,7 @@ fn unheard_words(
     let frames_per_media_sec = timeline_fps / clip.speed().as_f64();
     let origin = (clip.timeline_start - clip.source_offset) as f64;
     let mut stretches: Vec<(f64, f64)> = Vec::new();
-    for (first, last) in speech_runs(analysis, SilenceParams::default().threshold) {
+    for &(first, last) in runs {
         let (run_start, run_end) = (
             (first as f64 * VAD_WINDOW_SECS).max(media_from),
             (last as f64 * VAD_WINDOW_SECS).min(media_to),

@@ -20,8 +20,6 @@ use crate::ids;
 use crate::tools::*;
 
 const MAX_WINDOWS: i64 = 20_000;
-/// Longer than any word, hesitations included.
-const EDGE_WORD_SECS: f64 = 3.0;
 const DEFAULT_RENDER_WIDTH: u32 = 960;
 
 fn fail(message: impl Into<String>) -> Dispatch {
@@ -256,13 +254,19 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
             |_| std::ops::ControlFlow::Continue(()),
         )
         .map_err(ToolError)?;
+        // A failed speech analysis does not lose the transcript: the cached
+        // words stand, unmarked. The analysis covers the whole stream:
+        // unheard speech outside the asked range goes, as any other word
+        // outside it would.
         let speech = silence::stream_speech(&path, (hash, stream), |_| {
             std::ops::ControlFlow::Continue(())
         })
-        .map_err(ToolError)?;
-        // The analysis covers the whole stream: unheard speech outside the
-        // asked range goes, as any other word outside it would.
-        let words: Vec<_> = silence::with_unheard_words(&words, &speech)
+        .ok();
+        let words = match speech {
+            Some(speech) => silence::with_unheard_words(&words, &speech),
+            None => words,
+        };
+        let words: Vec<_> = words
             .into_iter()
             .filter(|w| range.contains(&((w.start + w.end) / 2.0)))
             .map(|w| FrameWord {
@@ -325,7 +329,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
     on_worker(session, move || {
         // Words are kept by their middle before being cut at the clip edges:
         // those cut there come whole only from a range wider than the window.
-        let margin = (EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
+        let margin = (transcript::EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
         let needs = transcript::track_needs(&snapshot, timeline, track, start..end, margin);
         for need in &needs {
             for range in &need.ranges {
@@ -342,13 +346,15 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                 .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
             }
         }
-        let streams: HashMap<StreamKey, (Vec<Word>, Arc<silence::SpeechAnalysis>)> = needs
+        // A failed speech analysis does not lose the transcript: the cached
+        // words stand, unmarked.
+        let streams: HashMap<StreamKey, (Vec<Word>, Option<Arc<silence::SpeechAnalysis>>)> = needs
             .iter()
             .map(|n| {
                 let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
                 let speech =
                     silence::stream_speech(&n.path, n.key, |_| std::ops::ControlFlow::Continue(()))
-                        .map_err(|e| ToolError(format!("{}: {e}", n.path.display())))?;
+                        .ok();
                 Ok((n.key, (words, speech)))
             })
             .collect::<Result<_, ToolError>>()?;
@@ -357,7 +363,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
             timeline,
             track,
             |key| streams.get(&key).map(|(words, _)| words.as_slice()),
-            |key| streams.get(&key).map(|(_, speech)| Arc::clone(speech)),
+            |key| streams.get(&key).and_then(|(_, speech)| speech.clone()),
         )
         .into_iter()
         .filter(|w| (start as f64..end as f64).contains(&((w.start + w.end) / 2.0)))
@@ -384,7 +390,7 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
 }
 
 pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Dispatch {
-    let (timeline, targets, params) = match silence_request(session, &args) {
+    let (timeline, targets, params, language) = match silence_request(session, &args) {
         Ok(request) => request,
         Err(e) => return Dispatch::Handled(Err(e)),
     };
@@ -407,6 +413,7 @@ pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Di
             timeline,
             &targets,
             &params,
+            language,
             apply,
         )
     });
@@ -431,10 +438,19 @@ pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Di
     Dispatch::Deferred(Pending::ThenSession(rx))
 }
 
+/// What `silence_request` resolved: the timeline, the clips to analyze, the
+/// parameters, and the language whose transcript cache protects the words.
+type SilenceRequest = (
+    TimelineId,
+    Vec<ClipRef>,
+    SilenceParams,
+    Option<&'static vv_session::transcript::Language>,
+);
+
 fn silence_request(
     session: &Session,
     args: &FindSilencesArgs,
-) -> Result<(TimelineId, Vec<ClipRef>, SilenceParams), ToolError> {
+) -> Result<SilenceRequest, ToolError> {
     let project = &session.project;
     let timeline = ids::timeline_id(project, &args.timeline_id)?;
     ids::check_revision(session, timeline, args.if_revision.as_deref())?;
@@ -490,7 +506,11 @@ fn silence_request(
     if targets.is_empty() {
         return Err(ToolError("no audio clip of a media file to analyze".into()));
     }
-    Ok((timeline, targets, params))
+    // The transcript whose words protect the cuts, read leniently:
+    // find_silences works on an untranscribed timeline too.
+    let language = optional_transcript_language(transcript::engine(), args.language.as_deref())
+        .map_err(ToolError)?;
+    Ok((timeline, targets, params, language))
 }
 
 fn silence_result(
@@ -499,11 +519,15 @@ fn silence_result(
     timeline: TimelineId,
     targets: &[ClipRef],
     params: &SilenceParams,
+    language: Option<&'static vv_session::transcript::Language>,
     apply: bool,
 ) -> ToolResult {
-    let words = transcript_words(&session.project, timeline, targets);
+    let transcripts = transcript_words(&session.project, timeline, targets, language);
     let ranges = silence::target_cuts(&session.project, timeline, targets, params, |key| {
-        words.get(&key).map(Vec::as_slice)
+        transcripts.get(&key).map(|cache| silence::Transcript {
+            words: &cache.words,
+            spans: &cache.spans,
+        })
     })
     .ok_or_else(|| ToolError("the audio analysis was lost".into()))?;
     let removed: FrameIdx = ranges.iter().map(|&(s, e)| e - s).sum();
@@ -543,7 +567,7 @@ fn silence_result(
     )
 }
 
-/// The cached transcript words of the target streams, for the streams the
+/// The cached transcripts of the target streams, for the streams the
 /// current engine has transcribed something of: find_silences never
 /// transcribes on its own, and a stream with nothing cached cuts as the
 /// analysis alone says.
@@ -551,13 +575,10 @@ fn transcript_words(
     project: &Project,
     timeline: TimelineId,
     targets: &[ClipRef],
-) -> HashMap<StreamKey, Vec<Word>> {
+    language: Option<&'static vv_session::transcript::Language>,
+) -> HashMap<StreamKey, transcript::Cache> {
     let tl = &project.timelines[timeline];
     let engine = transcript::engine();
-    let language = match engine {
-        transcript::Engine::Parakeet => None,
-        transcript::Engine::Ctc => transcript::default_language(),
-    };
     let mut words = HashMap::new();
     for &(track, id) in targets {
         let Some(clip) = tl.clip(track, id) else {
@@ -572,7 +593,7 @@ fn transcript_words(
         let key = (item.content_hash, clip.audio_stream_index);
         let cache = transcript::cached(key.0, key.1, engine, language);
         if !cache.words.is_empty() || !cache.spans.is_empty() {
-            words.insert(key, cache.words);
+            words.insert(key, cache);
         }
     }
     words
@@ -629,6 +650,10 @@ pub(crate) fn cut_words(session: &mut Session, args: CutWordsArgs) -> Dispatch {
 struct CutWordsRequest {
     timeline: TimelineId,
     track: usize,
+    engine: transcript::Engine,
+    /// The language the transcript cache is read under: the one `transcribe`
+    /// was called with, as there.
+    language: Option<&'static vv_session::transcript::Language>,
     remove: Vec<[i64; 2]>,
     max_pause: f64,
 }
@@ -665,25 +690,29 @@ fn cut_words_request(session: &Session, args: &CutWordsArgs) -> Result<CutWordsR
         return Err(ToolError("no audio clip of a media file to analyze".into()));
     }
     // The items to drop come from the transcript: cut_words transcribes
-    // nothing itself.
+    // nothing itself. The language is the one `transcribe` was called with,
+    // as there: its cache is the one read.
     let engine = transcript::engine();
-    let language = match engine {
-        transcript::Engine::Parakeet => None,
-        transcript::Engine::Ctc => transcript::default_language(),
+    let language = match transcript_language(engine, args.language.as_deref()) {
+        Ok(language) => language,
+        Err(e) => return Err(ToolError(e)),
     };
+    let fps = tl.fps.as_f64();
     for (clip, media) in &clips {
         let item = &project.media_pool[*media];
         let key = (item.content_hash, clip.audio_stream_index);
-        if transcript::cached(key.0, key.1, engine, language)
-            .spans
-            .is_empty()
-        {
+        let cache = transcript::cached(key.0, key.1, engine, language);
+        let played = clip.media_secs_at(clip.timeline_start, fps)
+            ..clip.media_secs_at(clip.timeline_end(), fps);
+        if !transcript::missing(&cache.spans, played).is_empty() {
             return Err(ToolError("transcribe the timeline first".into()));
         }
     }
     Ok(CutWordsRequest {
         timeline,
         track,
+        engine,
+        language,
         remove: args.remove.clone(),
         max_pause,
     })
@@ -728,11 +757,6 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
     let tl = &project.timelines[request.timeline];
     let fps = tl.fps.as_f64();
     let length = tl.total_frames();
-    let engine = transcript::engine();
-    let language = match engine {
-        transcript::Engine::Parakeet => None,
-        transcript::Engine::Ctc => transcript::default_language(),
-    };
     let clips = cuttable_clips(project, request.timeline, request.track);
     let mut words_map: HashMap<StreamKey, Vec<Word>> = HashMap::new();
     let mut speech_map: HashMap<StreamKey, Arc<silence::SpeechAnalysis>> = HashMap::new();
@@ -744,9 +768,9 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
             return Err(ToolError("the audio analysis was lost".into()));
         };
         speech_map.insert(key, speech);
-        words_map
-            .entry(key)
-            .or_insert_with(|| transcript::cached(key.0, key.1, engine, language).words);
+        words_map.entry(key).or_insert_with(|| {
+            transcript::cached(key.0, key.1, request.engine, request.language).words
+        });
         geometry.push((
             clip.timeline_start,
             clip.timeline_end(),
@@ -775,6 +799,11 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
         |key| words_map.get(&key).map(Vec::as_slice),
         |key| speech_map.get(&key).cloned(),
     );
+    if word_cuts::remove_covers_all(&items, &request.remove) {
+        return Err(ToolError(
+            "nothing would be kept: use delete_ranges to remove everything".into(),
+        ));
+    }
     let plan = word_cuts::plan_word_cuts(
         &items,
         &request.remove,
@@ -907,29 +936,50 @@ fn transcript_language(
     engine: vv_session::transcript::Engine,
     code: Option<&str>,
 ) -> Result<Option<&'static vv_session::transcript::Language>, String> {
-    use vv_session::transcript::{Engine, LANGUAGES, default_language, language};
+    use vv_session::transcript::{Engine, default_language, language};
     if engine == Engine::Parakeet {
         return Ok(None);
     }
-    let codes = || {
-        LANGUAGES
-            .iter()
-            .map(|l| l.code)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     match code {
         Some(code) => language(code)
             .map(Some)
-            .ok_or_else(|| format!("no model for `{code}`: pass one of {}", codes())),
+            .ok_or_else(|| format!("no model for `{code}`: pass one of {}", language_codes())),
         None => default_language().map(Some).ok_or_else(|| {
             format!(
                 "no transcription language is installed: pass `language` (one of {}) to \
                  download it (1.2 GB), or install one in Venturi's settings",
-                codes()
+                language_codes()
             )
         }),
     }
+}
+
+/// As `transcript_language`, but no language installed is not an error:
+/// `find_silences` reads the default's cache when there is one and works
+/// untranscribed when there is none.
+fn optional_transcript_language(
+    engine: vv_session::transcript::Engine,
+    code: Option<&str>,
+) -> Result<Option<&'static vv_session::transcript::Language>, String> {
+    use vv_session::transcript::{Engine, default_language, language};
+    if engine == Engine::Parakeet {
+        return Ok(None);
+    }
+    match code {
+        Some(code) => language(code)
+            .map(Some)
+            .ok_or_else(|| format!("no model for `{code}`: pass one of {}", language_codes())),
+        None => Ok(default_language()),
+    }
+}
+
+fn language_codes() -> String {
+    use vv_session::transcript::LANGUAGES;
+    LANGUAGES
+        .iter()
+        .map(|l| l.code)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn export_range(

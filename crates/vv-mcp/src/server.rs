@@ -291,7 +291,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "The tool for cleaning a recording, in one call: drops the transcribed items you list in `remove` (`[s, e]` timeline frames as `transcribe` returned them, a phrase or a word; every item whose middle is inside is dropped, may be empty) and shortens the pauses between the kept words (`max_pause` seconds, default 0.3). Each cut edge lands at the quietest point of the audio near the boundary, never inside a kept word. One undo step, rippling every unlocked track; pass the `revision` as `if_revision`. The audio track (`track`, default the first with media) must be transcribed already."
+        description = "The tool for cleaning a recording, in one call: drops the transcribed items you list in `remove` (`[s, e]` timeline frames as `transcribe` returned them, a phrase or a word; every item whose middle is inside is dropped, may be empty) and shortens the pauses between the kept words (`max_pause` seconds, default 0.3). Each cut edge lands at the quietest point of the audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short; that margin is the transcript's timing tolerance on word bounds. One undo step, rippling every unlocked track; pass the `revision` as `if_revision`. The audio track (`track`, default the first with media) must be transcribed already, in the language `language` names, as `transcribe` was called."
     )]
     async fn cut_words(&self, Parameters(args): Parameters<CutWordsArgs>) -> ToolReturn {
         self.call(ToolCall::CutWords(args)).await

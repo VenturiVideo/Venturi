@@ -116,6 +116,19 @@ fn a_word_ends_before_the_next_starts() {
     assert_eq!((words[1].start, words[1].end), (1, 2));
 }
 
+/// Two word starts on the same frame (a duration-0 token leaves the frame
+/// where it is): the first word keeps a frame, not an empty span.
+#[test]
+fn words_starting_on_the_same_frame_each_keep_a_frame() {
+    let tokens = [emitted(1, 0, 3), emitted(3, 0, 1)];
+    let words = words(&tokens, &vocab());
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0].text, "ca");
+    assert_eq!((words[0].start, words[0].end), (0, 1));
+    assert_eq!(words[1].text, "b");
+    assert_eq!((words[1].start, words[1].end), (0, 1));
+}
+
 #[test]
 fn bare_boundaries_and_unknown_ids_add_nothing() {
     let tokens = [emitted(1, 0, 3), emitted(4, 1, 1), emitted(9, 2, 1)];

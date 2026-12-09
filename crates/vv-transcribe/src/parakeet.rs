@@ -192,7 +192,16 @@ pub fn transcribe(
         (PAD * SAMPLE_RATE as f64) as usize
     };
     let mut words = Vec::new();
-    for (piece_from, piece_to) in pieces(samples, options) {
+    let piece_ranges = pieces(samples, options);
+    // Audio with no piece at all (all quiet): still report the whole
+    // duration once, so a cancelled caller learns of it.
+    if piece_ranges.is_empty()
+        && !samples.is_empty()
+        && on_progress(samples.len() as f64 / SAMPLE_RATE as f64).is_break()
+    {
+        return Err("cancelled".into());
+    }
+    for (piece_from, piece_to) in piece_ranges {
         let from = piece_from.saturating_sub(pad);
         let to = (piece_to + pad).min(samples.len());
         let offset = from as f64 / SAMPLE_RATE as f64;
@@ -421,7 +430,8 @@ fn decode(
 /// starts a new word; a bare `▁` closes the open word without opening a
 /// new one, so a continuation after it starts a fresh word. A word ends
 /// `max(duration, 1)` frames after its last token, never past the start
-/// of the next word; a continuation that is only punctuation joins the
+/// of the next word (a frame long at least, when it starts where this
+/// one does); a continuation that is only punctuation joins the
 /// text but not the end.
 fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
     let mut words = Vec::new();
@@ -439,7 +449,9 @@ fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
         let end = token.frame + token.duration.max(1);
         if let Some(stripped) = text.strip_prefix(WORD_START) {
             if let Some((word, _)) = open.as_mut() {
-                word.end = word.end.min(token.frame);
+                // Never past the next word's start, but a frame long at
+                // least, when it starts where this one does.
+                word.end = word.end.min(token.frame.max(word.start + 1));
             }
             finish(&mut open);
             if !stripped.is_empty() {

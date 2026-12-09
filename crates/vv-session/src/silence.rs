@@ -231,18 +231,26 @@ pub fn missing_streams(
     missing
 }
 
+/// What a cached transcript has of a stream: its words, and the media
+/// ranges already transcribed.
+pub struct Transcript<'a> {
+    pub words: &'a [Word],
+    pub spans: &'a [(f64, f64)],
+}
+
 /// The timeline ranges to remove from `targets`; `None` while one of their
-/// streams is not analyzed. `words_of` gives the words a cached transcript
-/// has of each stream: a word a clip plays is speech, never cut, and a
-/// speech stretch too short to be marked "[?]" at a clip edge with no word
-/// on it — what a cut left of a word — is not speech either. Streams without
+/// streams is not analyzed. `words_of` gives the transcript a cached one has
+/// of each stream: a word a clip plays is speech, never cut, and a speech
+/// stretch too short to be marked "[?]" at a clip edge with no word on it —
+/// what a cut left of a word — is not speech either, but only where the
+/// transcript covers it: speech never transcribed is kept. Streams without
 /// a transcript cut as the analysis alone says.
 pub fn target_cuts<'w>(
     project: &Project,
     timeline: TimelineId,
     targets: &[(usize, ClipId)],
     params: &SilenceParams,
-    words_of: impl Fn(StreamKey) -> Option<&'w [Word]>,
+    words_of: impl Fn(StreamKey) -> Option<Transcript<'w>>,
 ) -> Option<Vec<FrameRange>> {
     let tl = project.timelines.get(timeline)?;
     let fps = tl.fps.as_f64();
@@ -261,19 +269,21 @@ pub fn target_cuts<'w>(
         let speech = cached_speech(key)?;
         let spans = non_speech_spans(&speech, params.threshold);
         let mut ranges = clip_ranges(clip, fps, &spans);
-        if let Some(words) = words_of(key) {
-            let words = clip_words(clip, fps, words)
+        if let Some(transcript) = words_of(key) {
+            let words = clip_words(clip, fps, transcript.words)
                 .iter()
                 .map(|w| (w.start.floor() as FrameIdx, w.end.ceil() as FrameIdx))
                 .collect::<Vec<_>>();
             ranges = subtract(&ranges, &words);
             let span = (clip.timeline_start, clip.timeline_end());
+            let covered = clip_ranges(clip, fps, transcript.spans);
             let slivers: Vec<FrameRange> = subtract(&[span], &union(ranges.iter().copied()))
                 .into_iter()
                 .filter(|&(start, end)| {
-                    (end - start) as f64 / fps < MIN_UNHEARD_SECS
+                    (end - start) as f64 / fps * clip.speed().as_f64() < MIN_UNHEARD_SECS
                         && (start == span.0 || end == span.1)
                         && !words.iter().any(|&(ws, we)| ws < end && start < we)
+                        && covered.iter().any(|&(cs, ce)| cs <= start && end <= ce)
                 })
                 .collect();
             ranges.extend(slivers);

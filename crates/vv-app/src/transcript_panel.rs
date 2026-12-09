@@ -9,8 +9,7 @@ use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
 use vv_session::silence;
 use vv_session::transcript::{
-    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, Word,
-    media_clips,
+    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
 
 /// A pause this long sits on a line of its own.
@@ -110,7 +109,7 @@ struct HeaderAction {
 pub(crate) struct TranscriptPanel {
     track: Option<usize>,
     /// Picked here; else the default of the settings.
-    language: Option<&'static Language>,
+    pub(crate) language: Option<&'static Language>,
     /// The language of `streams`.
     streams_language: Option<&'static str>,
     /// The engine `streams` is cached under: with no CTC language installed
@@ -161,15 +160,10 @@ impl TranscriptPanel {
             .map(|job| job.language.map_or(crate::langpacks::PARAKEET, |l| l.code))
     }
 
-    /// The words the panel has loaded of a stream, `None` where it has
-    /// none or nothing was transcribed of it.
-    pub(crate) fn cached_words(&self, key: &StreamKey) -> Option<&[Word]> {
-        let cache = self.streams.get(key)?;
-        if cache.words.is_empty() && cache.spans.is_empty() {
-            None
-        } else {
-            Some(&cache.words)
-        }
+    /// The cache the panel has loaded of a stream, words and the ranges
+    /// they cover: `None` where the panel has none.
+    pub(crate) fn loaded_cache(&self, key: &StreamKey) -> Option<Cache> {
+        self.streams.get(key).cloned()
     }
 
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
@@ -197,8 +191,12 @@ impl VenturiApp {
 
     fn transcript_needs(&self, timeline_id: TimelineId, track: usize) -> Vec<Need> {
         let project = &self.session.project;
-        let length = project.timelines[timeline_id].total_frames();
-        transcript::track_needs(project, timeline_id, track, 0..length, 0)
+        let tl = &project.timelines[timeline_id];
+        let length = tl.total_frames();
+        // As far past the window as a word can reach, so its edges are
+        // transcribed whole.
+        let margin = (transcript::EDGE_WORD_SECS * tl.fps.as_f64()).ceil() as i64;
+        transcript::track_needs(project, timeline_id, track, 0..length, margin)
     }
 
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {

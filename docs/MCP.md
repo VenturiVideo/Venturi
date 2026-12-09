@@ -132,7 +132,7 @@ Every call below is one undo step.
 | `split(timeline_id, frame, clip_ids?)` | Returns the left and right id of each cut clip |
 | `delete_clips(timeline_id, clip_ids, ripple?)` | With `ripple`, the gaps close and linked clips go too |
 | `delete_ranges(timeline_id, ranges, ripple?, tracks?, media_id?)` | Removes `[start, end)` ranges, cutting clips at the edges. With `ripple`, every unlocked track closes up, so audio and video stay in sync. With `media_id` the ranges are frames of that media: Venturi finds that material wherever it is on the timeline, after any earlier cut, and reports the timeline ranges it removed |
-| `cut_words(timeline_id, remove, track?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge at the quietest point of the audio near the boundary, never inside a kept word, and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). One undo step, rippling every unlocked track. The audio track must be transcribed already |
+| `cut_words(timeline_id, remove, track?, language?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge at the quietest point of the audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short, the margin being the transcript's timing tolerance on word bounds — and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). One undo step, rippling every unlocked track. The audio track must be transcribed already, in the language `language` names, as `transcribe` was called |
 | `move_clips(timeline_id, moves)` | `moves`: `{clip_id, start, track?}`. Overwrites what is at the destination; linked clips must be listed too |
 | `trim_clip(timeline_id, clip_id, edge, frame)` | `edge` is `start` or `end`; the error names the allowed range |
 | `set_clip_properties(timeline_id, clip_ids, …)` | Static values: `opacity` (0-100), `position` and `scale` (`[x, y]`), `rotation` (degrees), `gain_db`, `disabled`, `fade_in`/`fade_out` (frames), `fill_color` (solid color clips), `matte` (`alpha`, `alpha_inverted`, `luma`, `luma_inverted` or `none`: the clip is hidden and cuts out the layer below it). Values with keyframes keep following them; a warning says so |
@@ -153,7 +153,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
-| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: for pauses only, when there is no transcript — [Cleaning a recording](#cleaning-a-recording) cuts with words via `cut_words`. Words of an existing transcript are never cut: transcribe first to protect quiet words |
+| `find_silences(timeline_id, track? \| clip_ids?, language?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: for pauses only, when there is no transcript — [Cleaning a recording](#cleaning-a-recording) cuts with words via `cut_words`. Words of an existing transcript are never cut: transcribe first to protect quiet words. `language`, as `transcribe` was called with, names the transcript whose words are protected |
 
 ### Export
 
@@ -246,8 +246,10 @@ To clean a recording (pauses, retakes, false starts):
    or words as `transcribe` returned them) and the `revision` from the last
    read as `if_revision`: it drops them and shortens the pauses between the
    kept words in the same undo step — every cut edge at the quietest point
-   of the audio near the boundary, never inside a kept word. No
-   `delete_ranges`, no `find_silences` after it.
+   of the audio near the boundary, never inside the core of a kept word (its
+   outer 0.1 s, the transcript's timing tolerance, may be cut). No
+   `delete_ranges`, no `find_silences` after it. Ranges covering every item
+   are refused: removing everything is `delete_ranges`'s job.
 4. `transcribe` again and check the text reads as one clean take: no word
    cut off, no word left alone. Fix with another `cut_words` (or `undo`).
 
@@ -293,10 +295,12 @@ transcribes it.
 On a timeline, drop those items with `cut_words` and the `revision` the
 transcript came with as `if_revision`: it cuts them and shortens the pauses
 left in one undo step ([Cleaning a recording](#cleaning-a-recording)); use
-`delete_ranges` for cuts that are not transcript items. Put all the ranges of
-one read in one call: they are taken where they were when read, while a ripple
-cut moves everything after it, so a second call would land in the wrong place.
-Transcribe again after cutting: it answers at once.
+`delete_ranges` for cuts that are not transcript items. Pass the same
+`language` `transcribe` was called with: transcripts are cached per
+language, and `cut_words` reads the cache `transcribe` wrote. Put all the
+ranges of one read in one call: they are taken where they were when read,
+while a ripple cut moves everything after it, so a second call would land in
+the wrong place. Transcribe again after cutting: it answers at once.
 
 `language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,
 `de`, `it`, `pt`, `nl`, `pl`, `ru`, `hu` or `el`. Without it, the default

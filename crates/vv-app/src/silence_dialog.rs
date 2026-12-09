@@ -4,7 +4,9 @@
 use std::ops::ControlFlow;
 
 use super::*;
+use vv_core::{ClipSource, Project};
 use vv_session::silence;
+use vv_session::transcript::{self, Engine};
 
 enum AnalysisEvent {
     /// Seconds analyzed of the stream in progress.
@@ -16,6 +18,9 @@ pub(crate) struct SilenceDialog {
     timeline_id: TimelineId,
     /// Audio clips with a media source.
     targets: Vec<(usize, ClipId)>,
+    /// Resolved when the dialog opens and when an analysis finishes, not per
+    /// frame: `transcript::cached` reads the disk.
+    transcripts: HashMap<transcript::StreamKey, transcript::Cache>,
     analyzing: usize,
     /// Seconds of audio to analyze, and analyzed so far.
     total_secs: f64,
@@ -23,6 +28,48 @@ pub(crate) struct SilenceDialog {
     current_secs: f64,
     events: mpsc::Receiver<AnalysisEvent>,
     error: Option<String>,
+}
+
+/// The transcript caches of the target streams, for the cuts' word
+/// protection: the panel's when it has them loaded, else read from disk.
+/// The panel's language pick, as the panel reads it.
+fn dialog_transcripts(
+    project: &Project,
+    panel: &transcript_panel::TranscriptPanel,
+    timeline_id: TimelineId,
+    targets: &[(usize, ClipId)],
+) -> HashMap<transcript::StreamKey, transcript::Cache> {
+    let tl = &project.timelines[timeline_id];
+    let engine = transcript::engine();
+    let language = match engine {
+        Engine::Parakeet => None,
+        Engine::Ctc => match panel.language {
+            Some(language) if transcript::installed(language) => Some(language),
+            _ => transcript::default_language(),
+        },
+    };
+    let mut caches = HashMap::new();
+    for &(track, id) in targets {
+        let Some(clip) = tl.clip(track, id) else {
+            continue;
+        };
+        let ClipSource::Media(media) = clip.source else {
+            continue;
+        };
+        let Some(item) = project.media_pool.get(media) else {
+            continue;
+        };
+        let key = (item.content_hash, clip.audio_stream_index);
+        if caches.contains_key(&key) {
+            continue;
+        }
+        let cache = match panel.loaded_cache(&key) {
+            Some(cache) => cache,
+            None => transcript::cached(key.0, key.1, engine, language),
+        };
+        caches.insert(key, cache);
+    }
+    caches
 }
 
 impl VenturiApp {
@@ -67,9 +114,16 @@ impl VenturiApp {
                 }
             });
         }
+        let transcripts = dialog_transcripts(
+            &self.session.project,
+            &self.transcript_panel,
+            timeline_id,
+            &targets,
+        );
         self.silence_dialog = Some(SilenceDialog {
             timeline_id,
             targets,
+            transcripts,
             analyzing,
             total_secs,
             done_secs: 0.0,
@@ -89,7 +143,15 @@ impl VenturiApp {
             dialog.timeline_id,
             &dialog.targets,
             &self.silence_params,
-            |key| self.transcript_panel.cached_words(&key),
+            |key| {
+                dialog
+                    .transcripts
+                    .get(&key)
+                    .map(|cache| silence::Transcript {
+                        words: &cache.words,
+                        spans: &cache.spans,
+                    })
+            },
         )
     }
 
@@ -97,6 +159,7 @@ impl VenturiApp {
         let Some(dialog) = &mut self.silence_dialog else {
             return;
         };
+        let mut analyzed = false;
         for event in dialog.events.try_iter() {
             match event {
                 AnalysisEvent::Progress(secs) => dialog.current_secs = secs,
@@ -107,8 +170,17 @@ impl VenturiApp {
                     if let Err(e) = result {
                         dialog.error = Some(e);
                     }
+                    analyzed = true;
                 }
             }
+        }
+        if analyzed {
+            dialog.transcripts = dialog_transcripts(
+                &self.session.project,
+                &self.transcript_panel,
+                dialog.timeline_id,
+                &dialog.targets,
+            );
         }
         if self.timeline_id != Some(dialog.timeline_id) {
             self.close_silence_dialog();

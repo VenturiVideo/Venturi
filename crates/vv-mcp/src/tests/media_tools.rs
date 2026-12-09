@@ -484,6 +484,7 @@ fn silences(timeline: &str) -> FindSilencesArgs {
         if_revision: None,
         track: None,
         clip_ids: None,
+        language: None,
         threshold: None,
         min_silence_secs: None,
         head_secs: None,
@@ -608,6 +609,7 @@ fn cut_words(timeline: &str) -> CutWordsArgs {
         timeline_id: timeline.into(),
         if_revision: None,
         track: None,
+        language: None,
         remove: Vec::new(),
         max_pause: None,
     }

@@ -45,6 +45,19 @@ fn middle(item: &TimelineWord) -> f64 {
     (item.start + item.end) / 2.0
 }
 
+/// True when `items` is not empty and every item's middle falls inside one
+/// of the `remove` ranges: a `cut_words` with them would keep nothing, which
+/// `delete_ranges` removes whole.
+pub fn remove_covers_all(items: &[TimelineWord], remove: &[[i64; 2]]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|item| {
+            let mid = middle(item);
+            remove
+                .iter()
+                .any(|&[s, e]| (s as f64) <= mid && mid < (e as f64))
+        })
+}
+
 /// Where to cut to drop every item whose middle falls inside a `remove`
 /// range (`[s, e)` timeline frames, as `transcribe` returned them) and
 /// shorten pauses between kept items that exceed `max_pause_secs` to it.
@@ -170,6 +183,17 @@ pub fn plan_word_cuts(
             snap(start.round() as FrameIdx, &kept, fps, clips),
             snap(end.round() as FrameIdx, &kept, fps, clips),
         );
+        // Refinement and snapping keep the edges out of the kept words'
+        // protected spans; if they ever still overlap one, the planned edges
+        // do not.
+        let (start, end) = if kept_protected_between(start as f64, end as f64, &kept, fps) {
+            (
+                planned_start.round() as FrameIdx,
+                planned_end.round() as FrameIdx,
+            )
+        } else {
+            (start, end)
+        };
         if start < end {
             cuts.push((start, end));
         }
@@ -213,7 +237,7 @@ fn gap_cut(
 }
 
 /// Moves `edge` to the centre of the quietest audio window near it: within
-/// `SEARCH_SECS` around it and inside `allowed`, never inside a kept item's
+/// `SEARCH_SECS` around it and inside `allowed`, never crossing a kept item's
 /// protected span — the outer `WORD_MARGIN_SECS` of a word may be silence —
 /// and never across a clip edge. The edge itself when no window qualifies.
 fn refine_edge(
@@ -230,6 +254,22 @@ fn refine_edge(
         .map(|k| protected_span(k, WORD_MARGIN_SECS * fps))
         .filter(|&(s, e)| s < e)
         .collect();
+    // The connected stretch of `allowed` containing `edge`: a cut spans from
+    // its edge across everything between, so moving past a hole would put
+    // the hole's word inside the cut.
+    let mut lo = allowed.start;
+    let mut hi = allowed.end;
+    for &(hole_start, hole_end) in &holes {
+        if hole_start < edge && edge < hole_end {
+            return edge;
+        }
+        if hole_end <= edge {
+            lo = lo.max(hole_end);
+        }
+        if hole_start >= edge {
+            hi = hi.min(hole_start);
+        }
+    }
     let mut best: Option<(f32, f64)> = None;
     for clip in clips {
         // Only the clip the edge is in: the search never crosses a clip edge.
@@ -259,6 +299,11 @@ fn refine_edge(
                 continue;
             }
             for (part_start, part_end) in subtract(from, to, &holes) {
+                // A part wholly outside the edge's stretch would move it
+                // across a hole's word.
+                if part_start < lo || part_end > hi {
+                    continue;
+                }
                 let centre = (part_start + part_end) / 2.0;
                 if best.is_none_or(|(best_level, _)| level < best_level) {
                     best = Some((level, centre));

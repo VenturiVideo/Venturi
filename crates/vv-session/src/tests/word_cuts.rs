@@ -156,6 +156,17 @@ fn dropping_every_item_cuts_nothing() {
     assert!(plan.cuts.is_empty());
 }
 
+#[test]
+fn remove_covers_all_when_every_middle_falls_inside_a_range() {
+    let items = [item(10.0, 20.0, "uno"), item(30.0, 40.0, "due")];
+    assert!(remove_covers_all(&items, &[[0, 100]]));
+    // One item's middle outside: something would be kept.
+    assert!(!remove_covers_all(&items, &[[0, 35]]));
+    // No items, no ranges: nothing covered.
+    assert!(!remove_covers_all(&[], &[[0, 100]]));
+    assert!(!remove_covers_all(&items, &[]));
+}
+
 /// A dropped word with a window quieter than the gap before it: the start
 /// edge may shave the word's outer 0.1 s margin, never move into it.
 #[test]
@@ -363,8 +374,8 @@ fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
 }
 
 /// A quiet audio window over the middle of a 6-frame kept word: the edge
-/// moves to the window's part outside the word's middle third, never into
-/// it.
+/// never crosses the word's protected span — it takes an ordinary window on
+/// its own side instead.
 #[test]
 fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
     let word = item(30.0, 36.0, "Si");
@@ -376,9 +387,60 @@ fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
     }];
+    // Window 17 (frames 32.64..34.56) minus the protected span (32, 34)
+    // would centre the edge at 34.28, across the hole: the edge takes the
+    // first ordinary window of the search instead, staying below the hole.
     let edge = refine_edge(30.0, f64::NEG_INFINITY..f64::INFINITY, &kept, &clips, 60.0);
     assert!(
-        edge > 34.0,
-        "edge {edge} inside the word's middle third [32, 34]"
+        edge < 32.0,
+        "edge {edge} crossed into the word's protected middle third [32, 34]"
     );
+}
+
+/// The same for an edge exactly at the hole's start: the window's part past
+/// the protected span centres beyond it, and the edge stays below the hole.
+#[test]
+fn refine_edge_does_not_move_past_a_hole_starting_at_the_edge() {
+    let word = item(30.0, 36.0, "Si");
+    let kept = [&word];
+    let quiet = levels(40, 17..18, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 60),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &quiet,
+    }];
+    let edge = refine_edge(32.0, f64::NEG_INFINITY..f64::INFINITY, &kept, &clips, 60.0);
+    assert!(
+        edge < 32.0,
+        "edge {edge} crossed into the word's protected middle third [32, 34]"
+    );
+}
+
+/// The whole path of the bug above: the quietest window straddles the kept
+/// word "Si"'s protected middle third, so the end edge falls back to the
+/// first ordinary-level window instead of moving across the word.
+#[test]
+fn a_quiet_window_across_a_kept_words_middle_does_not_swallow_it() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(12.0, 30.0, "brutto"),
+        item(30.0, 36.0, "Si"),
+        item(45.0, 55.0, "tre"),
+    ];
+    // Window 17 (frames 32.64..34.56) is the only quiet one, across "Si"'s
+    // middle third (32, 34). The cut is planned [11, 30] with "Si" right
+    // after it: the end edge takes the first ordinary window instead
+    // (centred 24.48, rounded to 24), and the start edge the first window
+    // past "uno"'s protected span (centred 7.175, rounded to 7).
+    let quiet = levels(40, 17..18, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 60),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &quiet,
+    }];
+    let plan = plan_word_cuts(&items, &[[12, 30]], 0.4, 60.0, 60, &clips);
+    assert_eq!(plan.cuts, [(7, 24)]);
+    assert_eq!(plan.dropped, ["brutto"]);
 }

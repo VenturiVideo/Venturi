@@ -215,6 +215,8 @@ impl Langpacks {
         if let Err(e) = transcript::uninstall_parakeet() {
             self.error = Some(e);
         }
+        // The effective engine can change with the model gone.
+        self.engine = transcript::engine();
     }
 
     /// Picks up the downloads that ended.

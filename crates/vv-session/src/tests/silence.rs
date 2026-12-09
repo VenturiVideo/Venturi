@@ -252,7 +252,12 @@ fn a_word_the_vad_misses_inside_a_pause_is_not_cut() {
         timeline,
         &[(1, clip_id)],
         &params(0.3, 0.1, 0.1),
-        |key| (key == (101, 0)).then_some(&words[..]),
+        |key| {
+            (key == (101, 0)).then_some(Transcript {
+                words: &words,
+                spans: &[(0.0, 4.0)],
+            })
+        },
     )
     .unwrap();
     // The pause is cut in two around the word, pads kept next to both.
@@ -286,7 +291,12 @@ fn a_short_speech_stretch_at_a_clip_edge_is_cut_when_no_word_is_on_it() {
         timeline,
         &[(1, clip_id)],
         &params(0.3, 0.1, 0.1),
-        |_| Some(&[]),
+        |_| {
+            Some(Transcript {
+                words: &[],
+                spans: &[(2.0, 4.0)],
+            })
+        },
     )
     .unwrap();
     assert_eq!(
@@ -302,7 +312,12 @@ fn a_short_speech_stretch_at_a_clip_edge_is_cut_when_no_word_is_on_it() {
         timeline,
         &[(1, clip_id)],
         &params(0.3, 0.1, 0.1),
-        |key| (key == (103, 0)).then_some(&words[..]),
+        |key| {
+            (key == (103, 0)).then_some(Transcript {
+                words: &words,
+                spans: &[(2.0, 4.0)],
+            })
+        },
     )
     .unwrap();
     assert_eq!(cuts, [(9, 100)]);
@@ -316,7 +331,12 @@ fn a_short_speech_stretch_at_a_clip_edge_is_cut_when_no_word_is_on_it() {
         timeline,
         &[(1, clip_id)],
         &params(0.3, 0.1, 0.1),
-        |_| Some(&[]),
+        |_| {
+            Some(Transcript {
+                words: &[],
+                spans: &[(0.44, 2.44)],
+            })
+        },
     )
     .unwrap();
     assert_eq!(cuts, [(0, 100)]);
@@ -328,10 +348,39 @@ fn a_short_speech_stretch_at_a_clip_edge_is_cut_when_no_word_is_on_it() {
         timeline,
         &[(1, clip_id)],
         &params(0.3, 0.1, 0.1),
-        |_| Some(&[]),
+        |_| {
+            Some(Transcript {
+                words: &[],
+                spans: &[(0.34, 2.34)],
+            })
+        },
     )
     .unwrap();
     assert_eq!(cuts, [(20, 100)]);
+}
+
+/// The short stretch at the clip's edge sits outside the transcribed range:
+/// speech the engine never heard of, kept as speech, not cut.
+#[test]
+fn a_short_speech_stretch_the_transcript_does_not_cover_is_kept() {
+    let speech = analysis(&[(0.0, -60.0, 59), (0.9, -20.0, 6), (0.0, -60.0, 135)]);
+    let (project, timeline, clip_id) = clip_project(106, Rational::new(50, 1), 100, 100, &speech);
+    // The clip plays media 2–4 s, the transcript covers 3–4 s only: the
+    // 0.08 s stretch at the clip's start is media 2–2.08 s, untranscribed.
+    let cuts = target_cuts(
+        &project,
+        timeline,
+        &[(1, clip_id)],
+        &params(0.3, 0.1, 0.1),
+        |_| {
+            Some(Transcript {
+                words: &[],
+                spans: &[(3.0, 4.0)],
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(cuts, [(9, 100)]);
 }
 
 fn word(start: f64, end: f64, text: &str) -> Word {
