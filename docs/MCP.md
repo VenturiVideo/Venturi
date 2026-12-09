@@ -152,7 +152,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
-| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: see [the example](#example-removing-the-pauses-from-a-recording) |
+| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: first step of [Cleaning a recording](#cleaning-a-recording) |
 
 ### Export
 
@@ -210,9 +210,36 @@ Venturi quits and shared with the editor, so a second call, or one after
 the user opened the dialog on the same media, answers at once. If the
 timeline changes while it runs, the call is refused: call it again.
 
-For a threshold of your own on loudness instead, `get_audio_levels`
-returns RMS per frame; cut what you choose with `delete_ranges`, with
-`media_id` if the frames are of the media.
+Removing the pauses is `find_silences`'s job (step 1 of [Cleaning a
+recording](#cleaning-a-recording)); `get_audio_levels` is for other loudness
+questions: with a threshold of your own on loudness it returns RMS per frame,
+and you can cut what you choose with `delete_ranges`, with `media_id` if the
+frames are of the media.
+
+## Cleaning a recording
+
+To clean a recording (pauses, retakes, false starts):
+
+1. `find_silences` on the timeline with `"apply": true` (and `if_revision` if
+   you have one): it removes the pauses in one undo step. Do not measure
+   pauses yourself with `get_audio_levels`, which is for other loudness
+   questions.
+2. `transcribe` the timeline (`detail` `phrases`, the default) and read every
+   phrase.
+3. Across phrases: when a sentence is said several times, keep the last
+   complete take; delete the earlier takes and the false starts (fragments
+   that stop mid-sentence).
+4. Inside a phrase: when the same words appear twice in a row or the speaker
+   restarts the sentence — example: *"ma poi è bello come ogni poi è bello
+   come ogni concetto"* — call `transcribe` again on just that phrase's range
+   with `detail` `words` and cut from the first word of the abandoned part to
+   the first word of the restart.
+5. One `delete_ranges` with `ripple` and the `revision` from the last read as
+   `if_revision`: all the ranges in one call, each edge in a gap between
+   words or phrases.
+6. `transcribe` again and check the text reads as one clean take.
+
+The same recipe is in the server instructions sent to every client.
 
 ## Transcribing
 
@@ -265,15 +292,16 @@ that runs on the GPU and falls back to the CPU. Parakeet detects the
 language itself, so `language` is ignored and the response's `language` is
 then `null`; it keeps false starts and repeated takes, and writes punctuation.
 
-- **Verbatim, with times to about 20 ms.** The model is a CTC one, one per
-  language (for Italian
+- **Verbatim, with times to about 20 ms.** The per-language models are CTC
+  ones, one per language (for Italian
   [wav2vec2-large-xlsr-53-italian](https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-italian)):
-  it writes what it hears, frame by frame, without rewriting it into fluent
-  text. False starts, repeated takes and cut-off words (`l'alt`, `interval`)
-  stay. Hesitations (eh, ehm) come out as `e`/`ee`, usually long and with low
-  confidence. Spelling is phonetic and words are sometimes glued or split;
-  foreign and technical words come out garbled (`tamnail`). Each model
-  knows one language: speech in another comes out as phonetic nonsense.
+  they write what they hear, frame by frame, without rewriting it into
+  fluent text. False starts, repeated takes and cut-off words (`l'alt`,
+  `interval`) stay. Hesitations (eh, ehm) come out as `e`/`ee`, usually
+  long and with low confidence. Spelling is phonetic and words are
+  sometimes glued or split; foreign and technical words come out garbled
+  (`tamnail`). Each model knows one language: speech in another comes out
+  as phonetic nonsense.
 - **Cut between words.** A word's `e` tends to fall early (the model marks a
   character where it is clearest), so put each cut edge in the gap between
   two words, e.g. its middle, not on a word's frames.
@@ -281,16 +309,18 @@ then `null`; it keeps false starts and repeated takes, and writes punctuation.
   its clips play. On a media, pass the clips' `source_in`/`source_out` as
   `start`/`end` rather than the whole file. Edges are heard with a second of
   margin, so words there come out whole.
-- **It is cached.** Per media file (by content), stream and language, in
+- **It is cached.** Per media file (by content), stream and language — no
+  language with Parakeet, whose cache file is per media alone — in
   `$XDG_CACHE_HOME/venturi/transcripts`, shared with the editor's
   Transcript panel: what the panel shows answers at once. Asking again for a range already
   transcribed answers at once, and a range overlapping one transcribed only
   transcribes the rest. Editing the timeline transcribes nothing new: its
   words are placed again from the same cache.
-- **Cost.** Each language's model is downloaded once from Hugging Face
-  (1.2 GB, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
-  at about 5× real time on a desktop machine; loading the model takes a few
-  seconds per call.
+- **Cost.** Each model is downloaded once from Hugging Face, into
+  `$XDG_CACHE_HOME/venturi/models` (1.2 GB for each language's). The
+  per-language models run on the CPU, at about 5× real time on a desktop
+  machine; Parakeet runs on the GPU and falls back to the CPU. Loading the
+  model takes a few seconds per call.
 - **Cut with media frames.** On a media transcript, `delete_ranges` with
   `media_id` takes those frames as they are and finds the material on the
   timeline, even after earlier cuts.

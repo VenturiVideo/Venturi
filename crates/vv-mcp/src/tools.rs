@@ -811,6 +811,7 @@ pub struct TranscribeArgs {
     pub end: Option<i64>,
     /// ISO 639-1 code of the language spoken, default the one picked in
     /// Venturi's settings. One not installed yet is downloaded (1.2 GB).
+    /// Ignored by the Parakeet engine, which detects the language itself.
     #[serde(default)]
     pub language: Option<String>,
     /// `phrases` (default): `[s, e, text]`, words grouped between pauses.
