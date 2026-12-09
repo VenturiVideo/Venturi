@@ -116,6 +116,7 @@ pub fn dispatch(session: &mut Session, call: ToolCall) -> Dispatch {
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
         ToolCall::Transcribe(args) => media_tools::transcribe(session, args),
         ToolCall::FindSilences(args) => media_tools::find_silences(session, args),
+        ToolCall::CutWords(args) => media_tools::cut_words(session, args),
         call => Dispatch::Handled(run(session, call)),
     }
 }
@@ -228,7 +229,8 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::RenderFrame(_)
         | ToolCall::GetAudioLevels(_)
         | ToolCall::Transcribe(_)
-        | ToolCall::FindSilences(_) => Err(ToolError("deferred call run as immediate".into())),
+        | ToolCall::FindSilences(_)
+        | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
     }
 }
 

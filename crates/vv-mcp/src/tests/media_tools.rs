@@ -602,3 +602,58 @@ fn find_silences_refuses_what_it_cannot_analyze() {
         .mutates()
     );
 }
+
+fn cut_words(timeline: &str) -> CutWordsArgs {
+    CutWordsArgs {
+        timeline_id: timeline.into(),
+        if_revision: None,
+        track: None,
+        remove: Vec::new(),
+        max_pause: None,
+    }
+}
+
+#[test]
+fn cut_words_refuses_bad_arguments() {
+    let mut session = Session::default();
+    let timeline = ok(&mut session, ToolCall::CreateTimeline(create("T")))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call = |args| ToolCall::CutWords(args);
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                track: Some("V1".into()),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                max_pause: Some(0.0),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`max_pause` must be more than 0"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                remove: vec![[5, 5]],
+                ..cut_words(&timeline)
+            })
+        ),
+        "invalid range [5, 5)"
+    );
+    assert_eq!(
+        error(&mut session, call(cut_words(&timeline))),
+        "no audio clip of a media file to analyze"
+    );
+    assert!(call(cut_words(&timeline)).mutates());
+}

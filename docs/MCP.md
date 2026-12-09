@@ -132,6 +132,7 @@ Every call below is one undo step.
 | `split(timeline_id, frame, clip_ids?)` | Returns the left and right id of each cut clip |
 | `delete_clips(timeline_id, clip_ids, ripple?)` | With `ripple`, the gaps close and linked clips go too |
 | `delete_ranges(timeline_id, ranges, ripple?, tracks?, media_id?)` | Removes `[start, end)` ranges, cutting clips at the edges. With `ripple`, every unlocked track closes up, so audio and video stay in sync. With `media_id` the ranges are frames of that media: Venturi finds that material wherever it is on the timeline, after any earlier cut, and reports the timeline ranges it removed |
+| `cut_words(timeline_id, remove, track?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge at the quietest point of the audio near the boundary, never inside a kept word, and shortens the pauses between the kept items to `max_pause` (seconds, default 0.4). One undo step, rippling every unlocked track. The audio track must be transcribed already |
 | `move_clips(timeline_id, moves)` | `moves`: `{clip_id, start, track?}`. Overwrites what is at the destination; linked clips must be listed too |
 | `trim_clip(timeline_id, clip_id, edge, frame)` | `edge` is `start` or `end`; the error names the allowed range |
 | `set_clip_properties(timeline_id, clip_ids, …)` | Static values: `opacity` (0-100), `position` and `scale` (`[x, y]`), `rotation` (degrees), `gain_db`, `disabled`, `fade_in`/`fade_out` (frames), `fill_color` (solid color clips), `matte` (`alpha`, `alpha_inverted`, `luma`, `luma_inverted` or `none`: the clip is hidden and cuts out the layer below it). Values with keyframes keep following them; a warning says so |
@@ -152,7 +153,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
-| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: step 5 of [Cleaning a recording](#cleaning-a-recording), after the cuts by words. Words of an existing transcript are never cut: transcribe first to protect quiet words |
+| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: for pauses only, when there is no transcript — [Cleaning a recording](#cleaning-a-recording) cuts with words via `cut_words`. Words of an existing transcript are never cut: transcribe first to protect quiet words |
 
 ### Export
 
@@ -210,11 +211,12 @@ Venturi quits and shared with the editor, so a second call, or one after
 the user opened the dialog on the same media, answers at once. If the
 timeline changes while it runs, the call is refused: call it again.
 
-Removing the pauses is `find_silences`'s job (step 5 of [Cleaning a
-recording](#cleaning-a-recording)); `get_audio_levels` is for other loudness
-questions: with a threshold of your own on loudness it returns RMS per frame,
-and you can cut what you choose with `delete_ranges`, with `media_id` if the
-frames are of the media.
+Removing the pauses of a recording without a transcript is
+`find_silences`'s job; one with a transcript is cleaned with `cut_words`
+([Cleaning a recording](#cleaning-a-recording)). `get_audio_levels` is for
+other loudness questions: with a threshold of your own on loudness it
+returns RMS per frame, and you can cut what you choose with `delete_ranges`,
+with `media_id` if the frames are of the media.
 
 ## Cleaning a recording
 
@@ -222,38 +224,32 @@ To clean a recording (pauses, retakes, false starts):
 
 1. `transcribe` the timeline (`detail` `phrases`, the default) and read every
    phrase.
-2. Across phrases: when a sentence is said several times, keep the last
-   complete take; delete the earlier takes and the false starts (fragments
-   that stop mid-sentence). A sentence left unfinished and restarted in the
-   next phrase with the same opening words is a false start too: e.g.
-   *"e un serial che attualmente si trova alla versione"* then *"E un campo
-   serial che è sequenziale e aumenta quando modifichiamo lo stato."* — cut
-   the first whole, keep only the complete version. A sentence followed by
-   one that starts the same way and says the same thing in other words is an
-   earlier take too — e.g. *"E un serial che attualmente si trova alla
-   versione 8."* then *"E un campo serial che è sequenziale e aumenta quando
-   modifichiamo lo stato."*, or *"poi c'è tutta una serie di campi."* then
-   *"poi ci sono tutti i valori sullo stato delle risorse"*: keep the last.
-   A `[?]` is speech the engine did not transcribe, usually a false start:
-   cut it whole too, unless it sits inside a kept sentence.
-3. Inside a phrase: when the same words appear twice in a row or the speaker
-   restarts the sentence — example: *"ma poi è bello come ogni poi è bello
-   come ogni concetto"* — call `transcribe` again on just that phrase's range
-   with `detail` `words` and cut from the first word of the abandoned part to
-   the first word of the restart.
-4. One `delete_ranges` with `ripple` and the `revision` from the last read as
-   `if_revision`: all the ranges in one call, each edge in a gap between
-   words or phrases.
-5. `find_silences` on the edited timeline with `"apply": true` (and
-   `if_revision` if you have one): last, so the pauses are measured on the
-   final material and no fragment of pause is left behind. Keep the default
-   threshold: lowering it to save a quiet word keeps breaths as speech. It
-   does not cut the words of an existing transcript, so do not hand-edit its
-   ranges: if a word still looks cut, check with `transcribe` `detail`
-   `words` before touching anything. Do not measure pauses yourself with
-   `get_audio_levels`, which is for other loudness questions.
-6. `transcribe` again and check the text reads as one clean take: no word
-   cut off, no word left alone.
+2. Decide what goes. Earlier takes: when a sentence is said several times,
+   keep the last complete take. False starts: fragments that stop
+   mid-sentence; a sentence left unfinished and restarted in the next phrase
+   with the same opening words is a false start too: e.g. *"e un serial che
+   attualmente si trova alla versione"* then *"E un campo serial che è
+   sequenziale e aumenta quando modifichiamo lo stato."* — cut the first
+   whole, keep only the complete version. A sentence followed by one that
+   starts the same way and says the same thing in other words is an earlier
+   take too — e.g. *"E un serial che attualmente si trova alla versione 8."*
+   then *"E un campo serial che è sequenziale e aumenta quando modifichiamo
+   lo stato."*, or *"poi c'è tutta una serie di campi."* then *"poi ci sono
+   tutti i valori sullo stato delle risorse"*: keep the last. A `[?]` is
+   speech the engine did not transcribe, usually a false start: cut it whole
+   too, unless it sits inside a kept sentence. Restarts inside a phrase —
+   example: *"ma poi è bello come ogni poi è bello come ogni concetto"* —:
+   call `transcribe` again on just that phrase's range with `detail` `words`
+   and note the range from the first word of the abandoned part to the first
+   word of the restart.
+3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases
+   or words as `transcribe` returned them) and the `revision` from the last
+   read as `if_revision`: it drops them and shortens the pauses between the
+   kept words in the same undo step — every cut edge at the quietest point
+   of the audio near the boundary, never inside a kept word. No
+   `delete_ranges`, no `find_silences` after it.
+4. `transcribe` again and check the text reads as one clean take: no word
+   cut off, no word left alone. Fix with another `cut_words` (or `undo`).
 
 The same recipe is in the server instructions sent to every client.
 
@@ -294,10 +290,12 @@ once. A word belongs to the range its middle falls in, so a phrase can
 stick out of that range, and asking a media for the part outside
 transcribes it.
 
-On a timeline, cut with `delete_ranges` on those frames and the `revision`
-the transcript came with as `if_revision`. Put all the ranges of one read in
-one call: they are taken where they were when read, while a ripple cut
-moves everything after it, so a second call would land in the wrong place.
+On a timeline, drop those items with `cut_words` and the `revision` the
+transcript came with as `if_revision`: it cuts them and shortens the pauses
+left in one undo step ([Cleaning a recording](#cleaning-a-recording)); use
+`delete_ranges` for cuts that are not transcript items. Put all the ranges of
+one read in one call: they are taken where they were when read, while a ripple
+cut moves everything after it, so a second call would land in the wrong place.
 Transcribe again after cutting: it answers at once.
 
 `language` is the ISO 639-1 code of the language spoken: `en`, `es`, `fr`,

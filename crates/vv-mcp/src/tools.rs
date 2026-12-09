@@ -40,6 +40,7 @@ pub enum ToolCall {
     GetAudioLevels(AudioLevelsArgs),
     Transcribe(TranscribeArgs),
     FindSilences(FindSilencesArgs),
+    CutWords(CutWordsArgs),
     Export(ExportArgs),
     ExportStatus(JobArgs),
     CancelExport(JobArgs),
@@ -87,6 +88,7 @@ impl ToolCall {
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
             ToolCall::Transcribe(_) => "transcribe",
             ToolCall::FindSilences(_) => "find_silences",
+            ToolCall::CutWords(_) => "cut_words",
             ToolCall::Export(_) => "export",
             ToolCall::ExportStatus(_) => "export_status",
             ToolCall::CancelExport(_) => "cancel_export",
@@ -858,6 +860,29 @@ pub struct FindSilencesArgs {
     /// step. Default false: only list them.
     #[serde(default)]
     pub apply: bool,
+}
+
+/// Drops transcribed items by words and shortens the pauses in one pass:
+/// the tool for cleaning a recording.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct CutWordsArgs {
+    pub timeline_id: String,
+    /// The timeline's `revision` from your last read: the call is refused
+    /// if the timeline changed since.
+    #[serde(default)]
+    pub if_revision: Option<String>,
+    /// The audio track ("A1", ...) whose transcript it cuts, default the
+    /// first with media on it.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// `[s, e]` timeline frames as `transcribe` returned them (a phrase or
+    /// a word): every item whose middle is inside one is dropped. May be
+    /// empty: only the pauses get shortened.
+    pub remove: Vec<[i64; 2]>,
+    /// A pause between two kept items longer than this shrinks to it, in
+    /// seconds. Default 0.4; 0 is refused.
+    #[serde(default)]
+    pub max_pause: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]

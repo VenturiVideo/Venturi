@@ -7,12 +7,13 @@ use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
 use serde_json::json;
 use vv_core::edit::ClipRef;
-use vv_core::{ClipSource, FrameIdx, ProcessingPrecision, Project, TimelineId};
+use vv_core::{Clip, ClipSource, FrameIdx, MediaId, ProcessingPrecision, Project, TimelineId};
 use vv_session::Session;
 use vv_session::analysis::{FLOOR_DB, Level};
 use vv_session::export::{ExportError, ExportSettings};
 use vv_session::silence::{self, SilenceParams, StreamKey};
 use vv_session::transcript::{self, Word};
+use vv_session::word_cuts;
 
 use crate::dispatch::{Dispatch, Pending, SessionStep};
 use crate::ids;
@@ -581,6 +582,231 @@ fn compound_media(timeline: TimelineId) -> String {
     format!(
         "that media is timeline {}: pass `timeline_id` {0}",
         ids::key_to_string(timeline)
+    )
+}
+
+pub(crate) fn cut_words(session: &mut Session, args: CutWordsArgs) -> Dispatch {
+    let request = match cut_words_request(session, &args) {
+        Ok(request) => request,
+        Err(e) => return Dispatch::Handled(Err(e)),
+    };
+    let revision = session.timeline_revision(request.timeline);
+    let epoch = session.epoch();
+    let missing = missing_cut_speech(&session.project, request.timeline, request.track);
+    let finish: SessionStep = Box::new(move |session| {
+        // The items and the cuts are of the timeline as it was read.
+        if session.epoch() != epoch || session.timeline_revision(request.timeline) != revision {
+            return Err(ToolError(
+                "the timeline changed while its audio was analyzed: call again, \
+                 the analysis is kept and answers at once"
+                    .into(),
+            ));
+        }
+        cut_words_result(session, &request)
+    });
+    if missing.is_empty() {
+        return Dispatch::Handled(finish(session));
+    }
+    let (tx, rx) = mpsc::channel();
+    let waker = session.waker();
+    std::thread::spawn(move || {
+        let analyzed = missing.iter().try_for_each(|need| {
+            silence::stream_speech(
+                &need.path,
+                need.key,
+                |_| std::ops::ControlFlow::Continue(()),
+            )
+            .map(drop)
+            .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))
+        });
+        let _ = tx.send(analyzed.map(|()| finish));
+        waker.wake();
+    });
+    Dispatch::Deferred(Pending::ThenSession(rx))
+}
+
+/// What `cut_words` resolved from its arguments, before the audio analysis.
+struct CutWordsRequest {
+    timeline: TimelineId,
+    track: usize,
+    remove: Vec<[i64; 2]>,
+    max_pause: f64,
+}
+
+fn cut_words_request(session: &Session, args: &CutWordsArgs) -> Result<CutWordsRequest, ToolError> {
+    let project = &session.project;
+    let timeline = ids::timeline_id(project, &args.timeline_id)?;
+    ids::check_revision(session, timeline, args.if_revision.as_deref())?;
+    let tl = &project.timelines[timeline];
+    let track = match &args.track {
+        Some(name) => {
+            let t = ids::track_index(project, timeline, name)?;
+            if tl.tracks[t].kind != vv_core::TrackKind::Audio {
+                return Err(ToolError(
+                    "`track` must be an audio track (A1, A2, ...)".into(),
+                ));
+            }
+            t
+        }
+        None => transcript::spoken_track(tl)
+            .ok_or_else(|| ToolError("the timeline has no audio track".into()))?,
+    };
+    let max_pause = args.max_pause.unwrap_or(word_cuts::DEFAULT_MAX_PAUSE_SECS);
+    if !(max_pause.is_finite() && max_pause > 0.0) {
+        return Err(ToolError("`max_pause` must be more than 0".into()));
+    }
+    for &[s, e] in &args.remove {
+        if s < 0 || e <= s {
+            return Err(ToolError(format!("invalid range [{s}, {e})")));
+        }
+    }
+    let clips = cuttable_clips(project, timeline, track);
+    if clips.is_empty() {
+        return Err(ToolError("no audio clip of a media file to analyze".into()));
+    }
+    // The items to drop come from the transcript: cut_words transcribes
+    // nothing itself.
+    let engine = transcript::engine();
+    let language = match engine {
+        transcript::Engine::Parakeet => None,
+        transcript::Engine::Ctc => transcript::default_language(),
+    };
+    for (clip, media) in &clips {
+        let item = &project.media_pool[*media];
+        let key = (item.content_hash, clip.audio_stream_index);
+        if transcript::cached(key.0, key.1, engine, language)
+            .spans
+            .is_empty()
+        {
+            return Err(ToolError("transcribe the timeline first".into()));
+        }
+    }
+    Ok(CutWordsRequest {
+        timeline,
+        track,
+        remove: args.remove.clone(),
+        max_pause,
+    })
+}
+
+/// The media clips of `track` whose words and levels `cut_words` works
+/// from: not compound (no transcript of their own), not frozen or disabled.
+fn cuttable_clips(project: &Project, timeline: TimelineId, track: usize) -> Vec<(&Clip, MediaId)> {
+    let tl = &project.timelines[timeline];
+    transcript::media_clips(tl, track)
+        .filter(|(clip, media)| {
+            project
+                .media_pool
+                .get(*media)
+                .is_some_and(|item| item.compound.is_none())
+                && clip.freeze.is_none()
+                && !clip.disabled
+        })
+        .collect()
+}
+
+/// The streams of the track's clips whose speech analysis is missing: the
+/// cut edges are placed by their levels.
+fn missing_cut_speech(project: &Project, timeline: TimelineId, track: usize) -> Vec<silence::Need> {
+    let mut missing: Vec<silence::Need> = Vec::new();
+    for (clip, media) in cuttable_clips(project, timeline, track) {
+        let item = &project.media_pool[media];
+        let key = (item.content_hash, clip.audio_stream_index);
+        if silence::cached_speech(key).is_none() && !missing.iter().any(|m| m.key == key) {
+            missing.push(silence::Need {
+                key,
+                path: item.path.clone(),
+                secs: item.meta.duration_frames as f64 / item.meta.fps.as_f64(),
+            });
+        }
+    }
+    missing
+}
+
+fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolResult {
+    let project = &session.project;
+    let tl = &project.timelines[request.timeline];
+    let fps = tl.fps.as_f64();
+    let length = tl.total_frames();
+    let engine = transcript::engine();
+    let language = match engine {
+        transcript::Engine::Parakeet => None,
+        transcript::Engine::Ctc => transcript::default_language(),
+    };
+    let clips = cuttable_clips(project, request.timeline, request.track);
+    let mut words_map: HashMap<StreamKey, Vec<Word>> = HashMap::new();
+    let mut speech_map: HashMap<StreamKey, Arc<silence::SpeechAnalysis>> = HashMap::new();
+    let mut geometry: Vec<(FrameIdx, FrameIdx, f64, f64, StreamKey)> = Vec::new();
+    for (clip, media) in &clips {
+        let item = &project.media_pool[*media];
+        let key = (item.content_hash, clip.audio_stream_index);
+        let Some(speech) = silence::cached_speech(key) else {
+            return Err(ToolError("the audio analysis was lost".into()));
+        };
+        speech_map.insert(key, speech);
+        words_map
+            .entry(key)
+            .or_insert_with(|| transcript::cached(key.0, key.1, engine, language).words);
+        geometry.push((
+            clip.timeline_start,
+            clip.timeline_end(),
+            clip.media_secs_at(clip.timeline_start, fps),
+            fps / clip.speed().as_f64(),
+            key,
+        ));
+    }
+    let clips_audio: Vec<word_cuts::ClipAudio> = geometry
+        .iter()
+        .map(
+            |&(span_start, span_end, media_at_start, frames_per_media_sec, key)| {
+                word_cuts::ClipAudio {
+                    span: (span_start, span_end),
+                    media_at_start,
+                    frames_per_media_sec,
+                    levels_db: &speech_map[&key].levels_db,
+                }
+            },
+        )
+        .collect();
+    let items = transcript::track_words(
+        project,
+        request.timeline,
+        request.track,
+        |key| words_map.get(&key).map(Vec::as_slice),
+        |key| speech_map.get(&key).cloned(),
+    );
+    let plan = word_cuts::plan_word_cuts(
+        &items,
+        &request.remove,
+        request.max_pause,
+        fps,
+        length,
+        &clips_audio,
+    );
+    let mut value = json!({
+        "removed": plan.cuts.iter().map(|&(s, e)| [s, e]).collect::<Vec<_>>(),
+        "dropped": plan.dropped,
+        "kept_pause_secs": request.max_pause,
+    });
+    if plan.cuts.is_empty() {
+        value["revision"] = json!(session.timeline_revision(request.timeline));
+        return Ok(ToolOutput::json(value));
+    }
+    crate::edit_tools::one_step(
+        session,
+        request.timeline,
+        Some(vv_core::CommandLabel::CutWords),
+        |s| {
+            vv_core::edit::delete_ranges(
+                &mut s.project,
+                &mut s.history,
+                request.timeline,
+                &plan.cuts,
+                &vv_core::edit::RangeDelete::Ripple,
+            );
+            value["timeline"] = crate::json::timeline_json(s, request.timeline);
+            Ok(value)
+        },
     )
 }
 
