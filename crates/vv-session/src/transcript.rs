@@ -4,6 +4,7 @@
 
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use vv_core::{
@@ -17,6 +18,49 @@ pub use vv_transcribe::{LANGUAGES, Language, NOTICE, Word, language};
 const MARGIN_SECS: f64 = 1.0;
 /// Transcribed and saved at a time: a cancel or an error loses at most this.
 const WINDOW_SECS: f64 = 120.0;
+
+/// The engine writing the transcripts: the CTC model under tract, or
+/// Parakeet on the GPU. Their caches never mix: file names and `model`
+/// fields differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Ctc,
+    Parakeet,
+}
+
+/// Parakeet transcribes, unless `VV_TRANSCRIBE_ENGINE=ctc` picks CTC;
+/// without the feature the crate cannot run Parakeet, so always CTC.
+fn use_parakeet() -> bool {
+    #[cfg(feature = "parakeet-webgpu")]
+    {
+        !std::env::var("VV_TRANSCRIBE_ENGINE").is_ok_and(|engine| engine == "ctc")
+    }
+    #[cfg(not(feature = "parakeet-webgpu"))]
+    {
+        false
+    }
+}
+
+fn engine() -> Engine {
+    if use_parakeet() {
+        Engine::Parakeet
+    } else {
+        Engine::Ctc
+    }
+}
+
+/// The Parakeet model: its folder under `models_dir()`, and the name its
+/// caches carry.
+const PARAKEET_MODEL: &str = "parakeet-tdt-0.6b-v3";
+
+/// The model a cache was written by: the engine's, so the words of one
+/// engine are never read as the other's.
+fn model_name(engine: Engine, language: &Language) -> String {
+    match engine {
+        Engine::Ctc => language.repo.into(),
+        Engine::Parakeet => PARAKEET_MODEL.into(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Progress {
@@ -36,7 +80,11 @@ pub struct Cache {
 /// What is transcribed of a stream so far in `language`, without
 /// transcribing anything.
 pub fn cached(content_hash: u64, stream: usize, language: &Language) -> Cache {
-    load_cache(&cache_path(content_hash, stream, language), language)
+    let engine = engine();
+    load_cache(
+        &cache_path(content_hash, stream, language, engine),
+        &model_name(engine, language),
+    )
 }
 
 fn models_dir() -> PathBuf {
@@ -89,20 +137,35 @@ pub fn uninstall(language: &Language) -> Result<(), String> {
     vv_transcribe::download::remove_weights(&models_dir(), language)
 }
 
-fn cache_path(content_hash: u64, stream: usize, language: &Language) -> PathBuf {
-    vv_media::cache_dir("transcripts").join(format!(
-        "{content_hash:016x}_{stream}_{}.json",
+/// The cache file's name: the stream, the language, and a `_parakeet`
+/// suffix when Parakeet wrote it, so the two engines keep apart.
+fn cache_file_name(
+    content_hash: u64,
+    stream: usize,
+    language: &Language,
+    engine: Engine,
+) -> String {
+    let suffix = match engine {
+        Engine::Ctc => "",
+        Engine::Parakeet => "_parakeet",
+    };
+    format!(
+        "{content_hash:016x}_{stream}_{}{suffix}.json",
         language.code
-    ))
+    )
 }
 
-fn load_cache(path: &Path, language: &Language) -> Cache {
+fn cache_path(content_hash: u64, stream: usize, language: &Language, engine: Engine) -> PathBuf {
+    vv_media::cache_dir("transcripts").join(cache_file_name(content_hash, stream, language, engine))
+}
+
+fn load_cache(path: &Path, model: &str) -> Cache {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
-        .filter(|cache| cache.model == language.repo)
+        .filter(|cache| cache.model == model)
         .unwrap_or_else(|| Cache {
-            model: language.repo.into(),
+            model: model.into(),
             ..Cache::default()
         })
 }
@@ -205,17 +268,12 @@ fn decode(path: &Path, stream: usize, range: Range<f64>) -> Result<Vec<f32>, Str
 
 /// Adds the words of `span` to the cache on disk, under a lock: an MCP
 /// server may be transcribing other parts of the same stream meanwhile.
-fn commit(
-    path: &Path,
-    language: &Language,
-    span: (f64, f64),
-    words: Vec<Word>,
-) -> Result<Cache, String> {
+fn commit(path: &Path, model: &str, span: (f64, f64), words: Vec<Word>) -> Result<Cache, String> {
     let dir = path.parent().ok_or("no cache directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let lock = std::fs::File::create(path.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
-    let mut cache = load_cache(path, language);
+    let mut cache = load_cache(path, model);
     cache
         .words
         .retain(|w| !(span.0..span.1).contains(&midpoint(w)));
@@ -226,8 +284,88 @@ fn commit(
     Ok(cache)
 }
 
+/// The engine's model, ready to transcribe.
+enum EngineModel {
+    Ctc(Arc<vv_transcribe::Model>),
+    #[cfg(feature = "parakeet-webgpu")]
+    Parakeet(Arc<vv_transcribe::parakeet::Model>),
+}
+
+impl EngineModel {
+    /// The words of `samples`, `on_progress` in seconds done.
+    fn transcribe(
+        &self,
+        samples: &[f32],
+        on_progress: impl FnMut(f64) -> ControlFlow<()>,
+    ) -> Result<Vec<Word>, String> {
+        match self {
+            Self::Ctc(model) => vv_transcribe::transcribe(model, samples, on_progress),
+            #[cfg(feature = "parakeet-webgpu")]
+            Self::Parakeet(model) => vv_transcribe::parakeet::transcribe(
+                model,
+                samples,
+                &vv_transcribe::parakeet::Options::default(),
+                on_progress,
+            ),
+        }
+    }
+}
+
+/// The model `engine` transcribes with: the CTC weights are downloaded if
+/// missing, the Parakeet model is only read, never downloaded.
+fn engine_model(
+    engine: Engine,
+    language: &'static Language,
+    mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<EngineModel, String> {
+    match engine {
+        Engine::Ctc => {
+            let weights = vv_transcribe::download::ensure_weights(
+                &models_dir(),
+                language,
+                |bytes, total| on_progress(Progress::Downloading { bytes, total }),
+            )?;
+            Ok(EngineModel::Ctc(vv_transcribe::Model::shared(
+                &weights, language,
+            )?))
+        }
+        #[cfg(feature = "parakeet-webgpu")]
+        Engine::Parakeet => Ok(EngineModel::Parakeet(parakeet_shared()?)),
+        #[cfg(not(feature = "parakeet-webgpu"))]
+        Engine::Parakeet => Err("the Parakeet engine needs the parakeet-webgpu feature".into()),
+    }
+}
+
+/// The Parakeet model an earlier call loaded if still in use, else the one
+/// of `models_dir()`: it holds over two gigabytes, and is not kept once
+/// every user is done.
+#[cfg(feature = "parakeet-webgpu")]
+fn parakeet_shared() -> Result<Arc<vv_transcribe::parakeet::Model>, String> {
+    use std::sync::{Mutex, Weak};
+    static SHARED: Mutex<Weak<vv_transcribe::parakeet::Model>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(model) = shared.upgrade() {
+        return Ok(model);
+    }
+    let dir = models_dir().join(PARAKEET_MODEL);
+    let encoder = dir.join("encoder-model.onnx");
+    if !encoder.is_file() {
+        return Err(format!(
+            "the Parakeet model is not installed: {} is missing",
+            encoder.display()
+        ));
+    }
+    let model = Arc::new(vv_transcribe::parakeet::Model::load(
+        &dir,
+        vv_transcribe::parakeet::Device::Gpu,
+    )?);
+    *shared = Arc::downgrade(&model);
+    Ok(model)
+}
+
 /// The words of `range` (seconds of the stream) in `language`, those whose
-/// middle falls in it. Downloads the language's model if needed.
+/// middle falls in it. The CTC model is downloaded if needed; Parakeet
+/// must be installed already.
 pub fn media_transcript(
     path: &Path,
     content_hash: u64,
@@ -236,15 +374,13 @@ pub fn media_transcript(
     range: Range<f64>,
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let cache_file = cache_path(content_hash, stream, language);
-    let mut cache = load_cache(&cache_file, language);
+    let engine = engine();
+    let cache_file = cache_path(content_hash, stream, language, engine);
+    let cache_model = model_name(engine, language);
+    let mut cache = load_cache(&cache_file, &cache_model);
     let todo = missing(&cache.spans, range.clone());
     if !todo.is_empty() {
-        let weights =
-            vv_transcribe::download::ensure_weights(&models_dir(), language, |bytes, total| {
-                on_progress(Progress::Downloading { bytes, total })
-            })?;
-        let model = vv_transcribe::Model::shared(&weights, language)?;
+        let model = engine_model(engine, language, &mut on_progress)?;
         let windows = todo.iter().flat_map(|&(start, end)| {
             let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
             (0..count).map(move |i| {
@@ -257,7 +393,7 @@ pub fn media_transcript(
         for (start, end) in windows {
             let from = (start - MARGIN_SECS).max(0.0);
             let samples = decode(path, stream, from..end + MARGIN_SECS)?;
-            let words = vv_transcribe::transcribe(&model, &samples, |secs| {
+            let words = model.transcribe(&samples, |secs| {
                 let secs = (secs - (start - from)).clamp(0.0, end - start);
                 on_progress(Progress::Transcribing {
                     secs: done + secs,
@@ -274,7 +410,7 @@ pub fn media_transcript(
                 })
                 .filter(|w| (start..end).contains(&midpoint(w)))
                 .collect();
-            cache = commit(&cache_file, language, (start, end), words)?;
+            cache = commit(&cache_file, &cache_model, (start, end), words)?;
         }
     }
     Ok(cache

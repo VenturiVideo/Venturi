@@ -80,13 +80,31 @@ fn a_cache_of_another_model_is_discarded() {
     };
     let italian = language("it").unwrap();
     save_cache(&path, &stale).unwrap();
-    assert!(load_cache(&path, italian).spans.is_empty());
+    assert!(load_cache(&path, italian.repo).spans.is_empty());
     let current = Cache {
         model: italian.repo.into(),
         ..stale
     };
     save_cache(&path, &current).unwrap();
-    assert_eq!(load_cache(&path, italian).spans, [(0.0, 1.0)]);
+    assert_eq!(load_cache(&path, italian.repo).spans, [(0.0, 1.0)]);
+}
+
+#[test]
+fn the_cache_file_and_model_are_separate_per_engine() {
+    let italian = language("it").unwrap();
+    assert_eq!(
+        cache_file_name(7, 0, italian, Engine::Ctc),
+        "0000000000000007_0_it.json"
+    );
+    assert_eq!(
+        cache_file_name(7, 0, italian, Engine::Parakeet),
+        "0000000000000007_0_it_parakeet.json"
+    );
+    assert_eq!(model_name(Engine::Ctc, italian), italian.repo);
+    assert_eq!(
+        model_name(Engine::Parakeet, italian),
+        "parakeet-tdt-0.6b-v3"
+    );
 }
 
 #[test]
@@ -183,13 +201,31 @@ fn commits_of_two_workers_both_stay() {
     let path = dir.path().join("t.json");
     let italian = language("it").unwrap();
     // Two workers loaded the empty cache; each commits its own span.
-    commit(&path, italian, (0.0, 10.0), vec![word(1.0, 1.5, "uno")]).unwrap();
-    let cache = commit(&path, italian, (20.0, 30.0), vec![word(21.0, 21.5, "due")]).unwrap();
+    commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(1.0, 1.5, "uno")],
+    )
+    .unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (20.0, 30.0),
+        vec![word(21.0, 21.5, "due")],
+    )
+    .unwrap();
     assert_eq!(cache.spans, [(0.0, 10.0), (20.0, 30.0)]);
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["uno", "due"]);
     // Committing a span again replaces its words.
-    let cache = commit(&path, italian, (0.0, 10.0), vec![word(2.0, 2.5, "tre")]).unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(2.0, 2.5, "tre")],
+    )
+    .unwrap();
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["tre", "due"]);
 }
@@ -299,4 +335,30 @@ fn track_words_are_where_the_timeline_plays_them() {
         .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
         .collect();
     assert_eq!(found, [("a", 5.0, 10.0), ("b", 30.0, 35.0)]);
+}
+
+/// The whole session path on a real clip, through the engine the build
+/// picks (Parakeet on the GPU with the feature):
+/// `cargo test -p vv-session --features parakeet-webgpu -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn a_headless_transcript_of_a_real_clip() {
+    let wav = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(".cache/venturi/bench-audio/a-2026-09-24_09-22-47.wav");
+    let language = language("it").unwrap();
+    let words = media_transcript(&wav, 0, 0, language, 0.0..30.0, |progress| {
+        if let Progress::Transcribing { secs, total } = progress {
+            eprintln!("{secs:.1}/{total:.1} s");
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    for w in &words {
+        println!(
+            "{:8.2} {:8.2} {:.2} {}",
+            w.start, w.end, w.confidence, w.text
+        );
+    }
 }
