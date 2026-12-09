@@ -173,6 +173,12 @@ fn a_pause_eaten_by_head_and_tail_disappears() {
     assert!(timeline_cuts(&clips, 25.0, &params(0.0, 0.08, 0.04)).is_empty());
 }
 
+#[test]
+fn huge_margins_leave_no_cut() {
+    let clips = [((0, 100), vec![(40, 60)])];
+    assert!(timeline_cuts(&clips, 25.0, &params(0.0, 1e300, 1e300)).is_empty());
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/tests/fixtures")

@@ -362,11 +362,12 @@ pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Di
         Err(e) => return Dispatch::Handled(Err(e)),
     };
     let revision = session.timeline_revision(timeline);
+    let epoch = session.epoch();
     let missing = silence::missing_streams(&session.project, timeline, &targets);
     let apply = args.apply;
     let finish: SessionStep = Box::new(move |session| {
         // The targets and the ranges are of the timeline as it was read.
-        if session.timeline_revision(timeline) != revision {
+        if session.epoch() != epoch || session.timeline_revision(timeline) != revision {
             return Err(ToolError(
                 "the timeline changed while its audio was analyzed: call again, \
                  the analysis is kept and answers at once"
@@ -430,11 +431,16 @@ fn silence_request(
         }
     }
     let tl = &project.timelines[timeline];
-    let picked = match (&args.track, &args.clip_ids) {
+    let targets = match (&args.track, &args.clip_ids) {
         (Some(_), Some(_)) => {
             return Err(ToolError("pass either `track` or `clip_ids`".into()));
         }
-        (None, Some(clip_ids)) => ids::clip_refs(project, timeline, clip_ids)?,
+        (None, Some(clip_ids)) => silence::audio_targets(
+            project,
+            timeline,
+            &ids::clip_refs(project, timeline, clip_ids)?,
+        ),
+        // Only that track: speech on a linked one would hide its pauses.
         (track, None) => {
             let track = match track {
                 Some(name) => {
@@ -449,14 +455,11 @@ fn silence_request(
                 None => vv_session::transcript::spoken_track(tl)
                     .ok_or_else(|| ToolError("the timeline has no audio track".into()))?,
             };
-            tl.tracks[track]
-                .clips
-                .iter()
-                .map(|c| (track, c.id))
+            vv_session::transcript::media_clips(tl, track)
+                .map(|(c, _)| (track, c.id))
                 .collect()
         }
     };
-    let targets = silence::audio_targets(project, timeline, &picked);
     if targets.is_empty() {
         return Err(ToolError("no audio clip of a media file to analyze".into()));
     }

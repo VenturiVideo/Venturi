@@ -345,10 +345,10 @@ pub fn timeline_cuts(
         })
         .filter_map(|(mut start, mut end)| {
             if speech.iter().any(|&(_, e)| e == start) {
-                start += frames(params.tail_secs);
+                start = start.saturating_add(frames(params.tail_secs));
             }
             if speech.iter().any(|&(s, _)| s == end) {
-                end -= frames(params.head_secs);
+                end = end.saturating_sub(frames(params.head_secs));
             }
             (start < end).then_some((start, end))
         })
