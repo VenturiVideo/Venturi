@@ -39,6 +39,7 @@ pub enum ToolCall {
     RenderFrame(RenderFrameArgs),
     GetAudioLevels(AudioLevelsArgs),
     Transcribe(TranscribeArgs),
+    FindSilences(FindSilencesArgs),
     Export(ExportArgs),
     ExportStatus(JobArgs),
     CancelExport(JobArgs),
@@ -85,6 +86,7 @@ impl ToolCall {
             ToolCall::RenderFrame(_) => "render_frame",
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
             ToolCall::Transcribe(_) => "transcribe",
+            ToolCall::FindSilences(_) => "find_silences",
             ToolCall::Export(_) => "export",
             ToolCall::ExportStatus(_) => "export_status",
             ToolCall::CancelExport(_) => "cancel_export",
@@ -99,6 +101,9 @@ impl ToolCall {
     /// Whether the call changes the project (or what the editor shows): an
     /// editor host holds these while the user is in the middle of a gesture.
     pub fn mutates(&self) -> bool {
+        if let ToolCall::FindSilences(args) = self {
+            return args.apply;
+        }
         !matches!(
             self,
             ToolCall::GetProject
@@ -817,6 +822,41 @@ pub struct TranscribeArgs {
     /// a second.
     #[serde(default)]
     pub pause: Option<i64>,
+}
+
+/// Unset parameters take the defaults of the editor's Remove Silences
+/// dialog.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct FindSilencesArgs {
+    pub timeline_id: String,
+    /// The timeline's `revision` from your last read: the call is refused
+    /// if the timeline changed since.
+    #[serde(default)]
+    pub if_revision: Option<String>,
+    /// The audio track ("A1", ...) whose clips are analyzed, default the
+    /// first with media on it.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// Or only these clips; a video clip stands for the audio linked to it.
+    #[serde(default)]
+    pub clip_ids: Option<Vec<String>>,
+    /// Speech probability, between 0 and 1, above which speech starts;
+    /// default 0.5. Lower it if quiet speech gets cut.
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    /// Shorter pauses (a breath) are kept; seconds, default 0.3.
+    #[serde(default)]
+    pub min_silence_secs: Option<f64>,
+    /// Seconds of the pause kept before the speech that ends it, default 0.1.
+    #[serde(default)]
+    pub head_secs: Option<f64>,
+    /// Seconds of the pause kept after the speech before it, default 0.1.
+    #[serde(default)]
+    pub tail_secs: Option<f64>,
+    /// Remove the ranges found, rippling every unlocked track, in one undo
+    /// step. Default false: only list them.
+    #[serde(default)]
+    pub apply: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]

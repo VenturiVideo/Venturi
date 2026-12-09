@@ -27,20 +27,32 @@ pub enum Pending {
     },
     /// Work on a thread of its own: the host checks it with `poll`.
     Worker(std::sync::mpsc::Receiver<ToolResult>),
+    /// Work on a thread of its own that ends on the session.
+    ThenSession(std::sync::mpsc::Receiver<Result<SessionStep, ToolError>>),
 }
 
+/// What a `ThenSession` call does on the session once its work is done.
+pub type SessionStep = Box<dyn FnOnce(&mut Session) -> ToolResult + Send>;
+
 impl Pending {
-    /// The result of a `Worker`, once there.
-    pub fn poll(&self) -> Option<ToolResult> {
-        let Pending::Worker(result) = self else {
-            return None;
-        };
-        match result.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err(ToolError("the work failed unexpectedly".into())))
-            }
+    /// The result of a `Worker` or a `ThenSession`, once there; the latter
+    /// waits while `can_edit` is false (the user is mid-gesture).
+    pub fn poll(&self, session: &mut Session, can_edit: bool) -> Option<ToolResult> {
+        use std::sync::mpsc::TryRecvError;
+        let failed = || Some(Err(ToolError("the work failed unexpectedly".into())));
+        match self {
+            Pending::Worker(result) => match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => failed(),
+            },
+            Pending::ThenSession(step) if can_edit => match step.try_recv() {
+                Ok(Ok(step)) => Some(step(session)),
+                Ok(Err(e)) => Some(Err(e)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => failed(),
+            },
+            _ => None,
         }
     }
 
@@ -103,6 +115,7 @@ pub fn dispatch(session: &mut Session, call: ToolCall) -> Dispatch {
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
         ToolCall::Transcribe(args) => media_tools::transcribe(session, args),
+        ToolCall::FindSilences(args) => media_tools::find_silences(session, args),
         call => Dispatch::Handled(run(session, call)),
     }
 }
@@ -214,7 +227,8 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::ImportOtio(_)
         | ToolCall::RenderFrame(_)
         | ToolCall::GetAudioLevels(_)
-        | ToolCall::Transcribe(_) => Err(ToolError("deferred call run as immediate".into())),
+        | ToolCall::Transcribe(_)
+        | ToolCall::FindSilences(_) => Err(ToolError("deferred call run as immediate".into())),
     }
 }
 

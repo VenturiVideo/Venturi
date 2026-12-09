@@ -118,11 +118,12 @@ impl PendingCalls {
         self.0.push((pending, reply));
     }
 
-    /// Replies to the `Worker` calls that finished.
-    pub fn poll(&mut self) {
+    /// Replies to the threaded calls that finished; `can_edit` false holds
+    /// back those ending in an edit.
+    pub fn poll(&mut self, session: &mut Session, can_edit: bool) {
         let mut index = 0;
         while index < self.0.len() {
-            match self.0[index].0.poll() {
+            match self.0[index].0.poll(session, can_edit) {
                 Some(result) => {
                     let (_, reply) = self.0.swap_remove(index);
                     let _ = reply.send(result);
@@ -165,7 +166,7 @@ pub fn run_headless(mut session: Session, inbox: McpInbox) -> Session {
         for event in session.tick() {
             pending.resolve(&mut session, &event);
         }
-        pending.poll();
+        pending.poll(&mut session, true);
     }
 }
 
