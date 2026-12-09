@@ -7,6 +7,7 @@ use std::rc::Rc;
 use super::*;
 use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
+use vv_session::silence;
 use vv_session::transcript::{
     self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
@@ -47,8 +48,8 @@ struct Selection {
 }
 
 /// `(project epoch, timeline, track, history generation, streams
-/// revision)`: what the doc is built from.
-type DocKey = (u64, TimelineId, usize, u64, u64);
+/// revision, speech generation)`: what the doc is built from.
+type DocKey = (u64, TimelineId, usize, u64, u64, u64);
 
 /// The timeline and the frames a cut removes.
 type Cut = (TimelineId, (FrameIdx, FrameIdx));
@@ -190,8 +191,20 @@ impl VenturiApp {
 
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {
         let streams = &self.transcript_panel.streams;
+        // Unheard speech shows only where the stream is analyzed already:
+        // the panel never starts a decode itself.
+        let unheard: HashMap<StreamKey, Vec<_>> = streams
+            .iter()
+            .map(|(key, cache)| {
+                let words = match silence::cached_speech(*key) {
+                    Some(speech) => silence::with_unheard_words(&cache.words, &speech),
+                    None => cache.words.clone(),
+                };
+                (*key, words)
+            })
+            .collect();
         transcript::track_words(&self.session.project, timeline_id, track, |key| {
-            streams.get(&key).map(|cache| cache.words.as_slice())
+            unheard.get(&key).map(Vec::as_slice)
         })
     }
 
@@ -303,6 +316,7 @@ impl VenturiApp {
             track,
             self.session.history.generation(),
             self.transcript_panel.streams_revision,
+            silence::speech_generation(),
         )
     }
 

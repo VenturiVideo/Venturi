@@ -193,10 +193,10 @@ What an agent does to cut the pauses from `talk.mp4`:
 
    Unset parameters take the dialog's defaults, echoed in `params`.
    `threshold` is the speech probability (0-1) above which speech starts:
-   lower it if quiet speech gets cut. Pauses shorter than
-   `min_silence_secs` are kept; `head_secs` and `tail_secs` of each pause
-   stay next to the speech, so words are not clipped. A range counts only
-   where every analyzed clip is without speech.
+   keep the default, as lowering it keeps breaths as speech. Pauses shorter
+   than `min_silence_secs` are kept; `head_secs` and `tail_secs` of each
+   pause stay next to the speech, so words are not clipped. A range counts
+   only where every analyzed clip is without speech.
 4. Either call it again with `"apply": true` and `"if_revision"`, which
    removes every range in one undo step rippling every unlocked track, or
    pass the ranges it keeps to `delete_ranges` with `"ripple": true`.
@@ -224,7 +224,13 @@ To clean a recording (pauses, retakes, false starts):
    phrase.
 2. Across phrases: when a sentence is said several times, keep the last
    complete take; delete the earlier takes and the false starts (fragments
-   that stop mid-sentence).
+   that stop mid-sentence). A sentence left unfinished and restarted in the
+   next phrase with the same opening words is a false start too: e.g.
+   *"e un serial che attualmente si trova alla versione"* then *"E un campo
+   serial che è sequenziale e aumenta quando modifichiamo lo stato."* — cut
+   the first whole, keep only the complete version. A `[?]` is speech the
+   engine did not transcribe, usually a false start: cut it whole too,
+   unless it sits inside a kept sentence.
 3. Inside a phrase: when the same words appear twice in a row or the speaker
    restarts the sentence — example: *"ma poi è bello come ogni poi è bello
    come ogni concetto"* — call `transcribe` again on just that phrase's range
@@ -235,9 +241,11 @@ To clean a recording (pauses, retakes, false starts):
    words or phrases.
 5. `find_silences` on the edited timeline with `"apply": true` (and
    `if_revision` if you have one): last, so the pauses are measured on the
-   final material and no fragment of pause is left behind. Do not measure
-   pauses yourself with `get_audio_levels`, which is for other loudness
-   questions.
+   final material and no fragment of pause is left behind. Keep the default
+   threshold: lowering it to save a quiet word keeps breaths as speech; if a
+   quiet word was cut, restore it with `undo` and narrower `delete_ranges`
+   instead. Do not measure pauses yourself with `get_audio_levels`, which is
+   for other loudness questions.
 6. `transcribe` again and check the text reads as one clean take: no word
    cut off, no word left alone.
 
@@ -265,6 +273,10 @@ Each item is a tuple whose slots `fields` names. `s` is the first frame,
 | `phrases` (default) | `[s, e, text]`: the words between two silences of at least `pause` frames (default half a second) or, on a timeline, two clips |
 | `words` | `[s, e, w]`, one per word |
 | `full` | `[s, e, w, c]`, `c` the confidence in percent: low on mumbled or cut-off words |
+
+`[?]` marks speech the engine did not transcribe, often a mumble or a false
+start: listen to nothing, just treat it as a fragment to cut unless it sits
+inside a kept sentence.
 
 Phrases are the cheap way to read a whole timeline: repeated takes usually
 sit in phrases of their own, and the gap between two phrases is a gap

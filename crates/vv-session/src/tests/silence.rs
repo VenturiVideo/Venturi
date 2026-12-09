@@ -179,6 +179,86 @@ fn huge_margins_leave_no_cut() {
     assert!(timeline_cuts(&clips, 25.0, &params(0.0, 1e300, 1e300)).is_empty());
 }
 
+#[test]
+fn speech_touching_a_clip_edge_keeps_no_tail_from_the_next_clip() {
+    // The first clip's speech ends right at the cut; the second clip starts
+    // with 15 frames of pause, then speech. At 60 fps, 0.1 s is 6 frames.
+    let clips = [((0, 100), vec![(0, 20)]), ((100, 200), vec![(100, 115)])];
+    assert_eq!(
+        timeline_cuts(&clips, 60.0, &params(0.0, 0.1, 0.1)),
+        [(0, 14), (100, 109)]
+    );
+}
+
+fn word(start: f64, end: f64, text: &str) -> Word {
+    Word {
+        start,
+        end,
+        text: text.into(),
+        confidence: 1.0,
+    }
+}
+
+#[test]
+fn a_speech_run_with_no_words_is_marked_unheard() {
+    let speech = analysis(&[(0.9, -20.0, 20)]);
+    let words = with_unheard_words(&[], &speech);
+    assert_eq!(words.len(), 1, "{words:?}");
+    assert_eq!(words[0].text, "[?]");
+    assert_eq!(words[0].confidence, 0.0);
+    assert_spans(&[(words[0].start, words[0].end)], &[(0.0, 20.0 * W)], 1e-9);
+}
+
+#[test]
+fn speech_fully_covered_by_words_is_not_marked() {
+    let speech = analysis(&[(0.9, -20.0, 20)]);
+    let words = [word(0.0, 0.32, "uno"), word(0.30, 0.64, "due")];
+    let marked = with_unheard_words(&words, &speech);
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    assert!(!marked.iter().any(|w| w.text == "[?]"));
+}
+
+#[test]
+fn an_uncovered_part_shorter_than_the_minimum_is_not_marked() {
+    let speech = analysis(&[(0.9, -20.0, 30)]);
+    // 0.2 s uncovered between the two words, widened by 0.1 s each side.
+    let words = [word(0.0, 0.3, "uno"), word(0.7, 0.96, "due")];
+    let marked = with_unheard_words(&words, &speech);
+    assert_eq!(marked.len(), 2, "{marked:?}");
+    assert!(!marked.iter().any(|w| w.text == "[?]"));
+}
+
+#[test]
+fn each_uncovered_stretch_gets_its_own_mark() {
+    let speech = analysis(&[(0.9, -20.0, 60)]);
+    let words = [
+        word(0.0, 0.3, "uno"),
+        word(0.95, 1.25, "due"),
+        word(1.8, 1.95, "tre"),
+    ];
+    let marked = with_unheard_words(&words, &speech);
+    let unheard: Vec<_> = marked.iter().filter(|w| w.text == "[?]").collect();
+    assert_eq!(unheard.len(), 2, "{marked:?}");
+    assert_spans(
+        &unheard.iter().map(|w| (w.start, w.end)).collect::<Vec<_>>(),
+        &[(0.4, 0.85), (1.35, 1.7)],
+        1e-9,
+    );
+}
+
+#[test]
+fn caching_an_analysis_bumps_the_speech_generation() {
+    let before = speech_generation();
+    cache_speech(
+        (u64::MAX, usize::MAX),
+        Arc::new(SpeechAnalysis {
+            probabilities: Vec::new(),
+            levels_db: Vec::new(),
+        }),
+    );
+    assert_eq!(speech_generation(), before + 1);
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src/tests/fixtures")

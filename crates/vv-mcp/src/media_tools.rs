@@ -249,12 +249,19 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
             stream,
             engine,
             language,
-            range,
+            range.clone(),
             |_| std::ops::ControlFlow::Continue(()),
         )
         .map_err(ToolError)?;
-        let words: Vec<_> = words
+        let speech = silence::stream_speech(&path, (hash, stream), |_| {
+            std::ops::ControlFlow::Continue(())
+        })
+        .map_err(ToolError)?;
+        // The analysis covers the whole stream: unheard speech outside the
+        // asked range goes, as any other word outside it would.
+        let words: Vec<_> = silence::with_unheard_words(&words, &speech)
             .into_iter()
+            .filter(|w| range.contains(&((w.start + w.end) / 2.0)))
             .map(|w| FrameWord {
                 start: w.start * rate,
                 end: w.end * rate,
@@ -333,17 +340,18 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                 .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
             }
         }
-        let caches: std::collections::HashMap<_, _> = needs
+        let unheard: std::collections::HashMap<_, Vec<_>> = needs
             .iter()
             .map(|n| {
-                (
-                    n.key,
-                    transcript::cached(n.key.0, n.key.1, engine, language),
-                )
+                let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
+                let speech =
+                    silence::stream_speech(&n.path, n.key, |_| std::ops::ControlFlow::Continue(()))
+                        .map_err(|e| ToolError(format!("{}: {e}", n.path.display())))?;
+                Ok((n.key, silence::with_unheard_words(&words, &speech)))
             })
-            .collect();
+            .collect::<Result<_, ToolError>>()?;
         let words: Vec<_> = transcript::track_words(&snapshot, timeline, track, |key| {
-            caches.get(&key).map(|cache| cache.words.as_slice())
+            unheard.get(&key).map(Vec::as_slice)
         })
         .into_iter()
         .filter(|w| (start as f64..end as f64).contains(&((w.start + w.end) / 2.0)))
