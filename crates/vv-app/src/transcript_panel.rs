@@ -109,6 +109,8 @@ pub(crate) struct TranscriptPanel {
     language: Option<&'static Language>,
     /// The language of `streams`.
     streams_language: Option<&'static str>,
+    /// Whether `streams_language` had its language model installed.
+    streams_spelling: bool,
     /// Each stream's cache in `streams_language`, as last read from disk.
     streams: HashMap<StreamKey, Cache>,
     job: Option<Job>,
@@ -409,9 +411,12 @@ impl VenturiApp {
             return None;
         };
         let language = self.transcript_language();
+        let spelling = language.is_some_and(|l| self.langpacks.has_spelling(l));
         let panel = &mut self.transcript_panel;
-        if panel.streams_language != language.map(|l| l.code) {
+        if panel.streams_language != language.map(|l| l.code) || panel.streams_spelling != spelling
+        {
             panel.streams_language = language.map(|l| l.code);
+            panel.streams_spelling = spelling;
             panel.streams.clear();
             panel.streams_revision += 1;
             panel.selection = None;

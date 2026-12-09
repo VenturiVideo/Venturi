@@ -1,4 +1,5 @@
-//! The weights of each language, downloaded once from Hugging Face.
+//! The weights and language model of each language, downloaded once from
+//! Hugging Face.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -9,23 +10,30 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::languages::Language;
+/// A file downloaded once and checked against its hash.
+pub struct Remote {
+    pub url: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: &'static str,
+}
 
-/// Where the weights of `language` are, or go, in `dir`.
-pub fn weights_path(dir: &Path, language: &Language) -> PathBuf {
-    dir.join(language.weights_file_name())
+/// Where `file` is, or goes, in `dir`.
+pub fn path(dir: &Path, file: &Remote) -> PathBuf {
+    dir.join(&file.file_name)
 }
 
 /// The file is only renamed into place once its hash checks out, so its
 /// size is enough to tell it is complete.
-pub fn weights_present(dir: &Path, language: &Language) -> bool {
-    fs::metadata(weights_path(dir, language)).is_ok_and(|m| m.len() == language.size)
+pub fn present(dir: &Path, file: &Remote) -> bool {
+    fs::metadata(path(dir, file)).is_ok_and(|m| m.len() == file.size)
 }
 
 /// The partial files of downloads that a quit or a crash left behind: no
 /// longer locked by their download, nor written for a while.
-fn remove_abandoned_partials(dir: &Path, language: &Language) {
-    let prefix = format!("{}.", language.repo);
+fn remove_abandoned_partials(dir: &Path, file: &Remote) {
+    let stem = Path::new(&file.file_name).file_stem().unwrap_or_default();
+    let prefix = format!("{}.", stem.to_string_lossy());
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -48,9 +56,9 @@ fn remove_abandoned_partials(dir: &Path, language: &Language) {
     }
 }
 
-pub fn remove_weights(dir: &Path, language: &Language) -> Result<(), String> {
-    remove_abandoned_partials(dir, language);
-    let path = weights_path(dir, language);
+pub fn remove(dir: &Path, file: &Remote) -> Result<(), String> {
+    remove_abandoned_partials(dir, file);
+    let path = path(dir, file);
     match fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("{}: {e}", path.display()))
@@ -59,21 +67,21 @@ pub fn remove_weights(dir: &Path, language: &Language) -> Result<(), String> {
     }
 }
 
-/// Downloads the weights of `language` into `dir` unless they are there;
-/// `on_progress(bytes, total)` can stop the download.
-pub fn ensure_weights(
+/// Downloads `file` into `dir` unless it is there; `on_progress(bytes,
+/// total)` can stop the download.
+pub fn ensure(
     dir: &Path,
-    language: &Language,
+    file: &Remote,
     mut on_progress: impl FnMut(u64, u64) -> ControlFlow<()>,
 ) -> Result<PathBuf, String> {
-    let path = weights_path(dir, language);
-    remove_abandoned_partials(dir, language);
-    if weights_present(dir, language) {
+    let path = path(dir, file);
+    remove_abandoned_partials(dir, file);
+    if present(dir, file) {
         return Ok(path);
     }
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    // Only this call writes it: another download of the same language (the
-    // app and an MCP server, say) cannot change the bytes being checked.
+    // Only this call writes it: another download of the same file (the app
+    // and an MCP server, say) cannot change the bytes being checked.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let partial = path.with_extension(format!(
         "{}-{}.part",
@@ -88,13 +96,13 @@ pub fn ensure_weights(
             .build()
             .into();
         let response = agent
-            .get(&language.weights_url())
+            .get(&file.url)
             .call()
-            .map_err(|e| format!("downloading the transcription model: {e}"))?;
+            .map_err(|e| format!("downloading {}: {e}", file.file_name))?;
         let mut body = response.into_body().into_reader();
-        let mut file = fs::File::create(&partial).map_err(|e| e.to_string())?;
+        let mut out = fs::File::create(&partial).map_err(|e| e.to_string())?;
         // Tells `remove_abandoned_partials` the file is not abandoned.
-        file.lock().map_err(|e| e.to_string())?;
+        out.lock().map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 1 << 20];
         let mut done = 0u64;
@@ -104,21 +112,22 @@ pub fn ensure_weights(
                 break;
             }
             hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
+            out.write_all(&buffer[..read]).map_err(|e| e.to_string())?;
             done += read as u64;
-            if on_progress(done, language.size).is_break() {
+            if on_progress(done, file.size).is_break() {
                 return Err("cancelled".to_string());
             }
         }
-        file.sync_all().map_err(|e| e.to_string())?;
+        out.sync_all().map_err(|e| e.to_string())?;
         let hash: String = hasher
             .finalize()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        if done != language.size || hash != language.sha256 {
+        if done != file.size || hash != file.sha256 {
             return Err(format!(
-                "the transcription model downloaded is corrupt ({done} bytes, sha256 {hash})"
+                "{} downloaded is corrupt ({done} bytes, sha256 {hash})",
+                file.file_name
             ));
         }
         fs::rename(&partial, &path).map_err(|e| e.to_string())

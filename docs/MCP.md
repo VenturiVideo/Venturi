@@ -256,9 +256,17 @@ A language not installed yet is downloaded first.
   it writes what it hears, frame by frame, without rewriting it into fluent
   text. False starts, repeated takes and cut-off words (`l'alt`, `interval`)
   stay. Hesitations (eh, ehm) come out as `e`/`ee`, usually long and with low
-  confidence. Spelling is phonetic and words are sometimes glued or split;
-  foreign and technical words come out garbled (`tamnail`). Each model
-  knows one language: speech in another comes out as phonetic nonsense.
+  confidence. Each model knows one language: speech in another comes out as
+  phonetic nonsense.
+- **Spelling.** By itself the model spells phonetically, and words are
+  sometimes glued or split. With the language's spelling model installed
+  (Settings → Transcript, about 1.4 GB; none for `hu` and `el`), a beam
+  search weighs each word with a KenLM 4-gram model of the language: common
+  words come out spelled right. False starts and cut-off words still stay,
+  as words outside its vocabulary are penalized, not forbidden; foreign and
+  technical ones may come out as a known word that sounds alike (`vlan` as
+  `villa`), or still phonetic (`gobernetes`). Installing or removing it
+  makes the transcripts made before be transcribed again.
 - **Cut between words.** A word's `e` tends to fall early (the model marks a
   character where it is clearest), so put each cut edge in the gap between
   two words, e.g. its middle, not on a word's frames.
@@ -273,7 +281,8 @@ A language not installed yet is downloaded first.
   transcribes the rest. Editing the timeline transcribes nothing new: its
   words are placed again from the same cache.
 - **Cost.** Each language's model is downloaded once from Hugging Face
-  (1.2 GB, into `$XDG_CACHE_HOME/venturi/models`). Transcribing runs on the CPU,
+  (1.2 GB, into `$XDG_CACHE_HOME/venturi/models`); the spelling model only
+  from the settings, never by a request. Transcribing runs on the CPU,
   at about 5× real time on a desktop machine; loading the model takes a few
   seconds per call.
 - **Cut with media frames.** On a media transcript, `delete_ranges` with

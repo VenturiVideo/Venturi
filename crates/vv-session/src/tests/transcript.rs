@@ -80,13 +80,13 @@ fn a_cache_of_another_model_is_discarded() {
     };
     let italian = language("it").unwrap();
     save_cache(&path, &stale).unwrap();
-    assert!(load_cache(&path, italian).spans.is_empty());
+    assert!(load_cache(&path, italian.repo).spans.is_empty());
     let current = Cache {
         model: italian.repo.into(),
         ..stale
     };
     save_cache(&path, &current).unwrap();
-    assert_eq!(load_cache(&path, italian).spans, [(0.0, 1.0)]);
+    assert_eq!(load_cache(&path, italian.repo).spans, [(0.0, 1.0)]);
 }
 
 #[test]
@@ -183,13 +183,31 @@ fn commits_of_two_workers_both_stay() {
     let path = dir.path().join("t.json");
     let italian = language("it").unwrap();
     // Two workers loaded the empty cache; each commits its own span.
-    commit(&path, italian, (0.0, 10.0), vec![word(1.0, 1.5, "uno")]).unwrap();
-    let cache = commit(&path, italian, (20.0, 30.0), vec![word(21.0, 21.5, "due")]).unwrap();
+    commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(1.0, 1.5, "uno")],
+    )
+    .unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (20.0, 30.0),
+        vec![word(21.0, 21.5, "due")],
+    )
+    .unwrap();
     assert_eq!(cache.spans, [(0.0, 10.0), (20.0, 30.0)]);
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["uno", "due"]);
     // Committing a span again replaces its words.
-    let cache = commit(&path, italian, (0.0, 10.0), vec![word(2.0, 2.5, "tre")]).unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(2.0, 2.5, "tre")],
+    )
+    .unwrap();
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["tre", "due"]);
 }

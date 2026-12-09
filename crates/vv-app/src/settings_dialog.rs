@@ -7,7 +7,7 @@ use vv_media::audio_file::AudioFileFormat;
 use vv_media::proxy::ProxyQuality;
 
 use crate::i18n::Language;
-use crate::langpacks::Langpacks;
+use crate::langpacks::{Langpacks, Pack};
 use crate::properties_panel::preview_combo;
 use crate::settings::{Action, Keymap, Settings, Shortcut};
 
@@ -58,7 +58,7 @@ pub struct SettingsDialog {
     capture: Option<Capture>,
     notice: Option<String>,
     /// The language whose removal waits for a second click.
-    confirm_remove: Option<&'static str>,
+    confirm_remove: Option<(&'static str, Pack)>,
     /// Asked once per opening: listing the devices is slow on some hosts.
     input_devices: Vec<String>,
     /// The formats this FFmpeg can write, asked once like the devices.
@@ -183,23 +183,15 @@ impl SettingsDialog {
         let default = langpacks.default_language().map(|l| l.code);
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("transcript_languages")
-                .num_columns(3)
+                .num_columns(4)
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
                     for language in &vv_session::transcript::LANGUAGES {
                         ui.label(language.name);
-                        if let Some((bytes, total)) = langpacks.progress(language) {
-                            ui.add(
-                                egui::ProgressBar::new(bytes as f32 / total.max(1) as f32)
-                                    .desired_width(160.0)
-                                    .text(t!(
-                                        "settings.transcript_downloading",
-                                        done = bytes >> 20,
-                                        total = total >> 20
-                                    )),
-                            );
+                        if let Some(progress) = langpacks.progress(language, Pack::Speech) {
+                            download_progress(ui, progress);
                             if ui.button(t!("settings.transcript_cancel")).clicked() {
-                                langpacks.cancel(language);
+                                langpacks.cancel(language, Pack::Speech);
                             }
                         } else if langpacks.is_installed(language) {
                             let is_default = default == Some(language.code);
@@ -210,46 +202,20 @@ impl SettingsDialog {
                             {
                                 langpacks.set_default(language);
                             }
-                            if self.confirm_remove == Some(language.code) {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(t!(
-                                                "settings.transcript_confirm_remove"
-                                            ))
-                                            .color(crate::theme::ERROR),
-                                        )
-                                        .clicked()
-                                        && langpacks.in_use != Some(language.code)
-                                    {
-                                        langpacks.remove(language);
-                                        self.confirm_remove = None;
-                                    }
-                                    if ui.button(t!("settings.transcript_cancel")).clicked() {
-                                        self.confirm_remove = None;
-                                    }
-                                });
-                            } else if ui
-                                .add_enabled(
-                                    langpacks.in_use != Some(language.code),
-                                    egui::Button::new(t!("settings.transcript_remove")),
-                                )
-                                .on_hover_text(t!("settings.transcript_remove_hint"))
-                                .on_disabled_hover_text(t!("settings.transcript_in_use"))
-                                .clicked()
-                            {
-                                self.confirm_remove = Some(language.code);
+                            self.remove_button(ui, langpacks, language, Pack::Speech);
+                            if language.lm.is_some() {
+                                ui.horizontal(|ui| self.spelling_cell(ui, langpacks, language));
                             }
                         } else {
                             ui.label(
                                 egui::RichText::new(t!(
                                     "settings.transcript_size",
-                                    size = format!("{:.1}", language.size as f64 / 1e9)
+                                    size = gigabytes(language.size)
                                 ))
                                 .weak(),
                             );
                             if ui.button(t!("settings.transcript_download")).clicked() {
-                                langpacks.download(ui.ctx(), language);
+                                langpacks.download(ui.ctx(), language, Pack::Speech);
                             }
                         }
                         ui.end_row();
@@ -260,6 +226,74 @@ impl SettingsDialog {
                 ui.colored_label(crate::theme::ERROR, error);
             }
         });
+    }
+
+    fn spelling_cell(
+        &mut self,
+        ui: &mut egui::Ui,
+        langpacks: &mut Langpacks,
+        language: &'static vv_session::transcript::Language,
+    ) {
+        if let Some(progress) = langpacks.progress(language, Pack::Spelling) {
+            download_progress(ui, progress);
+            if ui.button(t!("settings.transcript_cancel")).clicked() {
+                langpacks.cancel(language, Pack::Spelling);
+            }
+        } else if langpacks.has_spelling(language) {
+            ui.label(t!("settings.transcript_spelling_on"))
+                .on_hover_text(t!("settings.transcript_spelling_hint"));
+            self.remove_button(ui, langpacks, language, Pack::Spelling);
+        } else {
+            let size = gigabytes(language.lm.as_ref().map_or(0, |lm| lm.size));
+            if ui
+                .button(t!("settings.transcript_spelling_download", size = size))
+                .on_hover_text(t!("settings.transcript_spelling_hint"))
+                .clicked()
+            {
+                langpacks.download(ui.ctx(), language, Pack::Spelling);
+            }
+        }
+    }
+
+    fn remove_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        langpacks: &mut Langpacks,
+        language: &'static vv_session::transcript::Language,
+        pack: Pack,
+    ) {
+        let in_use = langpacks.in_use == Some(language.code);
+        if self.confirm_remove == Some((language.code, pack)) {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(
+                        egui::RichText::new(t!("settings.transcript_confirm_remove"))
+                            .color(crate::theme::ERROR),
+                    )
+                    .clicked()
+                    && !in_use
+                {
+                    match pack {
+                        Pack::Speech => langpacks.remove(language),
+                        Pack::Spelling => langpacks.remove_spelling(language),
+                    }
+                    self.confirm_remove = None;
+                }
+                if ui.button(t!("settings.transcript_cancel")).clicked() {
+                    self.confirm_remove = None;
+                }
+            });
+        } else if ui
+            .add_enabled(!in_use, egui::Button::new(t!("settings.transcript_remove")))
+            .on_hover_text(match pack {
+                Pack::Speech => t!("settings.transcript_remove_hint"),
+                Pack::Spelling => t!("settings.transcript_spelling_remove_hint"),
+            })
+            .on_disabled_hover_text(t!("settings.transcript_in_use"))
+            .clicked()
+        {
+            self.confirm_remove = Some((language.code, pack));
+        }
     }
 
     fn shortcuts_section(&mut self, ui: &mut egui::Ui, keymap: &mut Keymap) -> bool {
@@ -714,4 +748,20 @@ fn playback_section(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         ui.label(egui::RichText::new(t!("settings.proxy_quality_note")).weak());
     });
     changed
+}
+
+fn download_progress(ui: &mut egui::Ui, (bytes, total): (u64, u64)) {
+    ui.add(
+        egui::ProgressBar::new(bytes as f32 / total.max(1) as f32)
+            .desired_width(160.0)
+            .text(t!(
+                "settings.transcript_downloading",
+                done = bytes >> 20,
+                total = total >> 20
+            )),
+    );
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1e9)
 }

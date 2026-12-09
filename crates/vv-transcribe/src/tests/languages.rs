@@ -16,11 +16,20 @@ fn every_vocab_has_the_blank_and_delimiter_where_ctc_expects_them() {
 }
 
 #[test]
-fn codes_and_weight_files_are_unique() {
+fn codes_and_downloaded_files_are_unique() {
     for (i, a) in LANGUAGES.iter().enumerate() {
         for b in &LANGUAGES[i + 1..] {
             assert_ne!(a.code, b.code);
-            assert_ne!(a.weights_file_name(), b.weights_file_name());
         }
     }
+    let mut names: Vec<String> = LANGUAGES
+        .iter()
+        .flat_map(|l| [Some(l.weights()), l.lm_file()])
+        .flatten()
+        .map(|f| f.file_name)
+        .collect();
+    let count = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), count);
 }
