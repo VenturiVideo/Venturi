@@ -38,6 +38,7 @@ fn a_dropped_phrase_is_cut_whole_with_half_a_max_pause_kept_on_each_side() {
     // each side of the dropped item, which the cut contains whole.
     assert_eq!(plan.cuts, [(15, 30)]);
     assert_eq!(plan.dropped, ["brutto"]);
+    assert!(plan.not_removed.is_empty());
 }
 
 #[test]
@@ -152,7 +153,9 @@ fn an_edge_near_a_clip_edge_snaps_to_it() {
 fn dropping_every_item_cuts_nothing() {
     let items = [item(10.0, 20.0, "uno"), item(30.0, 40.0, "due")];
     let plan = plan_word_cuts(&items, &[[0, 100]], 0.4, FPS, 50, &[]);
-    assert_eq!(plan.dropped, ["uno", "due"]);
+    // Nothing kept: nothing cut, so every item answers as not removed.
+    assert!(plan.dropped.is_empty());
+    assert_eq!(plan.not_removed, ["uno", "due"]);
     assert!(plan.cuts.is_empty());
 }
 
@@ -334,9 +337,9 @@ fn two_cuts_four_frames_apart_stay_apart_for_a_short_kept_word() {
 #[test]
 fn two_cuts_four_frames_apart_do_not_merge_across_a_six_frame_kept_word() {
     let word = item(10.0, 16.0, "Si");
-    let kept = [&word];
+    let holes = [protected_span(&word, WORD_MARGIN_SECS * 60.0)];
     let mut cuts = vec![(0, 10), (14, 20)];
-    merge(&mut cuts, &kept, 60.0);
+    merge(&mut cuts, &holes, 60.0);
     assert_eq!(cuts, [(0, 10), (14, 20)]);
 }
 
@@ -379,7 +382,7 @@ fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
 #[test]
 fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
     let word = item(30.0, 36.0, "Si");
-    let kept = [&word];
+    let holes = [protected_span(&word, WORD_MARGIN_SECS * 60.0)];
     let quiet = levels(40, 17..18, -60.0);
     let clips = [ClipAudio {
         span: (0, 60),
@@ -390,7 +393,7 @@ fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
     // Window 17 (frames 32.64..34.56) minus the protected span (32, 34)
     // would centre the edge at 34.28, across the hole: the edge takes the
     // first ordinary window of the search instead, staying below the hole.
-    let edge = refine_edge(30.0, f64::NEG_INFINITY..f64::INFINITY, &kept, &clips, 60.0);
+    let edge = refine_edge(30.0, f64::NEG_INFINITY..f64::INFINITY, &holes, &clips, 60.0);
     assert!(
         edge < 32.0,
         "edge {edge} crossed into the word's protected middle third [32, 34]"
@@ -402,7 +405,7 @@ fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
 #[test]
 fn refine_edge_does_not_move_past_a_hole_starting_at_the_edge() {
     let word = item(30.0, 36.0, "Si");
-    let kept = [&word];
+    let holes = [protected_span(&word, WORD_MARGIN_SECS * 60.0)];
     let quiet = levels(40, 17..18, -60.0);
     let clips = [ClipAudio {
         span: (0, 60),
@@ -410,7 +413,7 @@ fn refine_edge_does_not_move_past_a_hole_starting_at_the_edge() {
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
     }];
-    let edge = refine_edge(32.0, f64::NEG_INFINITY..f64::INFINITY, &kept, &clips, 60.0);
+    let edge = refine_edge(32.0, f64::NEG_INFINITY..f64::INFINITY, &holes, &clips, 60.0);
     assert!(
         edge < 32.0,
         "edge {edge} crossed into the word's protected middle third [32, 34]"
@@ -443,4 +446,88 @@ fn a_quiet_window_across_a_kept_words_middle_does_not_swallow_it() {
     let plan = plan_word_cuts(&items, &[[12, 30]], 0.4, 60.0, 60, &clips);
     assert_eq!(plan.cuts, [(7, 24)]);
     assert_eq!(plan.dropped, ["brutto"]);
+}
+
+/// The real bug: Parakeet gave the two spoken "A" of "A A seguito" nearly
+/// the same bounds. Removing the first: the cut goes up to the dip in the
+/// audio between the two utterances, and the kept "A"'s loud stretch after
+/// the dip survives.
+#[test]
+fn an_overlapping_removal_before_a_kept_item_cuts_up_to_the_dip() {
+    let items = [item(97.0, 113.0, "A"), item(100.0, 120.0, "A")];
+    // Window 56 (frames 107.5..109.4) is the dip between the two loud
+    // stretches; the clip is otherwise loud.
+    let loud = levels(200, 56..57, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 200),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &loud,
+    }];
+    let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
+    assert_eq!(plan.dropped, ["A"]);
+    assert!(plan.not_removed.is_empty());
+    // The cut ends at the dip (window 56 centred at 108.5, rounded to 108),
+    // inside the overlap: the kept "A" is protected from the dip, not from
+    // its transcript bounds.
+    assert!(plan.cuts.contains(&(97, 108)));
+    assert!(
+        !plan
+            .cuts
+            .iter()
+            .any(|&(s, e)| (s as f64) < 120.0 && (e as f64) > 109.0),
+        "the kept \"A\"'s stretch after the dip was cut"
+    );
+}
+
+/// The same pair with flat levels: no dip between two loud stretches, so
+/// nothing is cut for the item — and it answers as not removed.
+#[test]
+fn an_overlapping_removal_without_a_dip_is_reported_not_removed() {
+    let items = [item(97.0, 113.0, "A"), item(100.0, 120.0, "A")];
+    let flat = vec![-20.0; 200];
+    let clips = [ClipAudio {
+        span: (0, 200),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &flat,
+    }];
+    let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
+    assert!(plan.dropped.is_empty());
+    assert_eq!(plan.not_removed, ["A"]);
+    assert!(
+        !plan
+            .cuts
+            .iter()
+            .any(|&(s, e)| (s as f64) < 113.0 && (e as f64) > 97.0),
+        "a cut was made for the uncuttable item"
+    );
+}
+
+/// Removing the second of the pair: the cut starts at the dip, and the
+/// kept first "A"'s stretch before it survives.
+#[test]
+fn an_overlapping_removal_after_a_kept_item_cuts_from_the_dip_on() {
+    let items = [item(97.0, 113.0, "A"), item(100.0, 120.0, "A")];
+    let loud = levels(200, 56..57, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 200),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &loud,
+    }];
+    // The range holds the second "A"'s middle (110) only.
+    let plan = plan_word_cuts(&items, &[[107, 111]], 0.4, 60.0, 200, &clips);
+    assert_eq!(plan.dropped, ["A"]);
+    assert!(plan.not_removed.is_empty());
+    // The cut starts at the dip (108.5 rounded to 108); the kept "A" is
+    // protected up to there.
+    assert!(plan.cuts.iter().any(|&(s, _)| s == 108));
+    assert!(
+        !plan
+            .cuts
+            .iter()
+            .any(|&(s, e)| (s as f64) < 105.0 && (e as f64) > 100.0),
+        "the kept \"A\"'s stretch before the dip was cut"
+    );
 }

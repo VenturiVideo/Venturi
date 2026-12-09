@@ -817,6 +817,9 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
         "dropped": plan.dropped,
         "kept_pause_secs": request.max_pause,
     });
+    if !plan.not_removed.is_empty() {
+        value["not_removed"] = json!(plan.not_removed);
+    }
     if plan.cuts.is_empty() {
         value["revision"] = json!(session.timeline_revision(request.timeline));
         return Ok(ToolOutput::json(value));

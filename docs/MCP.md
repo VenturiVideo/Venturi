@@ -132,7 +132,7 @@ Every call below is one undo step.
 | `split(timeline_id, frame, clip_ids?)` | Returns the left and right id of each cut clip |
 | `delete_clips(timeline_id, clip_ids, ripple?)` | With `ripple`, the gaps close and linked clips go too |
 | `delete_ranges(timeline_id, ranges, ripple?, tracks?, media_id?)` | Removes `[start, end)` ranges, cutting clips at the edges. With `ripple`, every unlocked track closes up, so audio and video stay in sync. With `media_id` the ranges are frames of that media: Venturi finds that material wherever it is on the timeline, after any earlier cut, and reports the timeline ranges it removed |
-| `cut_words(timeline_id, remove, track?, language?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge at the quietest point of the audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short, the margin being the transcript's timing tolerance on word bounds — and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). One undo step, rippling every unlocked track. The audio track must be transcribed already, in the language `language` names, as `transcribe` was called |
+| `cut_words(timeline_id, remove, track?, language?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge at the quietest point of the audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short, the margin being the transcript's timing tolerance on word bounds — and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). Items listed in the result's `not_removed` stayed in the timeline (usually a word whose transcript bounds overlap a kept word with no audible gap between them). One undo step, rippling every unlocked track. The audio track must be transcribed already, in the language `language` names, as `transcribe` was called |
 | `move_clips(timeline_id, moves)` | `moves`: `{clip_id, start, track?}`. Overwrites what is at the destination; linked clips must be listed too |
 | `trim_clip(timeline_id, clip_id, edge, frame)` | `edge` is `start` or `end`; the error names the allowed range |
 | `set_clip_properties(timeline_id, clip_ids, …)` | Static values: `opacity` (0-100), `position` and `scale` (`[x, y]`), `rotation` (degrees), `gain_db`, `disabled`, `fade_in`/`fade_out` (frames), `fill_color` (solid color clips), `matte` (`alpha`, `alpha_inverted`, `luma`, `luma_inverted` or `none`: the clip is hidden and cuts out the layer below it). Values with keyframes keep following them; a warning says so |
@@ -249,7 +249,11 @@ To clean a recording (pauses, retakes, false starts):
    of the audio near the boundary, never inside the core of a kept word (its
    outer 0.1 s, the transcript's timing tolerance, may be cut). No
    `delete_ranges`, no `find_silences` after it. Ranges covering every item
-   are refused: removing everything is `delete_ranges`'s job.
+   are refused: removing everything is `delete_ranges`'s job. Items listed
+   in the result's `not_removed` stayed in the timeline (usually a word
+   whose transcript bounds overlap a kept word with no audible gap between
+   them): keep them, or take the overlap with `delete_ranges` at the price
+   of the kept word's edge.
 4. `transcribe` again and check the text reads as one clean take: no word
    cut off, no word left alone. Fix with another `cut_words` (or `undo`).
 
