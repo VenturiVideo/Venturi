@@ -357,34 +357,54 @@ fn track_words_are_where_the_timeline_plays_them() {
 #[test]
 #[ignore]
 fn a_headless_transcript_of_a_real_clip() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let wav = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap()
         .join(".cache/venturi/bench-audio/a-2026-09-24_09-22-47.wav");
     let language = language("it").unwrap();
-    // Two content hashes: the second call finds no cache and must load
-    // the model again.
-    for content_hash in [0, 1] {
-        let words = media_transcript(
-            &wav,
-            content_hash,
-            0,
-            engine(),
-            Some(language),
-            0.0..30.0,
-            |progress| {
-                if let Progress::Transcribing { secs, total } = progress {
-                    eprintln!("{secs:.1}/{total:.1} s");
-                }
-                ControlFlow::Continue(())
-            },
-        )
-        .unwrap();
-        for w in &words {
-            println!(
-                "{:8.2} {:8.2} {:.2} {}",
-                w.start, w.end, w.confidence, w.text
-            );
+    let engine = engine();
+    // Fresh hashes per run: caches left by an earlier run would skip the
+    // model load and the decoding.
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        ^ (u64::from(std::process::id()) << 32);
+    let mut cache_files = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for step in 0..2u64 {
+            let content_hash = unique + step;
+            // The cache file name, as `media_transcript` derives it.
+            let language = (engine == Engine::Ctc).then_some(language);
+            cache_files.push(cache_path(content_hash, 0, language, engine).unwrap());
+            let words = media_transcript(
+                &wav,
+                content_hash,
+                0,
+                engine,
+                language,
+                0.0..30.0,
+                |progress| {
+                    if let Progress::Transcribing { secs, total } = progress {
+                        eprintln!("{secs:.1}/{total:.1} s");
+                    }
+                    ControlFlow::Continue(())
+                },
+            )?;
+            for w in &words {
+                println!(
+                    "{:8.2} {:8.2} {:.2} {}",
+                    w.start, w.end, w.confidence, w.text
+                );
+            }
         }
+        Ok(())
+    })();
+    for file in &cache_files {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(file.with_extension("lock"));
     }
+    result.unwrap();
 }

@@ -142,3 +142,48 @@ fn utterances_split_a_long_piece_at_its_quietest_hop() {
     assert_eq!(ranges, [(0, dip), (dip, audio.len())], "{ranges:?}");
     assert!(ranges.iter().all(|r| r.1 - r.0 <= 30 * RATE), "{ranges:?}");
 }
+
+/// A continuous tone sits above the relative threshold: with no quiet part
+/// the floor would be the speech itself, so the cap keeps every hop speech.
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_of_a_continuous_tone_cover_the_file() {
+    let audio = tone(40.0);
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    assert!(ranges.len() > 1, "{ranges:?}");
+    assert!(
+        ranges.iter().all(|r| r.1 - r.0 <= MAX_HOPS * HOP),
+        "{ranges:?}"
+    );
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_split_before_a_quiet_hop_past_the_limit() {
+    let mut audio = [silence(5.0), tone(32.0), silence(1.0)].concat();
+    let dip = 3400 * HOP;
+    audio[dip..dip + HOP].fill(0.001);
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    // The uniquely quiet dip sits past `from + MAX_HOPS`: the search skips
+    // it, or the first piece would be longer than MAX_HOPS.
+    assert!(ranges[0].1 < dip, "{ranges:?}");
+    assert!(
+        ranges.iter().all(|r| r.1 - r.0 <= MAX_HOPS * HOP),
+        "{ranges:?}"
+    );
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_split_the_trailing_silence_too() {
+    let audio = [tone(2.0), silence(120.0)].concat();
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    assert!(ranges.len() > 1, "{ranges:?}");
+    assert!(
+        ranges.iter().all(|r| r.1 - r.0 <= MAX_HOPS * HOP),
+        "{ranges:?}"
+    );
+}

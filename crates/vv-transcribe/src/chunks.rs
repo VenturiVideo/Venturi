@@ -16,6 +16,9 @@ const FLOOR_PERCENT: usize = 10;
 /// ...and speech is at least this far above the floor.
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 const MARGIN_DB: f32 = 12.0;
+/// A hop above this is never silence, however loud the recording's floor is.
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+const MAX_QUIET_DB: f32 = -30.0;
 /// Less speech than this is a click or a breath, not a piece of its own.
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 const MIN_SPEECH_HOPS: usize = 10;
@@ -67,9 +70,9 @@ pub(crate) fn split(samples: &[f32]) -> Vec<(usize, usize)> {
 ///
 /// Unlike `split`, the quiet threshold is relative to the recording: the
 /// `FLOOR_PERCENT`-th percentile of the hop levels is its noise floor, and a
-/// hop is quiet below `max(floor + MARGIN_DB, PAUSE_DB)`. The pieces cover the
-/// file without overlaps: the leading and trailing quiet audio goes to the
-/// first and the last piece.
+/// hop is quiet below `(floor + MARGIN_DB).clamp(PAUSE_DB, MAX_QUIET_DB)`.
+/// The pieces cover the file without overlaps: the leading and trailing quiet
+/// audio goes to the first and the last piece.
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 pub(crate) fn utterances(samples: &[f32], min_pause_hops: usize) -> Vec<(usize, usize)> {
     let db = hop_db(samples);
@@ -79,7 +82,7 @@ pub(crate) fn utterances(samples: &[f32], min_pause_hops: usize) -> Vec<(usize, 
     let mut sorted = db.clone();
     sorted.sort_by(f32::total_cmp);
     let floor = sorted[sorted.len() / FLOOR_PERCENT];
-    let quiet_below = (floor + MARGIN_DB).max(PAUSE_DB);
+    let quiet_below = (floor + MARGIN_DB).clamp(PAUSE_DB, MAX_QUIET_DB);
 
     // Runs of consecutive speech hops.
     let mut speech: Vec<(usize, usize)> = vec![];
@@ -139,13 +142,19 @@ pub(crate) fn utterances(samples: &[f32], min_pause_hops: usize) -> Vec<(usize, 
         pieces.push((from, cuts[merged.len()]));
     }
 
+    // The trailing quiet audio joins the last piece, in hops, before it is
+    // split; the partial last hop goes to it below.
+    if let Some(last) = pieces.last_mut() {
+        last.1 = db.len();
+    }
+
     // A piece longer than MAX_HOPS is split at its quietest hop, as in
     // `split`.
     let mut ranges: Vec<(usize, usize)> = vec![];
     for (from, to) in pieces {
         let mut from = from;
         while to - from > MAX_HOPS {
-            let quietest = (from + TARGET_HOPS..to)
+            let quietest = (from + TARGET_HOPS..(from + MAX_HOPS).min(to))
                 .min_by(|&a, &b| db[a].total_cmp(&db[b]))
                 .unwrap_or(to);
             ranges.push((from * HOP, quietest * HOP));
