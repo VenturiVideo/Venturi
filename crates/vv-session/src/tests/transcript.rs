@@ -98,7 +98,7 @@ fn the_cache_file_and_model_are_separate_per_engine() {
     );
     assert_eq!(
         cache_file_name(7, 0, None, Engine::Parakeet).as_deref(),
-        Some("0000000000000007_0_parakeet.json"),
+        Some("0000000000000007_0_parakeet2.json"),
         "Parakeet's cache carries no language: it detects it"
     );
     assert_eq!(
@@ -132,10 +132,30 @@ fn clip_words_are_placed_where_the_clip_plays_them() {
     ];
     let placed = clip_words(&clip, FPS, &words);
     let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
-    assert_eq!(texts, ["edge", "inside"]);
+    // "after" starts 0.1 s before the clip ends: the clip plays 0.1 s of it.
+    assert_eq!(texts, ["edge", "inside", "after"]);
     assert_eq!((placed[1].start, placed[1].end), (125.0, 135.0));
     // "edge" starts before the clip: it is clipped to its first frame.
     assert_eq!(placed[0].start, 100.0);
+    // "after" ends past the clip: it is clipped to its last frame.
+    assert_eq!((placed[2].start, placed[2].end), (197.5, 200.0));
+}
+
+#[test]
+fn a_word_the_clip_barely_plays_is_listed_and_clamped() {
+    // Media seconds 2..6 at timeline frame 100: the clip plays 0.15 s of it,
+    // while its middle (99.375 frames) falls before the clip.
+    let clip = clip(100, 50, 100, Rational::one());
+    let placed = clip_words(&clip, FPS, &[word(1.8, 2.15, "half")]);
+    assert_eq!(placed.len(), 1);
+    assert_eq!((placed[0].start, placed[0].end), (100.0, 103.75));
+}
+
+#[test]
+fn a_word_with_less_than_a_tenth_inside_is_not_listed() {
+    // 0.05 s inside the clip (media seconds 2..6), middle outside.
+    let clip = clip(100, 50, 100, Rational::one());
+    assert!(clip_words(&clip, FPS, &[word(1.9, 2.05, "sliver")]).is_empty());
 }
 
 #[test]
@@ -348,6 +368,60 @@ fn track_words_are_where_the_timeline_plays_them() {
         .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
         .collect();
     assert_eq!(found, [("a", 5.0, 10.0), ("b", 30.0, 35.0)]);
+}
+
+/// One clip split in two back to back, the cut crossing the word at media
+/// second 1.0: the halves are a plain split, so the word is listed once,
+/// spanning both.
+#[test]
+fn a_split_clip_lists_a_word_once_spanning_both_halves() {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "split.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 7,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out, at) in [(0, 25, 0), (25, 50, 25)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            at,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let words = [word(0.9, 1.1, "split")];
+    let placed = track_words(&project, timeline, 0, |key| {
+        (key == (7, 0)).then_some(&words[..])
+    });
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].text, "split");
+    // From the first half's start to the second half's end: 22.5..27.5.
+    assert!((placed[0].start - 22.5).abs() < 1e-9, "{}", placed[0].start);
+    assert!((placed[0].end - 27.5).abs() < 1e-9, "{}", placed[0].end);
 }
 
 /// The whole session path on a real clip, through the engine the build

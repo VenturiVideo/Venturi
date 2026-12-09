@@ -256,7 +256,8 @@ fn cache_file_name(
     engine: Engine,
 ) -> Option<String> {
     match engine {
-        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet.json")),
+        // Bump the version suffix when Parakeet's word ends change, so stale caches are ignored.
+        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet2.json")),
         Engine::Ctc => Some(format!(
             "{content_hash:016x}_{stream}_{}.json",
             language?.code
@@ -561,30 +562,68 @@ pub struct TimelineWord {
     pub clip: ClipId,
 }
 
-/// The words `clip` plays, those whose middle is inside it, in order.
+/// A word belongs to a clip when the clip plays at least this much of it
+/// (media seconds); the middle also counts, keeping very short words.
+const MIN_PLAYED_SECS: f64 = 0.1;
+
+/// The words `clip` plays, in order, clamped to it: one belongs when the
+/// clip plays `MIN_PLAYED_SECS` of it or its middle is inside.
 pub fn clip_words(clip: &Clip, timeline_fps: f64, words: &[Word]) -> Vec<TimelineWord> {
+    clip_words_with_index(clip, timeline_fps, words)
+        .into_iter()
+        .map(|(_, placed)| placed)
+        .collect()
+}
+
+/// As `clip_words`, each word with its index in `words`, so `track_words`
+/// can merge the word the clips of a plain split both play.
+fn clip_words_with_index(
+    clip: &Clip,
+    timeline_fps: f64,
+    words: &[Word],
+) -> Vec<(usize, TimelineWord)> {
     if clip.freeze.is_some() || clip.disabled {
         return Vec::new();
     }
     let frames_per_media_sec = timeline_fps / clip.speed().as_f64();
     let origin = (clip.timeline_start - clip.source_offset) as f64;
     let (first, last) = (clip.timeline_start as f64, clip.timeline_end() as f64);
+    let (media_from, media_to) = (
+        clip.media_secs_at(clip.timeline_start, timeline_fps),
+        clip.media_secs_at(clip.timeline_end(), timeline_fps),
+    );
     words
         .iter()
-        .map(|w| TimelineWord {
-            start: origin + w.start * frames_per_media_sec,
-            end: origin + w.end * frames_per_media_sec,
-            text: w.text.clone(),
-            confidence: w.confidence,
-            clip: clip.id,
+        .enumerate()
+        .filter_map(|(index, w)| {
+            let start = origin + w.start * frames_per_media_sec;
+            let end = origin + w.end * frames_per_media_sec;
+            // The tolerance: exactly 0.1 s of overlap reads under 0.1 in f64.
+            let played = (w.end.min(media_to) - w.start.max(media_from)).max(0.0);
+            let belongs =
+                played + 1e-9 >= MIN_PLAYED_SECS || (first..last).contains(&((start + end) / 2.0));
+            belongs.then_some((
+                index,
+                TimelineWord {
+                    start,
+                    end,
+                    text: w.text.clone(),
+                    confidence: w.confidence,
+                    clip: clip.id,
+                },
+            ))
         })
-        .filter(|w| (first..last).contains(&((w.start + w.end) / 2.0)))
         // A word cut by the clip's edge ends there: a cut next to it must not
         // reach into the neighbouring clip.
-        .map(|w| TimelineWord {
-            start: w.start.max(first),
-            end: w.end.min(last),
-            ..w
+        .map(|(index, w)| {
+            (
+                index,
+                TimelineWord {
+                    start: w.start.max(first),
+                    end: w.end.min(last),
+                    ..w
+                },
+            )
         })
         .collect()
 }
@@ -659,8 +698,26 @@ pub fn track_needs(
     needs
 }
 
+/// Whether `after` continues `before` as a plain split: the timeline picks
+/// up where `before` ends, the source where `before`'s source ends, at the
+/// same speed.
+fn plain_split(before: &Clip, after: &Clip) -> bool {
+    after.timeline_start == before.timeline_end()
+        && after.source_offset == before.source_offset + before.timeline_len
+        && after.speed() == before.speed()
+}
+
+/// The previous clip of `track_words`, with the slots of its words in
+/// `placed`, to merge a plain split's duplicate listing.
+struct PreviousClip<'a> {
+    clip: &'a Clip,
+    key: StreamKey,
+    slots: Vec<(usize, usize)>,
+}
+
 /// The words `track` plays, in timeline order, from the transcripts
-/// `words_of` has.
+/// `words_of` has: a word the clips of a plain split both play is listed
+/// once, spanning both.
 pub fn track_words<'a>(
     project: &Project,
     timeline: TimelineId,
@@ -671,17 +728,46 @@ pub fn track_words<'a>(
     let fps = tl.fps.as_f64();
     let mut clips: Vec<_> = media_clips(tl, track).collect();
     clips.sort_by_key(|(c, _)| c.timeline_start);
-    clips
-        .into_iter()
-        .flat_map(|(clip, media)| {
-            project
-                .media_pool
-                .get(media)
-                .and_then(|item| words_of((item.content_hash, clip.audio_stream_index)))
-                .map(|words| clip_words(clip, fps, words))
-                .unwrap_or_default()
-        })
-        .collect()
+    let mut placed: Vec<TimelineWord> = Vec::new();
+    // A plain split lists the word across its edge twice: the second
+    // listing extends the first instead of repeating it.
+    let mut last: Option<PreviousClip> = None;
+    for &(clip, media) in &clips {
+        let Some(item) = project.media_pool.get(media) else {
+            last = None;
+            continue;
+        };
+        let key = (item.content_hash, clip.audio_stream_index);
+        let Some(words) = words_of(key) else {
+            last = None;
+            continue;
+        };
+        let plain = last
+            .as_ref()
+            .is_some_and(|last| last.key == key && plain_split(last.clip, clip));
+        let mut slots = Vec::new();
+        for (index, word) in clip_words_with_index(clip, fps, words) {
+            let slot = if plain {
+                last.as_ref()
+                    .and_then(|last| last.slots.iter().find(|&&(i, _)| i == index))
+                    .map(|&(_, slot)| slot)
+            } else {
+                None
+            };
+            match slot {
+                Some(slot) => {
+                    placed[slot].end = placed[slot].end.max(word.end);
+                    slots.push((index, slot));
+                }
+                None => {
+                    placed.push(word);
+                    slots.push((index, placed.len() - 1));
+                }
+            }
+        }
+        last = Some(PreviousClip { clip, key, slots });
+    }
+    placed
 }
 
 /// Kept around a cut with no word on that side.

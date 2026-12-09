@@ -421,7 +421,8 @@ fn decode(
 /// starts a new word; a bare `▁` closes the open word without opening a
 /// new one, so a continuation after it starts a fresh word. A word ends
 /// `max(duration, 1)` frames after its last token, never past the start
-/// of the next word.
+/// of the next word; a continuation that is only punctuation joins the
+/// text but not the end.
 fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
     let mut words = Vec::new();
     let mut open: Option<(FrameWord, Vec<f32>)> = None;
@@ -458,7 +459,11 @@ fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
             match open.as_mut() {
                 Some((word, probabilities)) => {
                     word.text.push_str(text);
-                    word.end = end;
+                    // The "." of a word after a pause is emitted late and
+                    // would stretch the word: only letters move the end.
+                    if text.chars().any(|c| c.is_alphanumeric()) {
+                        word.end = end;
+                    }
                     probabilities.push(token.probability);
                 }
                 None => {

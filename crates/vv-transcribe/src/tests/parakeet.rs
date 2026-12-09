@@ -70,6 +70,31 @@ fn continuations_join_their_word() {
 }
 
 #[test]
+fn a_late_punctuation_token_does_not_stretch_the_word() {
+    let vocab = vec![
+        String::from("<blk>"),
+        String::from("▁Proxmox"),
+        String::from("."),
+    ];
+    // The "." comes 30 frames after the word's last letter token: the
+    // voice paused before it.
+    let tokens = [emitted(1, 0, 2), emitted(2, 32, 1)];
+    let words = words(&tokens, &vocab);
+    assert_eq!(words.len(), 1);
+    assert_eq!(words[0].text, "Proxmox.");
+    // The word keeps the end of its last letter token.
+    assert_eq!((words[0].start, words[0].end), (0, 2));
+}
+
+#[test]
+fn a_word_without_punctuation_is_unchanged() {
+    let tokens = [emitted(1, 0, 2), emitted(2, 2, 4)];
+    let words = words(&tokens, &vocab());
+    assert_eq!(words[0].text, "cao");
+    assert_eq!((words[0].start, words[0].end), (0, 6));
+}
+
+#[test]
 fn confidence_is_the_mean_token_probability() {
     let mut tokens = vec![emitted(1, 0, 1), emitted(2, 1, 1)];
     tokens[0].probability = 0.4;

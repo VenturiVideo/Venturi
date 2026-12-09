@@ -152,7 +152,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
-| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: first step of [Cleaning a recording](#cleaning-a-recording) |
+| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: step 5 of [Cleaning a recording](#cleaning-a-recording), after the cuts by words |
 
 ### Export
 
@@ -210,7 +210,7 @@ Venturi quits and shared with the editor, so a second call, or one after
 the user opened the dialog on the same media, answers at once. If the
 timeline changes while it runs, the call is refused: call it again.
 
-Removing the pauses is `find_silences`'s job (step 1 of [Cleaning a
+Removing the pauses is `find_silences`'s job (step 5 of [Cleaning a
 recording](#cleaning-a-recording)); `get_audio_levels` is for other loudness
 questions: with a threshold of your own on loudness it returns RMS per frame,
 and you can cut what you choose with `delete_ranges`, with `media_id` if the
@@ -220,24 +220,26 @@ frames are of the media.
 
 To clean a recording (pauses, retakes, false starts):
 
-1. `find_silences` on the timeline with `"apply": true` (and `if_revision` if
-   you have one): it removes the pauses in one undo step. Do not measure
-   pauses yourself with `get_audio_levels`, which is for other loudness
-   questions.
-2. `transcribe` the timeline (`detail` `phrases`, the default) and read every
+1. `transcribe` the timeline (`detail` `phrases`, the default) and read every
    phrase.
-3. Across phrases: when a sentence is said several times, keep the last
+2. Across phrases: when a sentence is said several times, keep the last
    complete take; delete the earlier takes and the false starts (fragments
    that stop mid-sentence).
-4. Inside a phrase: when the same words appear twice in a row or the speaker
+3. Inside a phrase: when the same words appear twice in a row or the speaker
    restarts the sentence — example: *"ma poi è bello come ogni poi è bello
    come ogni concetto"* — call `transcribe` again on just that phrase's range
    with `detail` `words` and cut from the first word of the abandoned part to
    the first word of the restart.
-5. One `delete_ranges` with `ripple` and the `revision` from the last read as
+4. One `delete_ranges` with `ripple` and the `revision` from the last read as
    `if_revision`: all the ranges in one call, each edge in a gap between
    words or phrases.
-6. `transcribe` again and check the text reads as one clean take.
+5. `find_silences` on the edited timeline with `"apply": true` (and
+   `if_revision` if you have one): last, so the pauses are measured on the
+   final material and no fragment of pause is left behind. Do not measure
+   pauses yourself with `get_audio_levels`, which is for other loudness
+   questions.
+6. `transcribe` again and check the text reads as one clean take: no word
+   cut off, no word left alone.
 
 The same recipe is in the server instructions sent to every client.
 
@@ -290,7 +292,9 @@ Which engine transcribes is the Engine setting (Transcript), or the
 per-language models described below, or Parakeet, one multilingual model
 that runs on the GPU and falls back to the CPU. Parakeet detects the
 language itself, so `language` is ignored and the response's `language` is
-then `null`; it keeps false starts and repeated takes, and writes punctuation.
+then `null`; it keeps false starts and repeated takes, and writes
+punctuation. Word times are accurate to about 20 ms with the per-language
+models, about 0.1 s with Parakeet (its frames are 80 ms).
 
 - **Verbatim, with times to about 20 ms.** The per-language models are CTC
   ones, one per language (for Italian
