@@ -9,6 +9,15 @@ pub mod download;
 pub mod languages;
 mod model;
 
+#[cfg(all(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+compile_error!(
+    "`parakeet-webgpu` and `parakeet-cuda` are mutually exclusive: \
+     the ONNX Runtime build carries one GPU backend"
+);
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+pub mod parakeet;
+
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};

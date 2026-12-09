@@ -6,7 +6,14 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The prebuilt ONNX Runtime comes in one build per GPU backend: at most one.
+parakeet-webgpu = ["dep:ort", "dep:ndarray", "ort/webgpu"]
+parakeet-cuda = ["dep:ort", "dep:ndarray", "ort/cuda"]
+
 [dependencies]
+ndarray = { version = "0.17.2", optional = true }
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10"
