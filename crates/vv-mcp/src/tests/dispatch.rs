@@ -59,7 +59,7 @@ pub(crate) fn run_deferred(session: &mut Session, call: ToolCall) -> ToolResult 
                 return result;
             }
         }
-        if let Some(result) = pending.poll() {
+        if let Some(result) = pending.poll(session, true) {
             return result;
         }
         assert!(std::time::Instant::now() < deadline, "never resolved");

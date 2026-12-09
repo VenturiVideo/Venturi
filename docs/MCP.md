@@ -152,6 +152,7 @@ Every call below is one undo step.
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
 | `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
+| `find_silences(timeline_id, track? \| clip_ids?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: see [the example](#example-removing-the-pauses-from-a-recording) |
 
 ### Export
 
@@ -173,38 +174,45 @@ Without `--attach` these return an error asking to attach to the window.
 
 ## Example: removing the pauses from a recording
 
-What an agent does, step by step, to cut every silence longer than half a
-second from `talk.mp4` (25 fps):
+What an agent does to cut the pauses from `talk.mp4`:
 
-1. `import_media({"paths": ["/home/me/talk.mp4"]})` returns the media id,
-   its fps and its duration.
+1. `import_media({"paths": ["/home/me/talk.mp4"]})` returns the media id.
 2. `create_timeline({"name": "Talk", "from_media": "<media id>"})`, then
    `insert_clip({"timeline_id": "<id>", "media_id": "<media id>", "at": 0})`.
-   The measurements below are in frames of the media; `delete_ranges` with
-   `media_id` takes them as they are.
-3. `get_audio_levels({"media_id": "<media id>", "start": 0, "end": 150})`
-   returns one RMS value per frame:
+3. `find_silences({"timeline_id": "<id>"})` analyzes the clips of the first
+   audio track with media (or `track`, or `clip_ids`) by voice activity
+   detection, as the editor's *Remove Silences* dialog does: background
+   noise and breaths are not speech, as they would be to a loudness
+   threshold. It returns the timeline ranges to cut and the `revision`:
 
    ```json
-   { "window_frames": 1, "rms_db": [-21.3, -21.4, …, -120.0, -120.0, …, -21.2], … }
+   { "ranges": [[0, 24], [74, 104], [137, 168]], "total_frames": 85,
+     "params": { "threshold": 0.5, "min_silence_secs": 0.3, "head_secs": 0.1, "tail_secs": 0.1 },
+     "applied": false, "revision": "…", … }
    ```
 
-4. The agent decides what a pause is, for example RMS below -50 dB for at
-   least 12 frames. It keeps a few frames at each edge so words are not
-   clipped, and turns what is left into ranges, e.g. `[[27, 60], [102, 123]]`.
-5. `delete_ranges({"timeline_id": "<id>", "media_id": "<media id>",
-   "ranges": [[27, 60], [102, 123]], "ripple": true, "if_revision": "<revision>"})`
-   removes both in one undo step, with audio and video still in sync. With
-   `media_id` the ranges stay valid even if the timeline was already cut
-   before, and `if_revision` refuses the edit if the timeline changed since
-   it was read.
-6. `get_audio_levels` on the timeline, and `render_frame` around the cuts,
-   confirm the result. `undo` restores everything if it went wrong.
-7. `export({"timeline_id": "<id>", "path": "/home/me/talk_cut.mp4"})`, then
+   Unset parameters take the dialog's defaults, echoed in `params`.
+   `threshold` is the speech probability (0-1) above which speech starts:
+   lower it if quiet speech gets cut. Pauses shorter than
+   `min_silence_secs` are kept; `head_secs` and `tail_secs` of each pause
+   stay next to the speech, so words are not clipped. A range counts only
+   where every analyzed clip is without speech.
+4. Either call it again with `"apply": true` and `"if_revision"`, which
+   removes every range in one undo step rippling every unlocked track, or
+   pass the ranges it keeps to `delete_ranges` with `"ripple": true`.
+5. `render_frame` around the cuts confirms the result. `undo` restores
+   everything if it went wrong.
+6. `export({"timeline_id": "<id>", "path": "/home/me/talk_cut.mp4"})`, then
    `export_status` until the state is `done`.
 
-When the pauses depend on the words, e.g. repeated takes, the agent
-transcribes the audio and cuts by timestamps the same way (see below).
+The analysis decodes each media stream whole, once: it is kept until
+Venturi quits and shared with the editor, so a second call, or one after
+the user opened the dialog on the same media, answers at once. If the
+timeline changes while it runs, the call is refused: call it again.
+
+For a threshold of your own on loudness instead, `get_audio_levels`
+returns RMS per frame; cut what you choose with `delete_ranges`, with
+`media_id` if the frames are of the media.
 
 ## Transcribing
 

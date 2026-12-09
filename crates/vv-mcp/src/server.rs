@@ -18,8 +18,9 @@ Positions and lengths are integer frames of the timeline (fps in `get_timeline`)
 only `source_in`/`source_out` are frames of the media. Tracks are named V1, V2... \
 and A1, A2... Every editing call is one undo step (`undo` reverts it); locked tracks \
 are never touched. A typical session: import_media, create_timeline with from_media, \
-insert_clip, then edit and save_project. To cut pauses or bad takes, delete_ranges \
-with ripple keeps audio and video in sync. \
+insert_clip, then edit and save_project. To remove the pauses of speech, \
+`find_silences` (with `apply`, or delete_ranges on the ranges it lists); for bad takes, \
+delete_ranges with ripple keeps audio and video in sync. \
 Every result describing a timeline carries its `revision`; pass it back as `if_revision` \
 when editing, so an edit computed on a timeline that changed meanwhile (the user may be \
 editing it too) is refused instead of landing in the wrong place. \
@@ -288,6 +289,13 @@ impl VenturiServer {
     )]
     async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
         self.call(ToolCall::Transcribe(args)).await
+    }
+
+    #[tool(
+        description = "The pauses of the speech on a timeline, found as the editor's Remove Silences does: voice activity detection (not loudness, so background noise and breaths are not speech) on the clips of an audio track (`track`, default the first with media) or on `clip_ids`. Returns the `[start, end)` timeline ranges to cut, each already keeping `head_secs`/`tail_secs` of the pause next to the speech, with the timeline's `revision`. A range counts only where every analyzed clip is without speech. With `apply` it removes them too, rippling every unlocked track, in one undo step; else cut them (or some) with delete_ranges and `ripple`. Unset parameters take the dialog's defaults, echoed in `params`. Each media stream is decoded and analyzed whole, once: the analysis is shared with the editor and kept until Venturi quits."
+    )]
+    async fn find_silences(&self, Parameters(args): Parameters<FindSilencesArgs>) -> ToolReturn {
+        self.call(ToolCall::FindSilences(args)).await
     }
 
     #[tool(

@@ -455,9 +455,6 @@ struct VenturiApp {
     silence_dialog: Option<silence_dialog::SilenceDialog>,
     /// Proposed again at the next silence removal of the session.
     silence_params: vv_session::silence::SilenceParams,
-    /// Speech detected in the streams already analyzed, per
-    /// `(content_hash, stream)`.
-    silence_speech: HashMap<(u64, usize), vv_session::silence::SpeechAnalysis>,
     transcript_panel: transcript_panel::TranscriptPanel,
     langpacks: langpacks::Langpacks,
     /// Attributes ticked in the last "paste attributes": proposed again the
@@ -607,7 +604,6 @@ impl Default for VenturiApp {
             speed_dialog: None,
             silence_dialog: None,
             silence_params: Default::default(),
-            silence_speech: HashMap::new(),
             transcript_panel: Default::default(),
             langpacks: Default::default(),
             paste_attributes_selection: Default::default(),
