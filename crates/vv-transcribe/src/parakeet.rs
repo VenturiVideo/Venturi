@@ -142,17 +142,68 @@ fn parse_vocab(text: &str) -> Result<Vec<String>, String> {
     Ok(vocab)
 }
 
+/// Audio of this many seconds around a piece that the preprocessor and
+/// encoder see besides the piece itself, so a word at the edge is not
+/// cut. Words starting in the padding belong to the neighbouring piece.
+const PAD: f64 = 0.2;
+
+/// Tunables of `transcribe`.
+pub struct Options {
+    /// A pause of at least this many seconds separates two pieces; `0.0`
+    /// keeps the round 1 pieces of `chunks::split`.
+    pub min_pause: f64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { min_pause: 0.3 }
+    }
+}
+
+/// The pieces `transcribe` runs: cut at every pause, or, with no pause
+/// threshold, the round 1 pieces.
+fn pieces(samples: &[f32], options: &Options) -> Vec<(usize, usize)> {
+    let pause_hops = (options.min_pause * 100.0).round() as usize;
+    if pause_hops == 0 {
+        chunks::split(samples)
+    } else {
+        chunks::utterances(samples, pause_hops)
+    }
+}
+
+/// How many pieces `transcribe` runs on `samples`.
+pub fn piece_count(samples: &[f32], options: &Options) -> usize {
+    pieces(samples, options).len()
+}
+
 /// Same contract as `crate::transcribe`: words of mono 16 kHz samples,
 /// times in seconds from the first sample, progress in seconds done.
 pub fn transcribe(
     model: &Model,
     samples: &[f32],
+    options: &Options,
     mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<crate::Word>, String> {
+    // The round 1 pieces are transcribed as they are; the padding is the
+    // context the `utterances` pieces need at their edges.
+    let round_one = (options.min_pause * 100.0).round() as usize == 0;
+    let pad = if round_one {
+        0
+    } else {
+        (PAD * SAMPLE_RATE as f64) as usize
+    };
     let mut words = Vec::new();
-    for (from, to) in chunks::split(samples) {
+    for (piece_from, piece_to) in pieces(samples, options) {
+        let from = piece_from.saturating_sub(pad);
+        let to = (piece_to + pad).min(samples.len());
         let offset = from as f64 / SAMPLE_RATE as f64;
-        for word in piece(model, &samples[from..to])? {
+        let mut piece_words = piece(model, &samples[from..to])?;
+        piece_words.retain(|word| {
+            let start = from + word.start * SUBSAMPLE * HOP;
+            start >= piece_from && start < piece_to
+        });
+        join_punctuation(&mut piece_words);
+        for word in piece_words {
             words.push(crate::Word {
                 start: offset + word.start as f64 * SECS_PER_FRAME,
                 end: offset + word.end as f64 * SECS_PER_FRAME,
@@ -160,11 +211,28 @@ pub fn transcribe(
                 confidence: word.confidence,
             });
         }
-        if on_progress(to as f64 / SAMPLE_RATE as f64).is_break() {
+        if on_progress(piece_to as f64 / SAMPLE_RATE as f64).is_break() {
             return Err("cancelled".into());
         }
     }
     Ok(words)
+}
+
+/// A word with no alphanumeric character (like `.........`) is
+/// punctuation, not a word: it joins the text of the previous word, or
+/// is dropped when there is none.
+fn join_punctuation(words: &mut Vec<FrameWord>) {
+    let mut kept: Vec<FrameWord> = Vec::with_capacity(words.len());
+    for word in std::mem::take(words) {
+        if word.text.chars().all(|c| !c.is_alphanumeric()) {
+            if let Some(last) = kept.last_mut() {
+                last.text.push_str(&word.text);
+            }
+        } else {
+            kept.push(word);
+        }
+    }
+    *words = kept;
 }
 
 /// One piece: features, encoding, greedy TDT, words in frames.
@@ -235,6 +303,10 @@ fn encode(
     Ok((data.to_vec(), data.len() / CHANNELS))
 }
 
+/// The prediction network's states: the two layers, `STATE_VALUES`
+/// values each.
+type States = (Vec<f32>, Vec<f32>);
+
 /// The decoder's decision at one frame, given the previous token.
 #[derive(Debug)]
 struct Decision {
@@ -254,22 +326,26 @@ struct Emitted {
     probability: f32,
 }
 
-/// Greedy TDT over `frames` frames: `step` is called with the frame and
-/// the previous token and returns the decision there. The closure owns
-/// the prediction states, which advance only with an emitted token.
+/// Greedy TDT over `frames` frames: `step` is called with the frame,
+/// the previous token and the states, and returns the decision there
+/// with the states the step produced. The states advance only with an
+/// emitted token, like `previous`: on a blank the next step gets them
+/// again.
 fn decode_tdt(
     frames: usize,
     blank: usize,
-    mut step: impl FnMut(usize, usize) -> Result<Decision, String>,
+    mut step: impl FnMut(usize, usize, &States) -> Result<(Decision, States), String>,
 ) -> Result<Vec<Emitted>, String> {
     let mut emitted = Vec::new();
     let mut previous = blank;
+    let mut states: States = (vec![0.0; STATE_VALUES], vec![0.0; STATE_VALUES]);
     let mut frame = 0;
     let mut run = 0;
     while frame < frames {
-        let decision = step(frame, previous)?;
+        let (decision, next) = step(frame, previous, &states)?;
         if decision.token != blank {
             previous = decision.token;
+            states = next;
             emitted.push(Emitted {
                 token: decision.token,
                 frame,
@@ -297,9 +373,7 @@ fn decode(
     vocab_len: usize,
     blank: usize,
 ) -> Result<Vec<Emitted>, String> {
-    let mut state1 = vec![0.0; STATE_VALUES];
-    let mut state2 = vec![0.0; STATE_VALUES];
-    decode_tdt(frames, blank, |frame, previous| {
+    decode_tdt(frames, blank, |frame, previous, (state1, state2)| {
         // Channel `c` of frame `f` is at `c * frames + f`: row-major
         // over `[1, 1024, T']`.
         let column: Vec<f32> = (0..CHANNELS).map(|c| encoded[c * frames + frame]).collect();
@@ -321,27 +395,34 @@ fn decode(
         let window = &logits[window..];
         let (token, probability) = softmax_max(&window[..vocab_len]);
         let duration = argmax(&window[vocab_len..]);
+        // `decode_tdt` drops these on a blank, so extracting them
+        // unconditionally costs nothing but two small tensors.
+        let mut states: States = (Vec::new(), Vec::new());
         for (name, state) in [
-            ("output_states_1", &mut state1),
-            ("output_states_2", &mut state2),
+            ("output_states_1", &mut states.0),
+            ("output_states_2", &mut states.1),
         ] {
             let (_, data) = outputs[name]
                 .try_extract_tensor::<f32>()
                 .map_err(|e| e.to_string())?;
-            state.clear();
             state.extend_from_slice(data);
         }
-        Ok(Decision {
-            token,
-            duration,
-            probability,
-        })
+        Ok((
+            Decision {
+                token,
+                duration,
+                probability,
+            },
+            states,
+        ))
     })
 }
 
 /// Groups the emitted tokens into words: a token starting with `▁`
-/// starts a new word. A word ends `max(duration, 1)` frames after its
-/// last token, never past the start of the next word.
+/// starts a new word; a bare `▁` closes the open word without opening a
+/// new one, so a continuation after it starts a fresh word. A word ends
+/// `max(duration, 1)` frames after its last token, never past the start
+/// of the next word.
 fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
     let mut words = Vec::new();
     let mut open: Option<(FrameWord, Vec<f32>)> = None;
@@ -357,23 +438,21 @@ fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
         };
         let end = token.frame + token.duration.max(1);
         if let Some(stripped) = text.strip_prefix(WORD_START) {
-            if stripped.is_empty() {
-                // A bare ▁ marks a boundary but carries no text.
-                continue;
-            }
             if let Some((word, _)) = open.as_mut() {
                 word.end = word.end.min(token.frame);
             }
             finish(&mut open);
-            open = Some((
-                FrameWord {
-                    start: token.frame,
-                    end,
-                    text: stripped.to_owned(),
-                    confidence: 0.0,
-                },
-                vec![token.probability],
-            ));
+            if !stripped.is_empty() {
+                open = Some((
+                    FrameWord {
+                        start: token.frame,
+                        end,
+                        text: stripped.to_owned(),
+                        confidence: 0.0,
+                    },
+                    vec![token.probability],
+                ));
+            }
         } else {
             // A continuation joins the open word, or opens one when the
             // piece starts mid-word.

@@ -50,3 +50,95 @@ fn without_pauses_pieces_stop_at_the_maximum() {
     assert!(ranges.iter().all(|r| r.1 - r.0 <= 30 * RATE), "{ranges:?}");
     assert_eq!(ranges[0].1, dip);
 }
+
+/// White noise at amplitude 0.01: a floor of about -45 dB, above the fixed
+/// `PAUSE_DB`, so only the relative threshold calls it quiet.
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+fn noise(secs: f32) -> Vec<f32> {
+    let mut state = 0x2545_f491u32;
+    (0..(secs * RATE as f32) as usize)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            0.01 * (2.0 * state as f32 / u32::MAX as f32 - 1.0)
+        })
+        .collect()
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_cut_at_every_pause() {
+    let audio = [tone(2.0), silence(0.5), tone(2.0), silence(0.5), tone(2.0)].concat();
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    // Cuts in the middle of the two 0.5 s pauses: 2.25 s and 4.75 s.
+    assert_eq!(
+        ranges,
+        [
+            (0, 225 * HOP),
+            (225 * HOP, 475 * HOP),
+            (475 * HOP, audio.len())
+        ]
+    );
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_keep_a_gap_below_the_minimum_pause_together() {
+    let audio = [
+        silence(1.0),
+        tone(2.0),
+        silence(0.1),
+        tone(2.0),
+        silence(1.0),
+    ]
+    .concat();
+    // The 0.1 s gap (10 hops) does not separate, and the leading and
+    // trailing silence goes to the one piece.
+    let ranges = utterances(&audio, 30);
+    assert_eq!(ranges, [(0, audio.len())], "{ranges:?}");
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_split_at_pauses_above_a_noisy_floor() {
+    let audio = [tone(2.0), noise(0.5), tone(2.0), noise(0.5), tone(2.0)].concat();
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    let cut = ranges[0].1 as f32 / RATE as f32;
+    assert!((2.2..2.3).contains(&cut), "{cut}");
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_of_silence_are_none() {
+    assert!(utterances(&silence(5.0), 30).is_empty());
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_merge_a_click_into_the_previous_piece() {
+    let click = vec![0.9; RATE / 200]; // 5 ms.
+    let audio = [tone(2.0), silence(0.5), click, silence(0.5), tone(2.0)].concat();
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    // The click joins the first tone: no piece of its own.
+    assert_eq!(
+        ranges,
+        [(0, 275 * HOP), (275 * HOP, audio.len())],
+        "{ranges:?}"
+    );
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+#[test]
+fn utterances_split_a_long_piece_at_its_quietest_hop() {
+    let mut audio = [silence(5.0), tone(34.0), silence(1.0)].concat();
+    let dip = 1500 * HOP;
+    audio[dip..dip + HOP].fill(0.001);
+    let ranges = utterances(&audio, 30);
+    assert_covers(&ranges, audio.len());
+    // 34 s of speech, cut once at the dip: two pieces below 30 s.
+    assert_eq!(ranges, [(0, dip), (dip, audio.len())], "{ranges:?}");
+    assert!(ranges.iter().all(|r| r.1 - r.0 <= 30 * RATE), "{ranges:?}");
+}

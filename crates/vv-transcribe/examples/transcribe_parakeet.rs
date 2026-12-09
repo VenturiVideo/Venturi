@@ -1,6 +1,7 @@
 //! `cargo run --release -p vv-transcribe --features parakeet-webgpu --example transcribe_parakeet -- speech.wav [model dir]`
 //! with a 16-bit mono 16 kHz WAV: prints one word per line. `VV_DEVICE`
-//! picks `cpu` or `gpu`, default `gpu`.
+//! picks `cpu` or `gpu`, default `gpu`; `VV_PAUSE_MS` is the minimum pause
+//! between pieces in ms, default 300, `0` the round 1 pieces.
 
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 use std::ops::ControlFlow;
@@ -49,12 +50,21 @@ fn main() -> Result<(), String> {
     };
     let model = vv_transcribe::parakeet::Model::load(&dir, device)?;
     eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
+    let pause_ms: f64 = std::env::var("VV_PAUSE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300.0);
+    let options = vv_transcribe::parakeet::Options {
+        min_pause: pause_ms / 1000.0,
+    };
+    let pieces = vv_transcribe::parakeet::piece_count(&samples, &options);
     let started = Instant::now();
-    let words =
-        vv_transcribe::parakeet::transcribe(&model, &samples, |_| ControlFlow::Continue(()))?;
+    let words = vv_transcribe::parakeet::transcribe(&model, &samples, &options, |_| {
+        ControlFlow::Continue(())
+    })?;
     let secs = samples.len() as f64 / vv_transcribe::SAMPLE_RATE as f64;
     eprintln!(
-        "{secs:.0}s of audio in {:.1}s",
+        "{pieces} pieces, {secs:.0}s of audio in {:.1}s",
         started.elapsed().as_secs_f64()
     );
     for w in words {
