@@ -5,7 +5,7 @@
 
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use ort::session::Session;
 use ort::value::{OwnedTensorArrayData, Tensor};
@@ -66,14 +66,19 @@ impl Model {
                 dir.join("vocab.txt").display()
             ));
         };
-        let env = environment(device)?;
-        let open = |file: &str, cpu_only: bool| -> Result<Session, String> {
+        let env = environment()?;
+        let gpu = device == Device::Gpu;
+        let open = |file: &str, on_gpu: bool| -> Result<Session, String> {
             let path = dir.join(file);
             let mut builder =
-                Session::builder(&env).map_err(|e| format!("{}: {e}", path.display()))?;
-            if cpu_only {
+                Session::builder(env).map_err(|e| format!("{}: {e}", path.display()))?;
+            if on_gpu {
+                #[cfg(feature = "parakeet-webgpu")]
+                let ep = ort::ep::WebGPU::default().build().error_on_failure();
+                #[cfg(feature = "parakeet-cuda")]
+                let ep = ort::ep::CUDA::default().build().error_on_failure();
                 builder = builder
-                    .with_no_environment_execution_providers()
+                    .with_execution_providers([ep])
                     .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             builder
@@ -82,15 +87,15 @@ impl Model {
         };
         Ok(Self {
             graphs: Mutex::new(Graphs {
-                preprocessor: open("nemo128.onnx", false)?,
-                encoder: open("encoder-model.onnx", false)?,
+                preprocessor: open("nemo128.onnx", gpu)?,
+                encoder: open("encoder-model.onnx", gpu)?,
                 // One decoder step is tiny tensors: a WebGPU dispatch of
                 // one costs ~9 ms against ~0.5 ms on the CPU, so there the
                 // decoder stays on CPU. On CUDA a GPU step (~0.4 ms) still
                 // beats the CPU (~0.6 ms), so there it runs on the GPU.
                 decoder: open(
                     "decoder_joint-model.onnx",
-                    cfg!(feature = "parakeet-webgpu"),
+                    gpu && !cfg!(feature = "parakeet-webgpu"),
                 )?,
             }),
             vocab,
@@ -99,20 +104,14 @@ impl Model {
     }
 }
 
-fn environment(device: Device) -> Result<ort::environment::Environment, String> {
-    let builder = ort::init();
-    match device {
-        Device::Cpu => builder,
-        Device::Gpu => {
-            #[cfg(feature = "parakeet-webgpu")]
-            let ep = ort::ep::WebGPU::default().build().error_on_failure();
-            #[cfg(feature = "parakeet-cuda")]
-            let ep = ort::ep::CUDA::default().build().error_on_failure();
-            builder.with_execution_providers([ep])
-        }
-    }
-    .build()
-    .map_err(|e| e.to_string())
+/// ort allows only one environment per process, so it is built once, with
+/// no execution providers: each session registers its own.
+static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+
+fn environment() -> Result<&'static ort::environment::Environment, String> {
+    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn vocab(dir: &Path) -> Result<Vec<String>, String> {

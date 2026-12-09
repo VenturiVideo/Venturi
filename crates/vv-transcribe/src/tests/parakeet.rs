@@ -221,3 +221,26 @@ fn punctuation_only_words_join_the_previous() {
         ["ciao...", "bello."]
     );
 }
+
+/// Two loads in one process: ort allows a single environment, so the
+/// second load used to fail. Run with:
+/// `cargo test -p vv-transcribe --features parakeet-webgpu -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn a_second_load_in_the_same_process_works() {
+    let dir = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap()
+        .join(".cache/venturi/models/parakeet-tdt-0.6b-v3");
+    let silence = vec![0.0; SAMPLE_RATE as usize];
+    let load_and_transcribe = || {
+        let model = Model::load(&dir, Device::Gpu).unwrap();
+        transcribe(&model, &silence, &Options::default(), |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        // `model` drops here, before the next load.
+    };
+    load_and_transcribe();
+    load_and_transcribe();
+}

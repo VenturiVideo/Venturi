@@ -338,7 +338,8 @@ fn track_words_are_where_the_timeline_plays_them() {
 }
 
 /// The whole session path on a real clip, through the engine the build
-/// picks (Parakeet on the GPU with the feature):
+/// picks (Parakeet on the GPU with the feature), twice in one process:
+/// the second call loads the model again.
 /// `cargo test -p vv-session --features parakeet-webgpu -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -348,17 +349,21 @@ fn a_headless_transcript_of_a_real_clip() {
         .unwrap()
         .join(".cache/venturi/bench-audio/a-2026-09-24_09-22-47.wav");
     let language = language("it").unwrap();
-    let words = media_transcript(&wav, 0, 0, language, 0.0..30.0, |progress| {
-        if let Progress::Transcribing { secs, total } = progress {
-            eprintln!("{secs:.1}/{total:.1} s");
+    // Two content hashes: the second call finds no cache and must load
+    // the model again.
+    for content_hash in [0, 1] {
+        let words = media_transcript(&wav, content_hash, 0, language, 0.0..30.0, |progress| {
+            if let Progress::Transcribing { secs, total } = progress {
+                eprintln!("{secs:.1}/{total:.1} s");
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        for w in &words {
+            println!(
+                "{:8.2} {:8.2} {:.2} {}",
+                w.start, w.end, w.confidence, w.text
+            );
         }
-        ControlFlow::Continue(())
-    })
-    .unwrap();
-    for w in &words {
-        println!(
-            "{:8.2} {:8.2} {:.2} {}",
-            w.start, w.end, w.confidence, w.text
-        );
     }
 }

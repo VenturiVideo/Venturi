@@ -336,16 +336,18 @@ fn engine_model(
     }
 }
 
-/// The Parakeet model an earlier call loaded if still in use, else the one
-/// of `models_dir()`: it holds over two gigabytes, and is not kept once
-/// every user is done.
+/// The Parakeet model: loaded on first use and kept for the rest of the
+/// process, since loading takes ~4 s. A failed load is not kept: the next
+/// call retries.
 #[cfg(feature = "parakeet-webgpu")]
 fn parakeet_shared() -> Result<Arc<vv_transcribe::parakeet::Model>, String> {
-    use std::sync::{Mutex, Weak};
-    static SHARED: Mutex<Weak<vv_transcribe::parakeet::Model>> = Mutex::new(Weak::new());
+    use std::sync::Mutex;
+    static SHARED: Mutex<Option<Arc<vv_transcribe::parakeet::Model>>> = Mutex::new(None);
+    // The lock is held across the load, so concurrent callers wait rather
+    // than load a second model.
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(model) = shared.upgrade() {
-        return Ok(model);
+    if let Some(model) = shared.as_ref() {
+        return Ok(model.clone());
     }
     let dir = models_dir().join(PARAKEET_MODEL);
     let encoder = dir.join("encoder-model.onnx");
@@ -359,7 +361,7 @@ fn parakeet_shared() -> Result<Arc<vv_transcribe::parakeet::Model>, String> {
         &dir,
         vv_transcribe::parakeet::Device::Gpu,
     )?);
-    *shared = Arc::downgrade(&model);
+    *shared = Some(model.clone());
     Ok(model)
 }
 
