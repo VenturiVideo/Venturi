@@ -228,13 +228,13 @@ To clean a recording (pauses, retakes, false starts):
    keep the last complete take. False starts: fragments that stop
    mid-sentence; a sentence left unfinished and restarted in the next phrase
    with the same opening words is a false start too: e.g. *"e un serial che
-   attualmente si trova alla versione"* then *"E un campo serial che è
-   sequenziale e aumenta quando modifichiamo lo stato."* — cut the first
+   attualmente si trova alla versione"* then *"e un campo serial che è
+   sequenziale e aumenta quando modifichiamo lo stato"* — cut the first
    whole, keep only the complete version. A sentence followed by one that
    starts the same way and says the same thing in other words is an earlier
-   take too — e.g. *"E un serial che attualmente si trova alla versione 8."*
-   then *"E un campo serial che è sequenziale e aumenta quando modifichiamo
-   lo stato."*, or *"poi c'è tutta una serie di campi."* then *"poi ci sono
+   take too — e.g. *"e un serial che attualmente si trova alla versione 8"*
+   then *"e un campo serial che è sequenziale e aumenta quando modifichiamo
+   lo stato"*, or *"poi c'è tutta una serie di campi"* then *"poi ci sono
    tutti i valori sullo stato delle risorse"*: keep the last. A `[?]` is
    speech the engine did not transcribe, usually a false start: cut it whole
    too, unless it sits inside a kept sentence. Restarts inside a phrase —
@@ -283,6 +283,9 @@ Each item is a tuple whose slots `fields` names. `s` is the first frame,
 | `words` | `[s, e, w]`, one per word |
 | `full` | `[s, e, w, c]`, `c` the confidence in percent: low on mumbled or cut-off words |
 
+The text has no punctuation and no sentence capitals: a phrase ends at a
+pause or a cut, never at a sentence end.
+
 `[?]` marks speech the engine did not transcribe, often a mumble or a false
 start: listen to nothing, just treat it as a fragment to cut unless it sits
 inside a kept sentence.
@@ -317,8 +320,9 @@ Which engine transcribes is the Engine setting (Transcript), or the
 per-language models described below, or Parakeet, one multilingual model
 that runs on the GPU and falls back to the CPU. Parakeet detects the
 language itself, so `language` is ignored and the response's `language` is
-then `null`; it keeps false starts and repeated takes, and writes
-punctuation. Word times are accurate to about 20 ms with the per-language
+then `null`; it keeps false starts and repeated takes. Its punctuation is
+a guess at every pause, so `transcribe` leaves it out, with the capital it
+puts after a guessed sentence end. Word times are accurate to about 20 ms with the per-language
 models, about 0.1 s with Parakeet (its frames are 80 ms).
 
 - **Verbatim, with times to about 20 ms.** The per-language models are CTC

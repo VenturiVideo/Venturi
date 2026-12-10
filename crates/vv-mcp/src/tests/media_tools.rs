@@ -473,6 +473,73 @@ fn transcript_comes_as_phrases_or_word_tuples() {
     );
 }
 
+fn spell(texts: &[&str]) -> Vec<String> {
+    plain_spellings(texts.iter().copied())
+}
+
+#[test]
+fn guessed_punctuation_is_stripped_from_word_ends() {
+    assert_eq!(
+        spell(&[
+            "prima,",
+            "poi",
+            "completamente...",
+            "fine…",
+            "davvero?!",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]),
+        [
+            "prima",
+            "poi",
+            "completamente",
+            "fine",
+            "davvero",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]
+    );
+}
+
+#[test]
+fn the_unheard_marker_is_kept_as_is() {
+    assert_eq!(spell(&["io.", "[?]", "Rimuovo"]), ["io", "[?]", "rimuovo"]);
+}
+
+#[test]
+fn a_capital_after_a_guessed_sentence_end_is_lowercased() {
+    assert_eq!(
+        spell(&["E", "se", "io.", "Rimuovo", "preso.", "Perdo,", "cancello"]),
+        ["e", "se", "io", "rimuovo", "preso", "perdo", "cancello"]
+    );
+    assert_eq!(spell(&["stato.", "È", "così"]), ["stato", "è", "così"]);
+}
+
+#[test]
+fn acronyms_mixed_case_and_mid_sentence_names_keep_their_case() {
+    assert_eq!(
+        spell(&[
+            "file.",
+            "TF",
+            "con",
+            "Terraform.",
+            "OpenTofu",
+            "e",
+            "Debian"
+        ]),
+        ["file", "TF", "con", "Terraform", "OpenTofu", "e", "Debian"]
+    );
+    // A comma is no sentence end.
+    assert_eq!(spell(&["Roma,", "Milano"]), ["roma", "Milano"]);
+}
+
+#[test]
+fn a_punctuation_only_word_is_left_empty_and_still_ends_the_sentence() {
+    assert_eq!(spell(&["fine", "...", "Poi"]), ["fine", "", "poi"]);
+}
+
 /// Synthesized speech with pauses at 0–1.04 s, 2.87–4.27 s and 5.41 s–end.
 fn speech_fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../vv-session/src/tests/fixtures/speech.opus")

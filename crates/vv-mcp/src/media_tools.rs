@@ -266,13 +266,15 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
             Some(speech) => silence::with_unheard_words(&words, &speech),
             None => words,
         };
+        let spellings = plain_spellings(words.iter().map(|w| w.text.as_str()));
         let words: Vec<_> = words
             .into_iter()
-            .filter(|w| range.contains(&((w.start + w.end) / 2.0)))
-            .map(|w| FrameWord {
+            .zip(spellings)
+            .filter(|(w, text)| !text.is_empty() && range.contains(&((w.start + w.end) / 2.0)))
+            .map(|(w, text)| FrameWord {
                 start: w.start * rate,
                 end: w.end * rate,
-                text: w.text,
+                text,
                 confidence: w.confidence,
                 clip: None,
             })
@@ -358,23 +360,28 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                 Ok((n.key, (words, speech)))
             })
             .collect::<Result<_, ToolError>>()?;
-        let words: Vec<_> = transcript::track_words(
+        let track_words = transcript::track_words(
             &snapshot,
             timeline,
             track,
             |key| streams.get(&key).map(|(words, _)| words.as_slice()),
             |key| streams.get(&key).and_then(|(_, speech)| speech.clone()),
-        )
-        .into_iter()
-        .filter(|w| (start as f64..end as f64).contains(&((w.start + w.end) / 2.0)))
-        .map(|w| FrameWord {
-            start: w.start,
-            end: w.end,
-            text: w.text,
-            confidence: w.confidence,
-            clip: Some(w.clip),
-        })
-        .collect();
+        );
+        let spellings = plain_spellings(track_words.iter().map(|w| w.text.as_str()));
+        let words: Vec<_> = track_words
+            .into_iter()
+            .zip(spellings)
+            .filter(|(w, text)| {
+                !text.is_empty() && (start as f64..end as f64).contains(&((w.start + w.end) / 2.0))
+            })
+            .map(|(w, text)| FrameWord {
+                start: w.start,
+                end: w.end,
+                text,
+                confidence: w.confidence,
+                clip: Some(w.clip),
+            })
+            .collect();
         let mut value = json!({
             "timeline_id": timeline_id,
             "track": track_name,
@@ -793,13 +800,20 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
             },
         )
         .collect();
-    let items = transcript::track_words(
+    let mut items = transcript::track_words(
         project,
         request.timeline,
         request.track,
         |key| words_map.get(&key).map(Vec::as_slice),
         |key| speech_map.get(&key).cloned(),
     );
+    // `dropped` and `not_removed` name the items as `transcribe` spelt them.
+    let spellings = plain_spellings(items.iter().map(|w| w.text.as_str()));
+    for (item, text) in items.iter_mut().zip(spellings) {
+        if !text.is_empty() {
+            item.text = text;
+        }
+    }
     if word_cuts::remove_covers_all(&items, &request.remove) {
         return Err(ToolError(
             "nothing would be kept: use delete_ranges to remove everything".into(),
@@ -857,6 +871,53 @@ fn frame_range(args: &TranscribeArgs, length: i64) -> Result<(i64, i64), String>
 fn default_pause(args: &TranscribeArgs, fps: vv_core::Rational) -> i64 {
     args.pause
         .unwrap_or_else(|| (fps.as_f64() / 2.0).round() as i64)
+}
+
+/// Punctuation the speech engine guesses at pauses, not heard: a small
+/// model reading it takes every pause for a sentence end.
+const GUESSED_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '…'];
+const SENTENCE_END: &[char] = &['.', '!', '?', '…'];
+
+/// The words as `transcribe` returns them, one per text, in order: without
+/// the guessed punctuation at their ends, and lowercase where the capital
+/// only followed a guessed sentence end (Titlecase words only, so acronyms
+/// and names like "OpenTofu" stay). Empty where nothing is left. "[?]" is
+/// ours, not the engine's: kept, and transparent to the sentence ends.
+fn plain_spellings<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut after_sentence_end = true;
+    texts
+        .into_iter()
+        .map(|text| {
+            if text == "[?]" {
+                return text.to_owned();
+            }
+            let word = text.trim_matches(GUESSED_PUNCTUATION);
+            let stripped_end = &text[text.trim_end_matches(GUESSED_PUNCTUATION).len()..];
+            let ends_sentence = stripped_end.contains(SENTENCE_END);
+            let spelling = if after_sentence_end && is_titlecase(word) {
+                let mut chars = word.chars();
+                chars
+                    .next()
+                    .into_iter()
+                    .flat_map(char::to_lowercase)
+                    .chain(chars)
+                    .collect()
+            } else {
+                word.to_owned()
+            };
+            after_sentence_end = if word.is_empty() {
+                after_sentence_end || ends_sentence
+            } else {
+                ends_sentence
+            };
+            spelling
+        })
+        .collect()
+}
+
+fn is_titlecase(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars.next().is_some_and(char::is_uppercase) && chars.all(|c| !c.is_uppercase())
 }
 
 /// A word in fractional frames of what was transcribed.
