@@ -1025,3 +1025,26 @@ fn a_word_out_of_reach_does_not_stop_listing_another() {
     assert_eq!(plan.cuts, [(27, 70)]);
     assert!(listed(&plan, &items[2], 100));
 }
+
+/// The cut moved to list a kept word fails the final check against the next
+/// kept core: the dropped item's own removal still takes it out.
+#[test]
+fn a_rejected_listing_move_still_removes_the_dropped_item() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(31.0, 33.0, "e"),
+        item(40.0, 55.0, "brutto"),
+        item(70.3, 100.0, "due"),
+    ];
+    let levels_db = levels(125, 32..91, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 100),
+        media_at_start: 0.0,
+        frames_per_media_sec: FPS,
+        levels_db: &levels_db,
+        speech_probs: &[],
+    }];
+    let plan = plan_word_cuts(&items, &[[40, 55]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"], "{:?}", plan.cuts);
+    assert!(plan.not_removed.is_empty());
+}
