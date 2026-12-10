@@ -223,40 +223,56 @@ with `media_id` if the frames are of the media.
 To clean a recording (pauses, retakes, false starts):
 
 1. `transcribe` the timeline (`detail` `phrases`, the default) and read every
-   phrase.
-2. Decide what goes. Earlier takes: when a sentence is said several times,
-   keep the last complete take. False starts: fragments that stop
-   mid-sentence; a sentence left unfinished and restarted in the next phrase
-   with the same opening words is a false start too: e.g. *"e un serial che
-   attualmente si trova alla versione"* then *"e un campo serial che è
-   sequenziale e aumenta quando modifichiamo lo stato"* — cut the first
-   whole, keep only the complete version. A sentence followed by one that
-   starts the same way and says the same thing in other words is an earlier
-   take too — e.g. *"e un serial che attualmente si trova alla versione 8"*
-   then *"e un campo serial che è sequenziale e aumenta quando modifichiamo
-   lo stato"*, or *"poi c'è tutta una serie di campi"* then *"poi ci sono
-   tutti i valori sullo stato delle risorse"*: keep the last. A `[?]` is
-   speech the engine did not transcribe, usually a false start: cut it whole
-   too, unless it sits inside a kept sentence. Restarts inside a phrase —
-   example: *"ma poi è bello come ogni poi è bello come ogni concetto"* —:
-   call `transcribe` again on just that phrase's range with `detail` `words`
-   and note the range from the first word of the abandoned part to the first
-   word of the restart.
+   phrase. The text has no punctuation and a phrase ends at a pause or a cut,
+   not at a sentence end: one sentence often spans several phrases.
+2. List what goes, each with its reason. The goal is a recording that sounds
+   said well in one take: every idea heard once, no abandoned attempt left.
+   - **False starts**: words said, broken off and said AGAIN right after, with
+     the same words or nearly ("let's open the let's open the file", "this
+     command is this command lets us", "then then we go"): drop the broken
+     attempt, keep the restart. It is a false start only when the repetition
+     follows: a sentence said in pieces, with pauses between them and nothing
+     repeated, stays whole (`cut_words` shortens its pauses).
+   - **Restatements**: the same idea said two or more times in a row, even in
+     other words: keep ONE, the most complete and fluent (not necessarily the
+     last), and drop the others whole, never halfway.
+   - **Repeated takes**: a block of sentences said again from the start: keep
+     the best version whole, drop the others whole.
+   - **Fillers and asides**: "uh", "um", "okay", "so" where the sentence does
+     not need them, and remarks the speaker makes to themselves, not to the
+     audience.
+   - **`[?]`**: speech the engine did not transcribe, usually a stumble: drop
+     it between a sentence and its restart or next to a false start, keep it
+     inside a kept sentence.
+
+   Do not drop:
+   - a sentence that adds information, even when it opens like an earlier one.
+   - a piece that completes or continues the previous phrase, even after a
+     long pause ("we install it with the" then "package manager of course" is
+     one sentence).
+   - the word linking two kept sentences ("and", "so", "but").
+   - the short word right before a restart that stays ("is", "the", "a"): a
+     range starts at the first word of the attempt, not at the word before it.
+
+   Then read the transcript once more looking ONLY for false starts and
+   restatements (close repetitions, even of one to three words) and add the
+   missed ones. For each doubtful spot `transcribe` its range with `detail`
+   `words` to get the exact words to drop.
 3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases
    or words as `transcribe` returned them) and the `revision` from the last
    read as `if_revision`: it drops them and shortens the pauses between the
-   kept words in the same undo step — pauses measured on the audio, every
-   cut edge in quiet audio near the boundary, never inside the core of a
-   kept word (its outer 0.1 s, the transcript's timing tolerance, and any
-   silence at its ends may be cut). No
-   `delete_ranges`, no `find_silences` after it. Ranges covering every item
-   are refused: removing everything is `delete_ranges`'s job. Items listed
-   in the result's `not_removed` stayed in the timeline (usually a word
-   whose transcript bounds overlap a kept word with no audible gap between
-   them): keep them, or take the overlap with `delete_ranges` at the price
-   of the kept word's edge.
-4. `transcribe` again and check the text reads as one clean take: no word
-   cut off, no word left alone. Fix with another `cut_words` (or `undo`).
+   kept words in the same undo step — pauses measured on the audio, every cut
+   edge in quiet audio near the boundary, never inside the core of a kept word
+   (its outer 0.1 s, the transcript's timing tolerance, and any silence at its
+   ends may be cut). No `delete_ranges`, no `find_silences` after it. Ranges
+   covering every item are refused: removing everything is `delete_ranges`'s
+   job. Items listed in the result's `not_removed` stayed in the timeline
+   (usually a word whose transcript bounds overlap a kept word with no audible
+   gap between them): do not report them as removed; keep them, or take the
+   overlap with `delete_ranges` at the price of the kept word's edge.
+4. `transcribe` again and read it as a viewer would hear it: every sentence
+   reaches its end, no repetition and no false start is left, no word is cut
+   off or left alone. Fix what remains with one more `cut_words` (or `undo`).
 
 The same recipe is in the server instructions sent to every client.
 
