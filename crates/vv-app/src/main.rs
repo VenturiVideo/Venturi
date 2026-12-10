@@ -351,6 +351,7 @@ struct VenturiApp {
     /// The export paused the proxies and must resume them; `false` if the
     /// pause was the user's.
     proxy_paused_for_export: bool,
+    preview_paused_for_export: bool,
     /// Generates in the background the waveforms of the media with audio. Created on the first
     /// import.
     waveform_worker: Option<waveform_worker::WaveformWorker>,
@@ -555,6 +556,7 @@ impl Default for VenturiApp {
             slip_viewer: None,
             proxy_worker: None,
             proxy_paused_for_export: false,
+            preview_paused_for_export: false,
             waveform_worker: None,
             thumbnail_worker: None,
             thumbnails: HashMap::new(),
@@ -816,6 +818,16 @@ impl VenturiApp {
         let divisor = self.settings.preview_resolution.divisor();
         for render_ahead in self.render_aheads() {
             render_ahead.set_preview_divisor(divisor);
+        }
+    }
+
+    fn viewer_badge(&self) -> Option<String> {
+        if self.preview_paused_for_export {
+            Some(t!("viewer.export_badge").into_owned())
+        } else if self.viewer_keyframe {
+            Some(t!("viewer.keyframes_badge").into_owned())
+        } else {
+            None
         }
     }
 
@@ -1708,6 +1720,16 @@ impl VenturiApp {
             .unwrap_or_else(|| self.session.project.timelines[id].name.clone())
     }
 
+    /// The buffers decode nothing while the session exports (from the MCP
+    /// server too): on NVIDIA, decoding on the UI's device next to a
+    /// composition while the export's GPU context works draws wrong frames.
+    fn pause_preview_while_exporting(&mut self) {
+        self.preview_paused_for_export = self.session.is_exporting();
+        for render_ahead in self.render_aheads() {
+            render_ahead.set_paused(self.preview_paused_for_export);
+        }
+    }
+
     /// Sends `render_ahead` a copy of the project only when the history has
     /// changed.
     fn sync_render_ahead(&mut self) {
@@ -2110,15 +2132,9 @@ impl VenturiApp {
             .iter()
             .map(frame_provider::OwnedLayer::as_render)
             .collect();
-        let exclusion = self
-            .zero_copy
-            .as_ref()
-            .and_then(|z| z.importer.decode_exclusion.as_ref())
-            .map(|l| l.lock().unwrap());
         let texture = self
             .compositor
             .render_layers_to_texture(&render_layers, output);
-        drop(exclusion);
         drop(render_layers);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut renderer = render_state.renderer.write();
@@ -2696,8 +2712,8 @@ impl VenturiApp {
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
-                    if self.viewer_keyframe {
-                        paint_keyframes_badge(ui.painter(), rect);
+                    if let Some(badge) = self.viewer_badge() {
+                        paint_viewer_badge(ui.painter(), rect, badge);
                     }
                 } else if self.last_viewer_frame_kind == Some(ViewerFrameKind::Offline) {
                     ui.painter().text(
@@ -4189,14 +4205,11 @@ fn fix_iso_key(raw_input: &mut egui::RawInput, iso_key_down: &mut bool) {
     }
 }
 
-/// In the top left corner of the frame: a keyframe stands in for a media the
-/// decoder cannot keep up with.
-fn paint_keyframes_badge(painter: &egui::Painter, frame: egui::Rect) {
-    let galley = painter.layout_no_wrap(
-        t!("viewer.keyframes_badge").into_owned(),
-        egui::FontId::proportional(11.0),
-        egui::Color32::WHITE,
-    );
+/// In the top left corner of the frame: what is shown is not the frame at
+/// the playhead as it will be exported.
+fn paint_viewer_badge(painter: &egui::Painter, frame: egui::Rect, text: String) {
+    let galley =
+        painter.layout_no_wrap(text, egui::FontId::proportional(11.0), egui::Color32::WHITE);
     let badge = egui::Rect::from_min_size(
         frame.left_top() + egui::vec2(8.0, 8.0),
         galley.size() + egui::vec2(10.0, 4.0),
@@ -4711,6 +4724,7 @@ impl VenturiApp {
         self.drive_take();
         // The timeline buffer stays warm during the pool preview too.
         self.sync_render_ahead();
+        self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
         if self
@@ -4990,8 +5004,8 @@ impl VenturiApp {
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-                        if self.viewer_keyframe {
-                            paint_keyframes_badge(ui.painter(), rect.intersect(area));
+                        if let Some(badge) = self.viewer_badge() {
+                            paint_viewer_badge(ui.painter(), rect.intersect(area), badge);
                         }
                         self.viewer_geometry = Some((area, tex_size));
                         let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
@@ -5239,13 +5253,8 @@ fn main() -> eframe::Result<()> {
         }
         .into(),
     };
-    let zero_copy = zero_copy.map(|mut device| {
+    let zero_copy = zero_copy.map(|device| {
         let gpu = device.adapter.get_info();
-        // Not known to be needed here: kept from before the export limited
-        // its own to NVENC (#133), until the preview is checked without it.
-        if gpu.vendor == hw_decode::NVIDIA_VENDOR_ID {
-            device.importer.decode_exclusion = Some(Default::default());
-        }
         render_ahead::ZeroCopy {
             at_full_size: gpu.device_type != wgpu::DeviceType::IntegratedGpu,
             importer: std::sync::Arc::new(device.importer),

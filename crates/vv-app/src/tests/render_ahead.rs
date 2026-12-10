@@ -828,6 +828,32 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
     }
 }
 
+#[test]
+fn a_paused_render_ahead_decodes_nothing_until_resumed() {
+    let (_dir, path) = make_test_clip("vv-app-render-ahead-test", "paused.mp4", 2);
+    let (project, media, timeline_id) = single_media_project(path);
+    let render_ahead = RenderAhead::spawn(
+        project,
+        timeline_id,
+        100_000_000,
+        None,
+        DEFAULT_LOOKAHEAD_SECS,
+        DEFAULT_BEHIND_SECS,
+    );
+    render_ahead.set_paused(true);
+    render_ahead.set_target(10);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(render_ahead.cached_ranges_for(media).is_empty());
+    assert!(render_ahead.is_caught_up());
+
+    render_ahead.set_paused(false);
+    let start = std::time::Instant::now();
+    while render_ahead.cached_ranges_for(media).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "never resumed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// End-to-end reproduction of the bug reported by the user: during a
 /// crossing transition, `held_timeline_frame` (`frame_provider.rs`)
 /// asks, for the "lent" side, for a stretch of source frames that
@@ -4912,9 +4938,6 @@ fn bench_playback() {
         decoder: z.decoder,
         enabled: Arc::new(true.into()),
     });
-    let exclusion = zero_copy
-        .as_ref()
-        .and_then(|z| z.importer.decode_exclusion.clone());
     let mode = format!(
         "{mode}{}",
         if zero_copy.is_some() {
@@ -4977,9 +5000,7 @@ fn bench_playback() {
             .map(vv_session::frame_provider::OwnedLayer::as_render)
             .collect();
         let built = std::time::Instant::now();
-        let guard = exclusion.as_ref().map(|l| l.lock().unwrap());
         let texture = compositor.render_layers_to_texture(&render, output);
-        drop(guard);
         let rendered = std::time::Instant::now();
         compositor.read_rgba_texture(&texture, 1, 1);
         layers_ms += (built - start).as_secs_f64() * 1000.0;
