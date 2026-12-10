@@ -26,7 +26,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 /// `apply` runs as one undo step, named `label` (or after its first
 /// command). It should not fail once it started changing things; if it
 /// does, what it applied is undone.
-fn one_step(
+pub(crate) fn one_step(
     session: &mut Session,
     timeline: TimelineId,
     label: Option<CommandLabel>,

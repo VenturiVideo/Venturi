@@ -78,6 +78,7 @@ pub enum CommandLabel {
     ClipSpeed,
     FreezeFrame,
     RemoveSilences,
+    CutWords,
     AddMarker,
     EditMarker,
     MoveMarker,

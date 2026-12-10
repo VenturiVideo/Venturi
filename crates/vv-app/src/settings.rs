@@ -564,6 +564,19 @@ impl Keymap {
 
 const MAX_RECENT_PROJECTS: usize = 10;
 
+/// How the transcript shows where playback is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptProgress {
+    /// Only the word playing is underlined.
+    Word,
+    /// What was played is underlined too, fainter.
+    UnderlinePlayed,
+    /// What is still to play is dimmed.
+    #[default]
+    DimUpcoming,
+}
+
 /// State of the UI panels (size, open/closed): saved to find the interface
 /// as it was left on reopening.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -574,6 +587,9 @@ pub struct PanelLayout {
     pub keyframe_editor_open: bool,
     pub mixer_open: bool,
     pub color_window_open: bool,
+    pub transcript_font_size: f32,
+    /// `None` until the user picks one: the default may still change.
+    pub transcript_progress: Option<TranscriptProgress>,
     /// What the Color window's two scope slots show.
     pub color_scopes: [vv_render::ScopeKind; 2],
     pub left_column_width: f32,
@@ -595,6 +611,8 @@ impl Default for PanelLayout {
             keyframe_editor_open: false,
             mixer_open: false,
             color_window_open: false,
+            transcript_font_size: 15.0,
+            transcript_progress: None,
             color_scopes: [
                 vv_render::ScopeKind::Waveform,
                 vv_render::ScopeKind::Vectorscope,
@@ -843,6 +861,12 @@ struct PanelLayoutFile {
     #[serde(default)]
     color_window_open: Option<bool>,
     #[serde(default)]
+    transcript_font_size: Option<f32>,
+    // Not `transcript_progress`: development builds saved the old default
+    // under that key without the user picking it.
+    #[serde(default)]
+    transcript_style: Option<TranscriptProgress>,
+    #[serde(default)]
     color_scopes: Option<[vv_render::ScopeKind; 2]>,
     #[serde(default)]
     left_column_width: Option<f32>,
@@ -1042,6 +1066,11 @@ impl Settings {
                 .panels
                 .color_window_open
                 .unwrap_or(defaults.color_window_open),
+            transcript_font_size: file
+                .panels
+                .transcript_font_size
+                .unwrap_or(defaults.transcript_font_size),
+            transcript_progress: file.panels.transcript_style,
             color_scopes: file.panels.color_scopes.unwrap_or(defaults.color_scopes),
             left_column_width: file
                 .panels
@@ -1128,6 +1157,8 @@ impl Settings {
                 keyframe_editor_open: Some(self.panels.keyframe_editor_open),
                 mixer_open: Some(self.panels.mixer_open),
                 color_window_open: Some(self.panels.color_window_open),
+                transcript_font_size: Some(self.panels.transcript_font_size),
+                transcript_style: self.panels.transcript_progress,
                 color_scopes: Some(self.panels.color_scopes),
                 left_column_width: Some(self.panels.left_column_width),
                 media_pool_fraction: Some(self.panels.media_pool_fraction),

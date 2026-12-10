@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use vv_media::audio_file::AudioFileFormat;
 use vv_media::proxy::ProxyQuality;
+use vv_session::transcript::Engine;
 
 use crate::i18n::Language;
+use crate::langpacks::{Langpacks, PARAKEET};
 use crate::properties_panel::preview_combo;
 use crate::settings::{Action, Keymap, Settings, Shortcut};
 
@@ -16,15 +18,17 @@ pub enum Section {
     Playback,
     Recording,
     Integrations,
+    Transcript,
     Shortcuts,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 6] = [
         Section::General,
         Section::Playback,
         Section::Recording,
         Section::Integrations,
+        Section::Transcript,
         Section::Shortcuts,
     ];
 
@@ -34,6 +38,7 @@ impl Section {
             Section::Playback => t!("settings.section_playback"),
             Section::Recording => t!("settings.section_recording"),
             Section::Integrations => t!("settings.section_integrations"),
+            Section::Transcript => t!("settings.section_transcript"),
             Section::Shortcuts => t!("settings.section_shortcuts"),
         }
     }
@@ -53,6 +58,8 @@ pub struct SettingsDialog {
     section: Section,
     capture: Option<Capture>,
     notice: Option<String>,
+    /// The language whose removal waits for a second click.
+    confirm_remove: Option<&'static str>,
     /// Asked once per opening: listing the devices is slow on some hosts.
     input_devices: Vec<String>,
     /// The formats this FFmpeg can write, asked once like the devices.
@@ -73,6 +80,7 @@ impl SettingsDialog {
             section,
             capture: None,
             notice: None,
+            confirm_remove: None,
             input_devices: vv_audio::recorder::input_device_names(),
             recording_formats: AudioFileFormat::available(),
         }
@@ -83,7 +91,12 @@ impl SettingsDialog {
         self.capture.is_some()
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, settings: &mut Settings) -> SettingsDialogResponse {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        langpacks: &mut Langpacks,
+    ) -> SettingsDialogResponse {
         let mut response = SettingsDialogResponse {
             open: true,
             changed: false,
@@ -124,6 +137,9 @@ impl SettingsDialog {
                         Section::Integrations => {
                             response.changed |= integrations_section(ui, settings, self.mcp_forced);
                         }
+                        Section::Transcript => {
+                            self.transcript_section(ui, langpacks);
+                        }
                         Section::Shortcuts => {
                             response.changed |= self.shortcuts_section(ui, &mut settings.keymap);
                         }
@@ -159,6 +175,190 @@ impl SettingsDialog {
             .into_owned()
         });
         true
+    }
+
+    fn transcript_section(&mut self, ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        ui.heading(t!("settings.section_transcript"));
+        ui.label(t!("settings.transcript_intro"));
+        ui.add_space(8.0);
+        if vv_session::transcript::parakeet_available() {
+            self.engine_choice(ui, langpacks);
+            if langpacks.engine() == Engine::Parakeet {
+                ui.label(egui::RichText::new(t!("settings.engine_languages_note")).weak());
+            }
+        }
+        let default = langpacks.default_language().map(|l| l.code);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("transcript_languages")
+                .num_columns(3)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for language in &vv_session::transcript::LANGUAGES {
+                        ui.label(language.name);
+                        if let Some((bytes, total)) = langpacks.progress(language) {
+                            ui.add(
+                                egui::ProgressBar::new(bytes as f32 / total.max(1) as f32)
+                                    .desired_width(160.0)
+                                    .text(t!(
+                                        "settings.transcript_downloading",
+                                        done = bytes >> 20,
+                                        total = total >> 20
+                                    )),
+                            );
+                            if ui.button(t!("settings.transcript_cancel")).clicked() {
+                                langpacks.cancel(language);
+                            }
+                        } else if langpacks.is_installed(language) {
+                            let is_default = default == Some(language.code);
+                            if ui
+                                .radio(is_default, t!("settings.transcript_default"))
+                                .on_hover_text(t!("settings.transcript_default_hint"))
+                                .clicked()
+                            {
+                                langpacks.set_default(language);
+                            }
+                            if self.confirm_remove == Some(language.code) {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(t!(
+                                                "settings.transcript_confirm_remove"
+                                            ))
+                                            .color(crate::theme::ERROR),
+                                        )
+                                        .clicked()
+                                        && langpacks.in_use != Some(language.code)
+                                    {
+                                        langpacks.remove(language);
+                                        self.confirm_remove = None;
+                                    }
+                                    if ui.button(t!("settings.transcript_cancel")).clicked() {
+                                        self.confirm_remove = None;
+                                    }
+                                });
+                            } else if ui
+                                .add_enabled(
+                                    langpacks.in_use != Some(language.code),
+                                    egui::Button::new(t!("settings.transcript_remove")),
+                                )
+                                .on_hover_text(t!("settings.transcript_remove_hint"))
+                                .on_disabled_hover_text(t!("settings.transcript_in_use"))
+                                .clicked()
+                            {
+                                self.confirm_remove = Some(language.code);
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new(t!(
+                                    "settings.transcript_size",
+                                    size = format!("{:.1}", language.size as f64 / 1e9)
+                                ))
+                                .weak(),
+                            );
+                            if ui.button(t!("settings.transcript_download")).clicked() {
+                                langpacks.download(ui.ctx(), language);
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+            if let Some(error) = &langpacks.error {
+                ui.add_space(8.0);
+                ui.colored_label(crate::theme::ERROR, error);
+            }
+        });
+    }
+
+    /// The engine choice; the Parakeet model's download state sits next
+    /// to its radio, like a language row.
+    fn engine_choice(&mut self, ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        ui.strong(t!("settings.engine"));
+        let engine = langpacks.engine();
+        ui.horizontal(|ui| {
+            if ui
+                .radio(engine == Engine::Parakeet, t!("settings.engine_parakeet"))
+                .on_hover_text(t!("settings.engine_parakeet_hint"))
+                .clicked()
+            {
+                langpacks.set_engine(Engine::Parakeet);
+                // Picking it with no model there yet starts the download.
+                if !vv_session::transcript::parakeet_installed() {
+                    langpacks.download_parakeet(ui.ctx());
+                }
+            }
+            if engine == Engine::Parakeet {
+                self.parakeet_state(ui, langpacks);
+            }
+        });
+        if ui
+            .radio(engine == Engine::Ctc, t!("settings.engine_ctc"))
+            .clicked()
+        {
+            langpacks.set_engine(Engine::Ctc);
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The Parakeet model's install state: size and Download, progress
+    /// and Cancel, or Remove behind a confirm and the `in_use` guard.
+    fn parakeet_state(&mut self, ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        if let Some((bytes, total)) = langpacks.parakeet_progress() {
+            ui.add(
+                egui::ProgressBar::new(bytes as f32 / total.max(1) as f32)
+                    .desired_width(160.0)
+                    .text(t!(
+                        "settings.transcript_downloading",
+                        done = bytes >> 20,
+                        total = total >> 20
+                    )),
+            );
+            if ui.button(t!("settings.transcript_cancel")).clicked() {
+                langpacks.cancel_parakeet();
+            }
+        } else if vv_session::transcript::parakeet_installed() {
+            if self.confirm_remove == Some(PARAKEET) {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new(t!("settings.transcript_confirm_remove"))
+                                .color(crate::theme::ERROR),
+                        )
+                        .clicked()
+                        && langpacks.in_use != Some(PARAKEET)
+                    {
+                        langpacks.remove_parakeet();
+                        self.confirm_remove = None;
+                    }
+                    if ui.button(t!("settings.transcript_cancel")).clicked() {
+                        self.confirm_remove = None;
+                    }
+                });
+            } else if ui
+                .add_enabled(
+                    langpacks.in_use != Some(PARAKEET),
+                    egui::Button::new(t!("settings.transcript_remove")),
+                )
+                .on_hover_text(t!("settings.transcript_remove_hint"))
+                .on_disabled_hover_text(t!("settings.engine_in_use"))
+                .clicked()
+            {
+                self.confirm_remove = Some(PARAKEET);
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(t!(
+                    "settings.transcript_size",
+                    size = format!(
+                        "{:.1}",
+                        vv_session::transcript::parakeet_size() as f64 / 1e9
+                    )
+                ))
+                .weak(),
+            );
+            if ui.button(t!("settings.transcript_download")).clicked() {
+                langpacks.download_parakeet(ui.ctx());
+            }
+        }
     }
 
     fn shortcuts_section(&mut self, ui: &mut egui::Ui, keymap: &mut Keymap) -> bool {
