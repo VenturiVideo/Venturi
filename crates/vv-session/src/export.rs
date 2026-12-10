@@ -430,7 +430,7 @@ pub fn export_timeline(
         p.encoder = Some(settings.video.codec);
     }
     let compositor = &compositor;
-    std::thread::scope(|scope| {
+    let export_result = std::thread::scope(|scope| {
         let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(AUDIO_AHEAD_CHUNKS);
         let audio_mix = has_audio_track.then(|| {
             let samples = audio_samples(timeline, range.clone());
@@ -533,7 +533,16 @@ pub fn export_timeline(
         };
         // A mix that failed stops the encoder too: its error is the cause.
         mixed.and(encoded)
-    })?;
+    });
+
+    if let Err(error) = export_result {
+        if settings.video.codec == vv_media::VideoCodec::Vulkan
+            && let Err(drain) = encoder.discard_video_tail()
+        {
+            eprintln!("vv-session: could not drain discarded Vulkan export: {drain}");
+        }
+        return Err(error);
+    }
 
     encoder.finish().map_err(ExportError::failed)?;
     finish();
