@@ -420,18 +420,23 @@ pub fn clip_ranges(clip: &Clip, timeline_fps: f64, spans: &[(f64, f64)]) -> Vec<
 /// The timeline ranges to remove, from the analyzed clips (their span and
 /// their ranges without speech). A pause counts where every clip covering it
 /// is without speech, and as a whole even across the cut between two clips;
-/// head and tail are kept only next to speech, never where the speech touches
-/// a clip edge: there they would keep the neighbouring clip's material.
+/// head and tail are kept only next to speech, never where all the speech
+/// there stops at its clip's edge: there they would keep the neighbouring
+/// clip's material.
 pub fn timeline_cuts(
     clips: &[(FrameRange, Vec<FrameRange>)],
     timeline_fps: f64,
     params: &SilenceParams,
 ) -> Vec<FrameRange> {
     let without_speech = union(clips.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
+    let clip_speech: Vec<(FrameRange, Vec<FrameRange>)> = clips
+        .iter()
+        .map(|&(span, ref ranges)| (span, subtract(&[span], &union(ranges.iter().copied()))))
+        .collect();
     let speech = union(
-        clips
+        clip_speech
             .iter()
-            .flat_map(|&(span, ref ranges)| subtract(&[span], &union(ranges.iter().copied()))),
+            .flat_map(|(_, speech)| speech.iter().copied()),
     );
     let frames = |secs: f64| (secs * timeline_fps - 1e-6).ceil().max(0.0) as FrameIdx;
     subtract(&without_speech, &speech)
@@ -440,15 +445,15 @@ pub fn timeline_cuts(
             (end - start) as f64 / timeline_fps + 1e-9 >= params.min_silence_secs
         })
         .filter_map(|(mut start, mut end)| {
-            let tail = speech
+            let tail = clip_speech
                 .iter()
-                .any(|&(_, e)| e == start && !clips.iter().any(|&(span, _)| span.1 == e));
+                .any(|(span, speech)| span.1 > start && speech.iter().any(|&(_, e)| e == start));
             if tail {
                 start = start.saturating_add(frames(params.tail_secs));
             }
-            let head = speech
+            let head = clip_speech
                 .iter()
-                .any(|&(s, _)| s == end && !clips.iter().any(|&(span, _)| span.0 == s));
+                .any(|(span, speech)| span.0 < end && speech.iter().any(|&(s, _)| s == end));
             if head {
                 end = end.saturating_sub(frames(params.head_secs));
             }

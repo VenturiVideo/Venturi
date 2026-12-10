@@ -190,6 +190,21 @@ fn speech_touching_a_clip_edge_keeps_no_tail_from_the_next_clip() {
     );
 }
 
+#[test]
+fn speech_going_on_across_another_clips_edge_keeps_its_tail_and_head() {
+    // The long clip talks up to frame 100 and from 300; the short ones,
+    // talking throughout, end and start there. At 50 fps, 0.1 s is 5 frames.
+    let clips = [
+        ((0, 400), vec![(100, 300)]),
+        ((0, 100), vec![]),
+        ((300, 400), vec![]),
+    ];
+    assert_eq!(
+        timeline_cuts(&clips, 50.0, &params(0.0, 0.1, 0.1)),
+        [(105, 295)]
+    );
+}
+
 /// One audio clip playing media seconds `source_offset / fps` to
 /// `(source_offset + len) / fps` at `fps`; its stream's speech is cached.
 fn clip_project(

@@ -137,7 +137,8 @@ pub fn plan_word_cuts(
     // removes it without entering the kept core, so the audio dip between
     // the two spoken items, when there is one, is the boundary — and the
     // kept item is protected from the dip, not from its transcript bounds.
-    // Without a dip the item is left uncut and answers as not removed.
+    // Without a dip, or with the cut up to it entering another kept core, the
+    // item is left uncut and answers as not removed.
     let mut bypassed: Vec<&TimelineWord> = Vec::new();
     let mut dips: Vec<(f64, f64)> = Vec::new();
     for d in &dropped {
@@ -152,13 +153,21 @@ pub fn plan_word_cuts(
         let Some(dip) = find_dip(clips, d.start.min(k.start), d.end.max(k.end)) else {
             continue;
         };
-        if middle(d) < middle(k) {
+        let before = middle(d) < middle(k);
+        let cut = if before { (d.start, dip) } else { (dip, d.end) };
+        // The item may overlap other kept items too, and the dip of this pair
+        // lie in one of their cores.
+        let mut others = holes.clone();
+        others.remove(ki);
+        if kept_protected_between(cut.0.round(), cut.1.round(), &others) {
+            continue;
+        }
+        if before {
             holes[ki].0 = holes[ki].0.max(dip);
-            dips.push((d.start, dip));
         } else {
             holes[ki].1 = holes[ki].1.min(dip);
-            dips.push((dip, d.end));
         }
+        dips.push(cut);
     }
     // The planned cuts, in fractional frames, each with the dropped items
     // it must contain whole. Pauses with nothing dropped in them are left

@@ -18,9 +18,12 @@ pub(crate) struct SilenceDialog {
     timeline_id: TimelineId,
     /// Audio clips with a media source.
     targets: Vec<(usize, ClipId)>,
-    /// Resolved when the dialog opens and when an analysis finishes, not per
-    /// frame: `transcript::cached` reads the disk.
+    /// Resolved when the dialog opens, when an analysis finishes and when
+    /// the panel's transcripts change, not per frame: `transcript::cached`
+    /// reads the disk.
     transcripts: HashMap<transcript::StreamKey, transcript::Cache>,
+    /// The panel's `streams_revision` `transcripts` was resolved at.
+    transcripts_revision: u64,
     analyzing: usize,
     /// Seconds of audio to analyze, and analyzed so far.
     total_secs: f64,
@@ -124,6 +127,7 @@ impl VenturiApp {
             timeline_id,
             targets,
             transcripts,
+            transcripts_revision: self.transcript_panel.streams_revision(),
             analyzing,
             total_secs,
             done_secs: 0.0,
@@ -174,17 +178,27 @@ impl VenturiApp {
                 }
             }
         }
-        if analyzed {
+        // A project replaced meanwhile may lack the timeline.
+        if self.timeline_id != Some(dialog.timeline_id)
+            || !self
+                .session
+                .project
+                .timelines
+                .contains_key(dialog.timeline_id)
+        {
+            self.close_silence_dialog();
+            return;
+        }
+        let dialog = self.silence_dialog.as_mut().unwrap();
+        let revision = self.transcript_panel.streams_revision();
+        if analyzed || revision != dialog.transcripts_revision {
             dialog.transcripts = dialog_transcripts(
                 &self.session.project,
                 &self.transcript_panel,
                 dialog.timeline_id,
                 &dialog.targets,
             );
-        }
-        if self.timeline_id != Some(dialog.timeline_id) {
-            self.close_silence_dialog();
-            return;
+            dialog.transcripts_revision = revision;
         }
         let dialog = self.silence_dialog.as_ref().unwrap();
         let cuts = self.silence_cuts(dialog);
@@ -320,3 +334,7 @@ impl VenturiApp {
         self.timeline_state.silence_preview.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "tests/silence_dialog.rs"]
+mod tests;

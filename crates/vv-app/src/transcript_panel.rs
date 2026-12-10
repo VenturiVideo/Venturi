@@ -166,6 +166,17 @@ impl TranscriptPanel {
         self.streams.get(key).cloned()
     }
 
+    /// What a finished transcription job does to the panel.
+    #[cfg(test)]
+    pub(crate) fn load_stream(&mut self, key: StreamKey, cache: Cache) {
+        self.streams.insert(key, cache);
+        self.streams_revision += 1;
+    }
+
+    pub(crate) fn streams_revision(&self) -> u64 {
+        self.streams_revision
+    }
+
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
         match &self.matches {
             Some((k, query, matches)) if *k == key && *query == self.search => Rc::clone(matches),
