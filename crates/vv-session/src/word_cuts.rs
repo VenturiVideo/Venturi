@@ -57,6 +57,9 @@ pub struct ClipAudio<'a> {
     pub levels_db: &'a [f32],
     /// Speech probability of the same windows; empty when unknown.
     pub speech_probs: &'a [f32],
+    /// Zero-crossing rate of the same windows, for `breaths`; empty when
+    /// unknown.
+    pub crossing_rates: &'a [f32],
 }
 
 /// What `plan_word_cuts` planned: the ranges to remove, the dropped items'
@@ -388,9 +391,20 @@ impl AudioMap {
     fn new(clips: &[ClipAudio]) -> Self {
         let mut map = Self::default();
         for clip in clips {
-            let Some((windows, threshold)) = quiet_threshold(clip) else {
+            let Some((windows, threshold, speech_level)) = quiet_threshold(clip) else {
                 continue;
             };
+            let loud: Vec<bool> = windows
+                .clone()
+                .map(|w| smoothed_level(clip.levels_db, w) > threshold)
+                .collect();
+            let breaths = crate::breaths::breaths(
+                windows.clone(),
+                &loud,
+                clip.levels_db,
+                clip.crossing_rates,
+                speech_level,
+            );
             let (span_start, span_end) = (clip.span.0 as f64, clip.span.1 as f64);
             map.spans.push((span_start, span_end));
             map.rates.push(clip.frames_per_media_sec);
@@ -412,8 +426,10 @@ impl AudioMap {
                     .speech_probs
                     .get(window..(window + lag + 1).min(clip.speech_probs.len()))
                     .unwrap_or(&[]);
-                let quiet = smoothed_level(clip.levels_db, window) <= threshold
-                    && (probs.is_empty() || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB));
+                let quiet = (smoothed_level(clip.levels_db, window) <= threshold
+                    && (probs.is_empty()
+                        || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB)))
+                    || breaths.iter().any(|breath| breath.contains(&window));
                 if quiet {
                     map.quiet.push((from, to));
                 } else {
@@ -466,9 +482,9 @@ impl AudioMap {
     }
 }
 
-/// The windows a clip plays and the level at or under which they are
-/// quiet; `None` without levels.
-fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
+/// The windows a clip plays, the level at or under which they are quiet,
+/// and the clip's speech level; `None` without levels.
+fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32, f32)> {
     let to_window = |frame: FrameIdx| media_secs(clip, frame as f64) / WINDOW_SECS;
     let first = to_window(clip.span.0).floor().max(0.0) as usize;
     let end = (to_window(clip.span.1).ceil().max(0.0) as usize).min(clip.levels_db.len());
@@ -500,7 +516,7 @@ fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
     } else {
         f32::NEG_INFINITY
     };
-    Some((first..end, threshold))
+    Some((first..end, threshold, speech_level))
 }
 
 /// The median of the window and its neighbours: room tone has one-window
