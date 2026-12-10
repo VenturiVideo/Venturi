@@ -23,6 +23,17 @@ pub enum VideoCodec {
 impl VideoCodec {
     pub const ALL: [Self; 4] = [Self::X264, Self::Nvenc, Self::VideoToolbox, Self::Vulkan];
 
+    /// The GPU encoders to default to, the first available one: Vulkan
+    /// ahead of NVENC, since it encodes what a Vulkan decoder left on the
+    /// GPU without a copy and without the NVENC lock (#133).
+    pub fn preferred() -> &'static [Self] {
+        if cfg!(target_os = "macos") {
+            &[]
+        } else {
+            &[Self::Vulkan, Self::Nvenc]
+        }
+    }
+
     /// The encoders that can exist on this platform.
     pub fn choices() -> &'static [Self] {
         if cfg!(target_os = "macos") {
@@ -298,12 +309,27 @@ impl Encoder {
         video: &VideoSettings,
         audio: Option<(u32, u16, &AudioSettings)>,
     ) -> Result<Self, crate::MediaError> {
+        Self::new_on(path, width, height, fps, video, audio, None)
+    }
+
+    /// Like `new`; a Vulkan encoder runs on `vulkan` instead of opening a
+    /// device of its own, where that device can encode.
+    pub fn new_on(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: vv_core::Rational,
+        video: &VideoSettings,
+        audio: Option<(u32, u16, &AudioSettings)>,
+        vulkan: Option<&crate::hw::SharedVulkanDevice>,
+    ) -> Result<Self, crate::MediaError> {
         crate::probe::ensure_init();
 
         let mut octx = format::output(path)?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
-        let (video_encoder, nv12) = open_video_encoder(video, width, height, fps, global_header)?;
+        let (video_encoder, nv12) =
+            open_video_encoder(video, width, height, fps, global_header, vulkan)?;
         let video_time_base = video_encoder.time_base();
         let mut video_ost = octx.add_stream(video_encoder.codec())?;
         let video_stream_index = video_ost.index();
@@ -562,6 +588,7 @@ fn open_video_encoder(
     height: u32,
     fps: vv_core::Rational,
     global_header: bool,
+    vulkan: Option<&crate::hw::SharedVulkanDevice>,
 ) -> Result<(encoder::Video, Option<ffmpeg::frame::Video>), crate::MediaError> {
     let name = settings.codec.ffmpeg_name();
     let codec = encoder::find_by_name(name)
@@ -608,7 +635,7 @@ fn open_video_encoder(
         }
         VideoCodec::Vulkan => {
             // SAFETY: a context not opened yet.
-            unsafe { attach_vulkan_frames(ctx.as_mut_ptr())? };
+            unsafe { attach_vulkan_frames(ctx.as_mut_ptr(), vulkan)? };
             opts.set("rc_mode", "cqp");
             opts.set("qp", &quality);
             nv12 = Some(ffmpeg::frame::Video::new(Pixel::NV12, width, height));
@@ -618,12 +645,14 @@ fn open_video_encoder(
     Ok((ctx.open_with(opts)?, nv12))
 }
 
-/// Gives `ctx` a pool of NV12 frames on the first Vulkan device.
+/// Gives `ctx` a pool of NV12 frames on `shared` if it can encode, else on
+/// the first Vulkan device.
 ///
 /// # Safety
 /// `ctx` must be a valid encoder context not opened yet, with its size set.
 unsafe fn attach_vulkan_frames(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
+    shared: Option<&crate::hw::SharedVulkanDevice>,
 ) -> Result<(), crate::MediaError> {
     use ffmpeg::ffi;
     let check = |ret: i32| {
@@ -634,14 +663,20 @@ unsafe fn attach_vulkan_frames(
         }
     };
     unsafe {
-        let mut device = std::ptr::null_mut();
-        check(ffi::av_hwdevice_ctx_create(
-            &mut device,
-            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            0,
-        ))?;
+        let mut device = match shared.and_then(|s| s.h264_encode_ref()) {
+            Some(device) => device,
+            None => {
+                let mut device = std::ptr::null_mut();
+                check(ffi::av_hwdevice_ctx_create(
+                    &mut device,
+                    ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                ))?;
+                device
+            }
+        };
         let mut frames = ffi::av_hwframe_ctx_alloc(device);
         // The frames context holds its own reference to the device.
         ffi::av_buffer_unref(&mut device);

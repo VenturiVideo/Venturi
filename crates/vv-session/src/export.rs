@@ -70,12 +70,16 @@ impl ExportSettings {
     }
 
     /// Like `new`, but with the fastest encoders available on this
-    /// machine (NVENC, FDK). `new` stays deterministic for the tests.
-    /// Blocks on the NVENC check, up to a second the first time.
+    /// machine (`VideoCodec::preferred`, FDK). `new` stays deterministic
+    /// for the tests. Blocks on the encoders' checks, up to a second each
+    /// the first time.
     pub fn preferred(output_path: PathBuf) -> Self {
         let mut settings = Self::with_preferred_audio(output_path);
-        if vv_media::VideoCodec::Nvenc.is_available() {
-            settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::Nvenc);
+        let available = vv_media::VideoCodec::preferred()
+            .iter()
+            .find(|codec| codec.is_available());
+        if let Some(&codec) = available {
+            settings.video = vv_media::VideoSettings::for_codec(codec);
         }
         settings
     }
@@ -632,7 +636,15 @@ pub fn export_timeline(
                     vv_render::Compositor::new_headless_with_precision(project.precision);
                 (compositor, None, settings.hw_decode.clone())
             },
-            |(compositor, importer, hw)| (compositor, Some(importer), hw),
+            |(compositor, mut importer, hw)| {
+                // NVENC (driver 580) corrupts composed frames like a Vulkan
+                // encoder on its own device (#133), and has no device to
+                // share: decode and composition take turns instead.
+                if settings.video.codec == vv_media::VideoCodec::Nvenc {
+                    importer.decode_exclusion = Some(Default::default());
+                }
+                (compositor, Some(importer), hw)
+            },
         );
     let texture_limit = compositor.device().limits().max_texture_dimension_2d;
     if !settings.valid_render_size(timeline.resolution, texture_limit) {
@@ -640,13 +652,21 @@ pub fn export_timeline(
             "output or intermediate dimensions exceed the GPU's {texture_limit}-pixel texture limit"
         )));
     }
-    let mut encoder = vv_media::Encoder::new(
+    // On NVIDIA (driver 580), a Vulkan encoder on a VkDevice of its own
+    // sporadically corrupts the frames composed from zero-copy decodes
+    // (#133): it shares the compositor's.
+    let shared_vulkan = hw.iter().find_map(|d| match d {
+        vv_media::HwDevice::VulkanShared(shared) => Some(shared),
+        _ => None,
+    });
+    let mut encoder = vv_media::Encoder::new_on(
         &settings.output_path,
         out_w,
         out_h,
         timeline.fps,
         &settings.video,
         audio_settings.map(|a| (PROJECT_SAMPLE_RATE, PROJECT_CHANNELS, a)),
+        shared_vulkan,
     )
     .map_err(ExportError::failed)?;
 

@@ -22,8 +22,6 @@ const VIDEO_EXTENSIONS: [&CStr; 8] = [
 
 static PRIORITY: [f32; 1] = [1.0];
 
-const NVIDIA_VENDOR_ID: u32 = 0x10de;
-
 /// The device, and what FFmpeg needs to use it too.
 pub struct VideoDevice {
     pub instance: wgpu::Instance,
@@ -378,13 +376,8 @@ pub struct ExternalImage<'a> {
 /// `VideoDevice`.
 pub struct FrameImporter {
     pub queue_locks: Arc<QueueLocks>,
-    /// NVIDIA only: held around the decoder calls (FFmpeg's decode
-    /// submits) and around each composition. Workaround: on NVIDIA (driver
-    /// 580) composing while NVDEC decodes sporadically corrupts frames
-    /// (512x512 tiles of stale data), with correct imported planes and no
-    /// sync-validation hazard. Costs the decode/compose overlap (x264 export
-    /// -10%). To drop it, re-check without it: long zero-copy exports
-    /// compared frame by frame to the download (#133).
+    /// When set, held around the decoder calls (FFmpeg's decode submits)
+    /// and around each composition, which then never overlap.
     pub decode_exclusion: Option<Arc<Mutex<()>>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -515,8 +508,7 @@ impl FrameImporter {
                 wgpu_family: family,
                 others: Default::default(),
             }),
-            decode_exclusion: (video.adapter.get_info().vendor == NVIDIA_VENDOR_ID)
-                .then(Default::default),
+            decode_exclusion: None,
             device: video.device.clone(),
             queue: video.queue.clone(),
             raw: hal_device.raw_device().clone(),
