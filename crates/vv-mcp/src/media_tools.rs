@@ -788,6 +788,7 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
                     media_at_start,
                     frames_per_media_sec,
                     levels_db: &speech_map[&key].levels_db,
+                    speech_probs: &speech_map[&key].probabilities,
                 }
             },
         )

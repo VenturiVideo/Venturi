@@ -1,7 +1,7 @@
 //! Where the cuts go when the agent chose what to drop by words: each cut
-//! edge at the quietest point of the audio near the boundary, and the
-//! pauses between kept items shortened in the same pass. Pure planning —
-//! items and levels in, cut ranges out, no media decoded.
+//! edge at quiet audio near the boundary, and the pauses between kept items
+//! shortened in the same pass, measured on the audio where there is any.
+//! Pure planning — items and levels in, cut ranges out, no media decoded.
 
 use std::ops::Range;
 
@@ -23,8 +23,29 @@ const MIN_PAUSE_CUT_SECS: f64 = 0.15;
 /// A window this many dB below the loudest window on each side is the dip
 /// between two spoken items.
 const DIP_DROP_DB: f32 = 6.0;
+/// A clip's noise floor is this percentile of its levels.
+const NOISE_FLOOR_PERCENTILE: f64 = 0.1;
+/// Room tone wobbles a few dB over its floor; a breath is louder.
+const QUIET_MARGIN_DB: f32 = 8.0;
+/// A clip has quiet only when its speech is this far over its floor: in a
+/// clip with almost no silence the floor percentile is speech. A gate, not
+/// a cap per window: real room tone sits only ~20 dB under the speech.
+const MIN_SPEECH_OVER_FLOOR_DB: f32 = 12.0;
+/// Where Remove Silences ends speech (its 0.5 threshold minus hysteresis):
+/// a whisper near the floor is not quiet.
+const QUIET_MAX_SPEECH_PROB: f32 = 0.35;
+/// Silero's probability stays high this long after speech ends: a window
+/// counts as without speech when any window this close after it is.
+const VAD_LAG_SECS: f64 = 0.3;
+/// Windows at least this probable are speech, for the clip's speech level.
+const SPEECH_PROB: f32 = 0.5;
+/// The speech level without speech probabilities: the loud end of the clip.
+const SPEECH_LEVEL_PERCENTILE: f64 = 0.9;
+/// A removed item's cut edge moves to quiet audio within this many seconds:
+/// about the error of the transcript's word bounds.
+const QUIET_EDGE_SECS: f64 = 0.25;
 
-/// One clip's audio level over its timeline span: `levels_db[i]` is the RMS
+/// One clip's audio over its timeline span: `levels_db[i]` is the RMS
 /// (dBFS) of the media seconds `i * WINDOW_SECS` to `(i + 1) * WINDOW_SECS`.
 pub struct ClipAudio<'a> {
     /// `[start, end)` timeline frames the clip plays.
@@ -34,6 +55,8 @@ pub struct ClipAudio<'a> {
     /// Timeline frames per media second (the timeline fps over the speed).
     pub frames_per_media_sec: f64,
     pub levels_db: &'a [f32],
+    /// Speech probability of the same windows; empty when unknown.
+    pub speech_probs: &'a [f32],
 }
 
 /// What `plan_word_cuts` planned: the ranges to remove, the dropped items'
@@ -69,8 +92,10 @@ pub fn remove_covers_all(items: &[TimelineWord], remove: &[[i64; 2]]) -> bool {
 /// shorten pauses between kept items that exceed `max_pause_secs` to it.
 /// `items` are in timeline order, as `transcript::track_words` returns them;
 /// `length` is the timeline's length in frames; `clips` gives the audio
-/// level around each cut edge. Items the cuts leave playing come back in
-/// `CutPlan::not_removed` instead of `dropped`.
+/// around each cut edge. Where a clip has levels, a pause is its quiet
+/// audio, not the gap between transcript bounds; elsewhere the gap.
+/// Items the cuts leave playing come back in `CutPlan::not_removed` instead
+/// of `dropped`.
 pub fn plan_word_cuts(
     items: &[TimelineWord],
     remove: &[[i64; 2]],
@@ -103,14 +128,18 @@ pub fn plan_word_cuts(
         };
     }
     let margin = WORD_MARGIN_SECS * fps;
-    let mut holes: Vec<(f64, f64)> = kept.iter().map(|k| protected_span(k, margin)).collect();
+    let audio = AudioMap::new(clips);
+    let mut holes: Vec<(f64, f64)> = kept
+        .iter()
+        .map(|k| audible_core(k, margin, &audio))
+        .collect();
     // A dropped item whose protected span overlaps a kept one's: no cut
     // removes it without entering the kept core, so the audio dip between
     // the two spoken items, when there is one, is the boundary — and the
     // kept item is protected from the dip, not from its transcript bounds.
     // Without a dip the item is left uncut and answers as not removed.
     let mut bypassed: Vec<&TimelineWord> = Vec::new();
-    let mut dips: Vec<(&TimelineWord, f64, bool)> = Vec::new();
+    let mut dips: Vec<(f64, f64)> = Vec::new();
     for d in &dropped {
         let Some(ki) = kept
             .iter()
@@ -123,16 +152,17 @@ pub fn plan_word_cuts(
         let Some(dip) = find_dip(clips, d.start.min(k.start), d.end.max(k.end)) else {
             continue;
         };
-        let dropped_before = middle(d) < middle(k);
-        if dropped_before {
+        if middle(d) < middle(k) {
             holes[ki].0 = holes[ki].0.max(dip);
+            dips.push((d.start, dip));
         } else {
             holes[ki].1 = holes[ki].1.min(dip);
+            dips.push((dip, d.end));
         }
-        dips.push((d, dip, dropped_before));
     }
     // The planned cuts, in fractional frames, each with the dropped items
-    // it must contain whole.
+    // it must contain whole. Pauses with nothing dropped in them are left
+    // to `trim_pauses` where there is audio.
     let mut planned: Vec<(f64, f64, Vec<&TimelineWord>)> = Vec::new();
     let mut last_end: Option<f64> = None;
     for item in &kept {
@@ -149,7 +179,7 @@ pub fn plan_word_cuts(
                 let stop = (item.start - half)
                     .max(before.iter().map(|d| d.end).fold(f64::MIN, f64::max))
                     .min(item.start);
-                if stop > 0.0 {
+                if stop > 0.0 && (!before.is_empty() || !audio.covers(item.start / 2.0)) {
                     planned.push((0.0, stop, before));
                 }
             }
@@ -159,6 +189,10 @@ pub fn plan_word_cuts(
                     .filter(|d| (end..item.start).contains(&middle(d)) && !bypassed.contains(d))
                     .copied()
                     .collect();
+                if between.is_empty() && audio.covers((end + item.start) / 2.0) {
+                    last_end = Some(item.end);
+                    continue;
+                }
                 let (start, stop) = gap_cut(end, item.start, &between, half, max_pause, min_cut);
                 if start < stop {
                     planned.push((start, stop, between));
@@ -175,13 +209,15 @@ pub fn plan_word_cuts(
             .collect();
         let first = after.iter().map(|d| d.start).fold(f64::MAX, f64::min);
         let start = (end + half).min(first).max(end);
-        if start < length as f64 {
+        if start < length as f64
+            && (!after.is_empty() || !audio.covers((end + length as f64) / 2.0))
+        {
             planned.push((start, length as f64, after));
         }
     }
-    let mut cuts = Vec::new();
+    let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
     for (planned_start, planned_end, dropped_in) in planned {
-        // The dropped items bound each edge: refinement may shave at most
+        // The dropped items bound each edge: placement may shave at most
         // their outer margins, never move into the words themselves.
         let start_bound = dropped_in
             .iter()
@@ -192,12 +228,13 @@ pub fn plan_word_cuts(
             .map(|d| d.end - margin)
             .fold(f64::NEG_INFINITY, f64::max);
         // The timeline's own edges are the boundaries themselves: nothing
-        // to refine around them.
+        // to place around them.
         let start = if planned_start > 0.0 {
-            refine_edge(
+            place_edge(
                 planned_start,
                 f64::NEG_INFINITY..start_bound,
                 &holes,
+                &audio,
                 clips,
                 fps,
             )
@@ -205,21 +242,45 @@ pub fn plan_word_cuts(
             planned_start
         };
         let end = if planned_end < length as f64 {
-            refine_edge(planned_end, end_bound..f64::INFINITY, &holes, clips, fps)
+            place_edge(
+                planned_end,
+                end_bound..f64::INFINITY,
+                &holes,
+                &audio,
+                clips,
+                fps,
+            )
         } else {
             planned_end
         };
-        // If refinement inverted them, keep the planned edges.
+        // If placement inverted them, keep the planned edges.
         let (start, end) = if start < end {
             (start, end)
         } else {
             (planned_start, planned_end)
         };
+        placed.push((planned_start, planned_end, start, end));
+    }
+    let removals: Vec<(f64, f64)> = placed
+        .iter()
+        .map(|&(_, _, start, end)| (start, end))
+        .chain(dips.iter().copied())
+        .collect();
+    let pauses = trim_pauses(&audio, &holes, &removals, half, min_cut, length as f64);
+    // Snapping and merging never cross a kept core, nor sound outside the
+    // dropped items: a pause trim must not take a breath or a word's tail.
+    let dropped_spans: Vec<(f64, f64)> = dropped.iter().map(|d| (d.start, d.end)).collect();
+    let mut guards = holes.clone();
+    for &(start, end) in &audio.sound {
+        guards.extend(subtract(start, end, &dropped_spans));
+    }
+    let mut cuts = Vec::new();
+    for (planned_start, planned_end, start, end) in placed {
         let (start, end) = (
-            snap(start.round() as FrameIdx, &holes, fps, clips),
-            snap(end.round() as FrameIdx, &holes, fps, clips),
+            snap(start.round() as FrameIdx, &guards, fps, clips),
+            snap(end.round() as FrameIdx, &guards, fps, clips),
         );
-        // Refinement and snapping keep the edges out of the kept words'
+        // Placement and snapping keep the edges out of the kept words'
         // protected spans; if they ever still overlap one, the planned edges
         // do not.
         let (start, end) = if kept_protected_between(start as f64, end as f64, &holes) {
@@ -234,19 +295,27 @@ pub fn plan_word_cuts(
             cuts.push((start, end));
         }
     }
+    for (start, end) in pauses {
+        let rounded = (start.round() as FrameIdx, end.round() as FrameIdx);
+        let snapped = (
+            snap(rounded.0, &guards, fps, clips),
+            snap(rounded.1, &guards, fps, clips),
+        );
+        if let Some(&(start, end)) = [snapped, rounded]
+            .iter()
+            .find(|&&(s, e)| s < e && !kept_protected_between(s as f64, e as f64, &holes))
+        {
+            cuts.push((start, end));
+        }
+    }
     // The overlapping pairs: the dropped side cut up to the dip, exact —
-    // no refinement, the bounds around it are the ones that lie.
-    for &(d, dip, dropped_before) in &dips {
-        let (start, end) = if dropped_before {
-            (d.start, dip)
-        } else {
-            (dip, d.end)
-        };
+    // no placement, the bounds around it are the ones that lie.
+    for &(start, end) in &dips {
         if start < end {
             cuts.push((start.round() as FrameIdx, end.round() as FrameIdx));
         }
     }
-    merge(&mut cuts, &holes, fps);
+    merge(&mut cuts, &guards, fps);
     let mut dropped_text = Vec::new();
     let mut not_removed = Vec::new();
     for item in &dropped {
@@ -261,6 +330,282 @@ pub fn plan_word_cuts(
         dropped: dropped_text,
         not_removed,
     }
+}
+
+/// Which audio of the clips with levels is quiet and which sounds, in
+/// timeline frames, each list sorted and merged.
+#[derive(Default)]
+struct AudioMap {
+    quiet: Vec<(f64, f64)>,
+    sound: Vec<(f64, f64)>,
+    /// The spans of the clips with levels.
+    spans: Vec<(f64, f64)>,
+}
+
+impl AudioMap {
+    fn new(clips: &[ClipAudio]) -> Self {
+        let mut map = Self::default();
+        for clip in clips {
+            let Some((windows, threshold)) = quiet_threshold(clip) else {
+                continue;
+            };
+            let (span_start, span_end) = (clip.span.0 as f64, clip.span.1 as f64);
+            map.spans.push((span_start, span_end));
+            let lag = (VAD_LAG_SECS / WINDOW_SECS).round() as usize;
+            for window in windows {
+                let from = timeline_frame(clip, window as f64 * WINDOW_SECS).max(span_start);
+                let mut to = timeline_frame(clip, (window + 1) as f64 * WINDOW_SECS).min(span_end);
+                // The stream's last partial window has no level: without
+                // this a pause running into the next clip is split there.
+                if window + 1 == clip.levels_db.len()
+                    && span_end - to < 2.0 * WINDOW_SECS * clip.frames_per_media_sec
+                {
+                    to = span_end;
+                }
+                if from >= to {
+                    continue;
+                }
+                let probs = clip
+                    .speech_probs
+                    .get(window..(window + lag + 1).min(clip.speech_probs.len()))
+                    .unwrap_or(&[]);
+                let quiet = smoothed_level(clip.levels_db, window) <= threshold
+                    && (probs.is_empty() || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB));
+                if quiet {
+                    map.quiet.push((from, to));
+                } else {
+                    map.sound.push((from, to));
+                }
+            }
+        }
+        join(&mut map.quiet);
+        join(&mut map.sound);
+        map
+    }
+
+    fn covers(&self, frame: f64) -> bool {
+        self.spans
+            .iter()
+            .any(|&(start, end)| start <= frame && frame < end)
+    }
+
+    fn quiet_within(&self, from: f64, to: f64) -> &[(f64, f64)] {
+        let first = self.quiet.partition_point(|&(_, end)| end <= from);
+        let last = self.quiet.partition_point(|&(start, _)| start < to);
+        &self.quiet[first..last.max(first)]
+    }
+}
+
+/// The windows a clip plays and the level at or under which they are
+/// quiet; `None` without levels.
+fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
+    let to_window = |frame: FrameIdx| media_secs(clip, frame as f64) / WINDOW_SECS;
+    let first = to_window(clip.span.0).floor().max(0.0) as usize;
+    let end = (to_window(clip.span.1).ceil().max(0.0) as usize).min(clip.levels_db.len());
+    if first >= end {
+        return None;
+    }
+    let levels = &clip.levels_db[first..end];
+    let mut sorted = levels.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let floor = percentile(&sorted, NOISE_FLOOR_PERCENTILE);
+    let probs = clip
+        .speech_probs
+        .get(first..end.min(clip.speech_probs.len()))
+        .unwrap_or(&[]);
+    let mut speech: Vec<f32> = levels
+        .iter()
+        .zip(probs)
+        .filter(|&(_, &prob)| prob >= SPEECH_PROB)
+        .map(|(&level, _)| level)
+        .collect();
+    let speech_level = if speech.is_empty() {
+        percentile(&sorted, SPEECH_LEVEL_PERCENTILE)
+    } else {
+        speech.sort_by(f32::total_cmp);
+        percentile(&speech, 0.5)
+    };
+    let threshold = if speech_level - floor >= MIN_SPEECH_OVER_FLOOR_DB {
+        floor + QUIET_MARGIN_DB
+    } else {
+        f32::NEG_INFINITY
+    };
+    Some((first..end, threshold))
+}
+
+/// The median of the window and its neighbours: room tone has one-window
+/// spikes that would split a pause.
+fn smoothed_level(levels_db: &[f32], window: usize) -> f32 {
+    let mut near = [
+        levels_db[window.saturating_sub(1)],
+        levels_db[window],
+        levels_db[(window + 1).min(levels_db.len() - 1)],
+    ];
+    near.sort_by(f32::total_cmp);
+    near[1]
+}
+
+/// `sorted` must not be empty.
+fn percentile(sorted: &[f32], fraction: f64) -> f32 {
+    sorted[((sorted.len() - 1) as f64 * fraction).round() as usize]
+}
+
+fn media_secs(clip: &ClipAudio, frame: f64) -> f64 {
+    clip.media_at_start + (frame - clip.span.0 as f64) / clip.frames_per_media_sec
+}
+
+fn timeline_frame(clip: &ClipAudio, media: f64) -> f64 {
+    clip.span.0 as f64 + (media - clip.media_at_start) * clip.frames_per_media_sec
+}
+
+/// Sorts the ranges and joins those overlapping or touching.
+fn join(ranges: &mut Vec<(f64, f64)>) {
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut joined: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        match joined.last_mut() {
+            Some((_, last_end)) if start <= *last_end + 1e-6 => *last_end = last_end.max(end),
+            _ => joined.push((start, end)),
+        }
+    }
+    *ranges = joined;
+}
+
+/// A kept item's protected span without the quiet audio at its ends: the
+/// transcript bounds often reach over silence, and only silence is given
+/// up. All of it when it is quiet in pieces — the transcript heard a word
+/// there; none when one quiet stretch holds all of it: the transcript
+/// misplaced the word next to its sound.
+fn audible_core(item: &TimelineWord, margin: f64, audio: &AudioMap) -> (f64, f64) {
+    let span = protected_span(item, margin);
+    let quiet = audio.quiet_within(span.0, span.1);
+    if let [(start, end)] = *quiet
+        && start <= span.0
+        && span.1 <= end
+    {
+        return (middle(item), middle(item));
+    }
+    let audible = subtract(span.0, span.1, quiet);
+    match (audible.first(), audible.last()) {
+        (Some(&(start, _)), Some(&(_, end))) => (start, end),
+        _ => span,
+    }
+}
+
+/// The cuts shortening the pauses measured on the audio: every quiet
+/// stretch outside the kept cores, joined with the removals it touches,
+/// keeps half of `max_pause` next to the sound on each side (none at the
+/// timeline's ends). Only quiet audio is added to the removals.
+fn trim_pauses(
+    audio: &AudioMap,
+    holes: &[(f64, f64)],
+    removals: &[(f64, f64)],
+    half: f64,
+    min_cut: f64,
+    length: f64,
+) -> Vec<(f64, f64)> {
+    let mut pieces: Vec<(f64, f64, bool)> = audio
+        .quiet
+        .iter()
+        .flat_map(|&(start, end)| subtract(start, end, holes))
+        .map(|(start, end)| (start, end, false))
+        .collect();
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    pieces.extend(removals.iter().map(|&(start, end)| (start, end, true)));
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cuts = Vec::new();
+    let mut next = 0;
+    while next < pieces.len() {
+        let run_start = pieces[next].0;
+        let mut run_end = run_start;
+        let mut removed: Option<(f64, f64)> = None;
+        while let Some(&(start, end, removal)) = pieces.get(next) {
+            if start > run_end + 1e-6 {
+                break;
+            }
+            run_end = run_end.max(end);
+            if removal {
+                removed = Some(removed.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
+            }
+            next += 1;
+        }
+        let keep_start = if run_start <= 0.0 { 0.0 } else { half };
+        let keep_end = if run_end >= length { 0.0 } else { half };
+        let (from, to) = (run_start + keep_start, run_end - keep_end);
+        let cut = match removed {
+            None => (to - from >= min_cut).then_some((from, to)),
+            Some((first, last)) => Some((
+                if first - from >= min_cut { from } else { first },
+                if to - last >= min_cut { to } else { last },
+            )),
+        };
+        if let Some((start, end)) = cut.filter(|&(start, end)| start < end) {
+            cuts.push((start, end));
+        }
+    }
+    cuts
+}
+
+/// A removal's edge: the nearest quiet audio within `QUIET_EDGE_SECS`, else
+/// the quietest window near it (`refine_edge`).
+fn place_edge(
+    edge: f64,
+    allowed: Range<f64>,
+    holes: &[(f64, f64)],
+    audio: &AudioMap,
+    clips: &[ClipAudio],
+    fps: f64,
+) -> f64 {
+    quiet_edge(edge, allowed.clone(), holes, audio, fps)
+        .unwrap_or_else(|| refine_edge(edge, allowed, holes, clips, fps))
+}
+
+/// The quiet point nearest `edge` within `QUIET_EDGE_SECS`, inside
+/// `allowed`, crossing no kept core; at least half a window into the quiet
+/// so the cut misses the decay of the sound next to it.
+fn quiet_edge(
+    edge: f64,
+    allowed: Range<f64>,
+    holes: &[(f64, f64)],
+    audio: &AudioMap,
+    fps: f64,
+) -> Option<f64> {
+    let (lo, hi) = free_stretch(edge, holes)?;
+    let reach = QUIET_EDGE_SECS * fps;
+    let lo = lo.max(allowed.start).max(edge - reach);
+    let hi = hi.min(allowed.end).min(edge + reach);
+    let half_window = WINDOW_SECS * fps / 2.0;
+    audio
+        .quiet_within(lo, hi)
+        .iter()
+        .filter_map(|&(start, end)| {
+            let inset = half_window.min((end - start) / 2.0);
+            let (from, to) = ((start + inset).max(lo), (end - inset).min(hi));
+            (from <= to).then(|| edge.clamp(from, to))
+        })
+        .min_by(|a, b| (a - edge).abs().total_cmp(&(b - edge).abs()))
+}
+
+/// The stretch between the kept cores around `edge`: a cut spans from its
+/// edge across everything between, so moving past a core would put its
+/// word inside the cut. `None` when `edge` is inside a core.
+fn free_stretch(edge: f64, holes: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    for &(hole_start, hole_end) in holes.iter().filter(|&&(s, e)| s < e) {
+        if hole_start < edge && edge < hole_end {
+            return None;
+        }
+        if hole_end <= edge {
+            lo = lo.max(hole_end);
+        }
+        if hole_start >= edge {
+            hi = hi.min(hole_start);
+        }
+    }
+    Some((lo, hi))
 }
 
 /// True when a cut plays none of an item's middle and covers at least half
@@ -378,22 +723,10 @@ fn refine_edge(
     let search =
         (edge - SEARCH_SECS * fps).max(allowed.start)..(edge + SEARCH_SECS * fps).min(allowed.end);
     let holes: Vec<(f64, f64)> = kept_holes.iter().copied().filter(|&(s, e)| s < e).collect();
-    // The connected stretch of `allowed` containing `edge`: a cut spans from
-    // its edge across everything between, so moving past a hole would put
-    // the hole's word inside the cut.
-    let mut lo = allowed.start;
-    let mut hi = allowed.end;
-    for &(hole_start, hole_end) in &holes {
-        if hole_start < edge && edge < hole_end {
-            return edge;
-        }
-        if hole_end <= edge {
-            lo = lo.max(hole_end);
-        }
-        if hole_start >= edge {
-            hi = hi.min(hole_start);
-        }
-    }
+    let Some((lo, hi)) = free_stretch(edge, &holes) else {
+        return edge;
+    };
+    let (lo, hi) = (lo.max(allowed.start), hi.min(allowed.end));
     let mut best: Option<(f32, f64)> = None;
     for clip in clips {
         // Only the clip the edge is in: the search never crosses a clip edge.
@@ -439,7 +772,7 @@ fn refine_edge(
 }
 
 /// An edge within `MIN_PAUSE_CUT_SECS` of a clip edge snaps onto it, when
-/// no kept item's protected span lies between: a cut leaves no sliver clips.
+/// none of `holes` lies between: a cut leaves no sliver clips.
 fn snap(edge: FrameIdx, holes: &[(f64, f64)], fps: f64, clips: &[ClipAudio]) -> FrameIdx {
     let reach = MIN_PAUSE_CUT_SECS * fps;
     clips
@@ -469,7 +802,7 @@ fn protected_span(item: &TimelineWord, margin: f64) -> (f64, f64) {
     }
 }
 
-/// True when a kept item's protected span reaches into `(from, to)`.
+/// True when one of `holes` reaches into `(from, to)`.
 fn kept_protected_between(from: f64, to: f64, holes: &[(f64, f64)]) -> bool {
     from < to
         && holes
@@ -480,7 +813,10 @@ fn kept_protected_between(from: f64, to: f64, holes: &[(f64, f64)]) -> bool {
 /// `[from, to)` minus the holes, in order.
 fn subtract(from: f64, to: f64, holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut parts = vec![(from, to)];
-    for &(hole_start, hole_end) in holes {
+    for &(hole_start, hole_end) in holes
+        .iter()
+        .filter(|&&(start, end)| start < to && end > from)
+    {
         let mut out = Vec::new();
         for (start, end) in parts {
             if hole_end <= start || hole_start >= end {
@@ -500,8 +836,8 @@ fn subtract(from: f64, to: f64, holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
     parts
 }
 
-/// Overlapping, touching, or within `MIN_PAUSE_CUT_SECS` with no kept item's
-/// protected span between: one range.
+/// Overlapping, touching, or within `MIN_PAUSE_CUT_SECS` with none of
+/// `holes` between: one range.
 fn merge(cuts: &mut Vec<(FrameIdx, FrameIdx)>, holes: &[(f64, f64)], fps: f64) {
     cuts.sort();
     let mut merged: Vec<(FrameIdx, FrameIdx)> = Vec::with_capacity(cuts.len());

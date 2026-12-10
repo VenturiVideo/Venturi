@@ -103,6 +103,7 @@ fn a_restart_with_no_gap_is_cut_to_the_quietest_audio() {
         media_at_start: 0.0,
         frames_per_media_sec: FPS,
         levels_db: &loud,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[30, 40]], 0.4, FPS, 50, &clips);
     // The kept "ma" ends at 30 and its protected span at 27.5: the start
@@ -133,12 +134,14 @@ fn an_edge_near_a_clip_edge_snaps_to_it() {
             media_at_start: 0.0,
             frames_per_media_sec: FPS,
             levels_db: &quiet,
+            speech_probs: &[],
         },
         ClipAudio {
             span: (100, 200),
             media_at_start: 0.0,
             frames_per_media_sec: FPS,
             levels_db: &quiet,
+            speech_probs: &[],
         },
     ];
     // The gap [90, 104] keeps 3 frames on each side of the dropped item:
@@ -191,6 +194,7 @@ fn a_quieter_window_inside_a_dropped_word_does_not_pull_the_start_edge_into_it()
         media_at_start: 0.0,
         frames_per_media_sec: FPS,
         levels_db: &loud,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[34, 40]], 0.4, FPS, 50, &clips);
     assert_eq!(plan.cuts, [(31, 38)]);
@@ -222,6 +226,7 @@ fn a_quieter_window_inside_a_dropped_word_does_not_pull_the_end_edge_into_it() {
         media_at_start: 0.0,
         frames_per_media_sec: FPS,
         levels_db: &loud,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[30, 36]], 0.4, FPS, 50, &clips);
     assert_eq!(plan.cuts, [(27, 34)]);
@@ -276,12 +281,14 @@ fn a_second_pass_on_the_cleaned_timeline_cuts_nothing() {
             media_at_start: 0.0,
             frames_per_media_sec: FPS,
             levels_db: &quiet,
+            speech_probs: &[],
         },
         ClipAudio {
             span: (12, 33),
             media_at_start: 0.0,
             frames_per_media_sec: FPS,
             levels_db: &quiet,
+            speech_probs: &[],
         },
     ];
     // The 13-frame pause is over max_pause by 0.12 s: not cut again near
@@ -300,12 +307,14 @@ fn an_edge_five_frames_from_a_clip_edge_snaps_to_it() {
             media_at_start: 0.0,
             frames_per_media_sec: 50.0,
             levels_db: &quiet,
+            speech_probs: &[],
         },
         ClipAudio {
             span: (65, 100),
             media_at_start: 0.0,
             frames_per_media_sec: 50.0,
             levels_db: &quiet,
+            speech_probs: &[],
         },
     ];
     // At 50 fps the 30-frame gap shrinks to the planned cut [50, 60]; its
@@ -360,12 +369,14 @@ fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
             media_at_start: 0.0,
             frames_per_media_sec: 60.0,
             levels_db: &quiet,
+            speech_probs: &[],
         },
         ClipAudio {
             span: (40, 60),
             media_at_start: 0.0,
             frames_per_media_sec: 60.0,
             levels_db: &quiet,
+            speech_probs: &[],
         },
     ];
     // The gap [10, 34] is cut down to [12, 32]; its end edge sits 8 frames
@@ -389,6 +400,7 @@ fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
+        speech_probs: &[],
     }];
     // Window 17 (frames 32.64..34.56) minus the protected span (32, 34)
     // would centre the edge at 34.28, across the hole: the edge takes the
@@ -412,6 +424,7 @@ fn refine_edge_does_not_move_past_a_hole_starting_at_the_edge() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
+        speech_probs: &[],
     }];
     let edge = refine_edge(32.0, f64::NEG_INFINITY..f64::INFINITY, &holes, &clips, 60.0);
     assert!(
@@ -442,6 +455,7 @@ fn a_quiet_window_across_a_kept_words_middle_does_not_swallow_it() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[12, 30]], 0.4, 60.0, 60, &clips);
     assert_eq!(plan.cuts, [(7, 24)]);
@@ -463,6 +477,7 @@ fn an_overlapping_removal_before_a_kept_item_cuts_up_to_the_dip() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &loud,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
     assert_eq!(plan.dropped, ["A"]);
@@ -491,6 +506,7 @@ fn an_overlapping_removal_without_a_dip_is_reported_not_removed() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &flat,
+        speech_probs: &[],
     }];
     let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
     assert!(plan.dropped.is_empty());
@@ -515,6 +531,7 @@ fn an_overlapping_removal_after_a_kept_item_cuts_from_the_dip_on() {
         media_at_start: 0.0,
         frames_per_media_sec: 60.0,
         levels_db: &loud,
+        speech_probs: &[],
     }];
     // The range holds the second "A"'s middle (110) only.
     let plan = plan_word_cuts(&items, &[[107, 111]], 0.4, 60.0, 200, &clips);
@@ -530,4 +547,261 @@ fn an_overlapping_removal_after_a_kept_item_cuts_from_the_dip_on() {
             .any(|&(s, e)| (s as f64) < 105.0 && (e as f64) > 100.0),
         "the kept \"A\"'s stretch before the dip was cut"
     );
+}
+
+/// Levels and speech probabilities over `secs`: room tone (-60 dB,
+/// probability 0.02) except `regions`, each `(from_secs, to_secs, level,
+/// prob)`.
+fn audio(secs: f64, regions: &[(f64, f64, f32, f32)]) -> (Vec<f32>, Vec<f32>) {
+    let windows = (secs / WINDOW_SECS).ceil() as usize;
+    let mut levels_db = vec![-60.0; windows];
+    let mut speech_probs = vec![0.02; windows];
+    for &(from, to, level, prob) in regions {
+        let first = (from / WINDOW_SECS).round() as usize;
+        let last = ((to / WINDOW_SECS).round() as usize).min(windows);
+        for window in first..last {
+            levels_db[window] = level;
+            speech_probs[window] = prob;
+        }
+    }
+    (levels_db, speech_probs)
+}
+
+fn whole_clip<'a>(
+    length: FrameIdx,
+    levels_db: &'a [f32],
+    speech_probs: &'a [f32],
+) -> ClipAudio<'a> {
+    ClipAudio {
+        span: (0, length),
+        media_at_start: 0.0,
+        frames_per_media_sec: FPS,
+        levels_db,
+        speech_probs,
+    }
+}
+
+/// True when the window under `frame` is louder than room tone.
+fn sounds(levels_db: &[f32], frame: f64) -> bool {
+    levels_db
+        .get((frame / FPS / WINDOW_SECS).floor() as usize)
+        .is_some_and(|&level| level > -55.0)
+}
+
+/// No cut edge lies inside a kept word's transcript span with sound on both
+/// sides of it.
+fn assert_no_edge_through_sound(plan: &CutPlan, kept: &[TimelineWord], levels_db: &[f32]) {
+    for &(start, end) in &plan.cuts {
+        for edge in [start as f64, end as f64] {
+            for word in kept.iter().filter(|w| w.start < edge && edge < w.end) {
+                assert!(
+                    !(sounds(levels_db, edge - 0.5) && sounds(levels_db, edge + 0.5)),
+                    "edge {edge} cuts through \"{}\": {:?}",
+                    word.text,
+                    plan.cuts
+                );
+            }
+        }
+    }
+}
+
+fn assert_untouched(plan: &CutPlan, from: f64, to: f64, what: &str) {
+    assert!(
+        !plan
+            .cuts
+            .iter()
+            .any(|&(s, e)| (s as f64) < to && (e as f64) > from),
+        "{what} [{from}, {to}] was cut: {:?}",
+        plan.cuts
+    );
+}
+
+/// Parakeet ends "tfstate" early: its last syllable, loud but with a low
+/// speech probability, sounds 0.5 s past the transcript end. The pause after
+/// it is measured from the end of the sound, so the syllable stays.
+#[test]
+fn a_kept_words_tail_past_its_transcript_end_is_not_cut() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(50.0, 75.0, "tfstate"),
+        item(150.0, 175.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        7.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (2.0, 3.0, -20.0, 0.9),
+            (3.0, 3.5, -30.0, 0.2),
+            (6.0, 7.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(175, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 175, &clips);
+    // The tail sounds to window 109 (frame 87.2), "due" from 150.4: the
+    // pause between keeps 3.75 frames next to each, and so does the one
+    // after "uno" (quiet from 24.8 to 50.4). Planned on the transcript
+    // bounds, the second cut would start at 78.75, inside the tail.
+    assert_eq!(plan.cuts, [(29, 47), (91, 147)]);
+    assert_untouched(&plan, 75.0, 87.2, "the tail of \"tfstate\"");
+    assert_no_edge_through_sound(&plan, &items, &levels_db);
+}
+
+/// Parakeet stretches "uno" over 2 s of silence, leaving a 2-frame gap to
+/// "due": the silence is still a pause, shortened to `max_pause`, and the
+/// cut stays out of both words' sound.
+#[test]
+fn a_silence_under_nearly_touching_transcript_bounds_is_shortened() {
+    let items = [item(0.0, 100.0, "uno"), item(102.0, 200.0, "due")];
+    let (levels_db, speech_probs) = audio(8.0, &[(0.0, 2.1, -20.0, 0.9), (4.1, 8.0, -20.0, 0.9)]);
+    let clips = [whole_clip(200, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 200, &clips);
+    // Quiet from frame 52.8 to 102.4: 3.75 frames kept next to each sound.
+    assert_eq!(plan.cuts, [(57, 99)]);
+    assert_untouched(&plan, 0.0, 52.8, "\"uno\"'s sound");
+    assert_untouched(&plan, 102.4, 200.0, "\"due\"'s sound");
+    assert_no_edge_through_sound(&plan, &items, &levels_db);
+}
+
+/// A breath in the middle of a pause is louder than room tone without being
+/// speech: the pause is shortened on both sides of it, the breath stays.
+#[test]
+fn a_breath_in_a_pause_is_not_trimmed() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.6, 2.0, -40.0, 0.1),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    // Quiet over [24.8, 40] and [50.4, 75.2], the breath between.
+    assert_eq!(plan.cuts, [(29, 36), (54, 71)]);
+    assert_untouched(&plan, 40.0, 50.4, "the breath");
+    assert_no_edge_through_sound(&plan, &items, &levels_db);
+}
+
+/// A clip with no quiet window: no pause is measured on its audio, and the
+/// transcript gaps are not used instead.
+#[test]
+fn a_noisy_clip_gets_no_pause_cuts() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let windows = (4.0 / WINDOW_SECS).ceil() as usize;
+    let levels_db: Vec<f32> = (0..windows)
+        .map(|w| if w % 2 == 0 { -31.0 } else { -29.0 })
+        .collect();
+    let speech_probs = vec![0.1; windows];
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert!(plan.cuts.is_empty(), "{:?}", plan.cuts);
+}
+
+/// A removed word right after a kept word whose sound outlasts its
+/// transcript end: the cut starts in the quiet after that sound, not where
+/// the transcript bounds would put it.
+#[test]
+fn a_removal_edge_moves_to_the_quiet_after_a_kept_words_tail() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(37.5, 62.5, "brutto"),
+        item(67.5, 92.5, "tre"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.3, -20.0, 0.9),
+            (1.5, 2.5, -20.0, 0.9),
+            (2.7, 3.7, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[[37, 63]], 0.3, FPS, 100, &clips);
+    // Planned [28.75, 63.75], inside "uno"'s sound (to 32.8): the start edge
+    // moves half a window into the quiet after it, the end edge is quiet
+    // already.
+    assert_eq!(plan.cuts, [(33, 64)]);
+    assert_eq!(plan.dropped, ["brutto"]);
+    assert_untouched(&plan, 0.0, 32.8, "\"uno\"'s sound");
+    let kept = [item(0.0, 25.0, "uno"), item(67.5, 92.5, "tre")];
+    assert_no_edge_through_sound(&plan, &kept, &levels_db);
+}
+
+/// Real room tone, as measured on a recording that came out with most pauses
+/// untouched: it sits only ~20 dB under the speech, wobbles between -51 and
+/// -56 dB with one-window spikes, and Silero keeps the speech probability
+/// at 1 for a quarter second after the speech ends. All of it is one pause.
+#[test]
+fn a_pause_of_real_room_tone_is_shortened_whole() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let windows = (4.0 / WINDOW_SECS).ceil() as usize;
+    let first_speech_end = (1.0 / WINDOW_SECS).round() as usize;
+    let lag_end = (1.25 / WINDOW_SECS).round() as usize;
+    let second_speech = (3.0 / WINDOW_SECS).round() as usize;
+    let spike = (2.0 / WINDOW_SECS).round() as usize;
+    let mut levels_db = Vec::new();
+    let mut speech_probs = Vec::new();
+    for w in 0..windows {
+        let speech = w < first_speech_end || w >= second_speech;
+        levels_db.push(if speech {
+            -32.0
+        } else if w == spike {
+            -46.0
+        } else if w % 2 == 0 {
+            -51.0
+        } else {
+            -56.0
+        });
+        speech_probs.push(if speech || w < lag_end { 1.0 } else { 0.02 });
+    }
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    // Quiet from frame 24.8 to 75.2, 3.75 frames kept next to each sound.
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// Parakeet put a kept word where the audio is room tone: its sound is
+/// elsewhere, so the silence around it is shortened as one pause.
+#[test]
+fn a_kept_word_placed_wholly_in_silence_does_not_split_the_pause() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(45.0, 55.0, "E"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A clip's levels stop at the stream's last whole window, a fraction of a
+/// frame before the clip's end: the pause running on into the next clip is
+/// still one pause.
+#[test]
+fn a_pause_across_a_clip_edge_is_one_pause() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (mut first_levels, mut first_probs) = audio(2.0, &[(0.0, 1.0, -20.0, 0.9)]);
+    first_levels.pop();
+    first_probs.pop();
+    let (second_levels, second_probs) = audio(2.0, &[(1.0, 2.0, -20.0, 0.9)]);
+    let clips = [
+        ClipAudio {
+            span: (0, 50),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &first_levels,
+            speech_probs: &first_probs,
+        },
+        ClipAudio {
+            span: (50, 100),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &second_levels,
+            speech_probs: &second_probs,
+        },
+    ];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
 }
