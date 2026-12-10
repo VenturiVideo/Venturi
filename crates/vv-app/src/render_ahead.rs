@@ -609,10 +609,13 @@ fn worker_loop(
             }
         }
 
-        let shown = shown_sizes(&project, timeline_id, load_secs(&shared.viewer_scale));
-        if shown != sizes.shown {
-            for (media_id, _) in &project.media_pool {
-                if shown.get(&media_id) != sizes.shown.get(&media_id) {
+        let shown = DecodeSizes {
+            divisor: sizes.divisor,
+            shown: shown_sizes(&project, timeline_id, load_secs(&shared.viewer_scale)),
+        };
+        if shown.shown != sizes.shown {
+            for (media_id, item) in &project.media_pool {
+                if shown.max_size(media_id, item) != sizes.max_size(media_id, item) {
                     // The decoding cost was learned at the other size.
                     let mut pacing = pacing.borrow_mut();
                     pacing.fell_behind.retain(|(m, _)| *m != media_id);
@@ -623,7 +626,7 @@ fn worker_loop(
                     open_keys.remove(&media_id);
                 }
             }
-            sizes.shown = shown;
+            sizes.shown = shown.shown;
         }
 
         let from = shared.target.frame();
@@ -1665,19 +1668,19 @@ impl DecodeSizes {
     fn max_size(&self, media_id: MediaId, item: &vv_core::MediaItem) -> Option<(u32, u32)> {
         let native = (item.meta.width, item.meta.height);
         let (w, h) = self.shown.get(&media_id).copied().unwrap_or(native);
-        ((w, h) != native || self.divisor > 1).then(|| {
-            (
-                (w / self.divisor.max(1)).max(1),
-                (h / self.divisor.max(1)).max(1),
-            )
-        })
+        // Capped after dividing: a zoom asks for more than the native size.
+        let size = (
+            (w / self.divisor.max(1)).clamp(1, native.0.max(1)),
+            (h / self.divisor.max(1)).clamp(1, native.1.max(1)),
+        );
+        (size != native).then_some(size)
     }
 }
 
 /// The largest size each video of `timeline_id` shows at: fitted into the
 /// timeline, times the largest zoom of its clips and `viewer_scale` (at
-/// least 1), in steps of √2 so that small changes keep the cache, never
-/// above its own size. Inside a compound clip, at the resolution of its
+/// least 1), in steps of √2 so that small changes keep the cache; above its
+/// own size when zoomed in (`DecodeSizes` caps it). Inside a compound clip, at the resolution of its
 /// timeline: that is what it is composed at.
 pub fn shown_sizes(
     project: &Project,
@@ -1735,14 +1738,10 @@ fn shown_sizes_within(
         let fit = (tw / sw as f64).min(th / sh as f64);
         let factor = fit * max_zoom(&clip.effects.transform) * scale;
         let stepped = 2f64.powf((factor.log2() * 2.0).ceil() / 2.0);
-        let size = if stepped >= 1.0 {
-            (sw, sh)
-        } else {
-            (
-                ((sw as f64 * stepped).ceil() as u32).max(1),
-                ((sh as f64 * stepped).ceil() as u32).max(1),
-            )
-        };
+        let size = (
+            ((sw as f64 * stepped).ceil() as u32).max(1),
+            ((sh as f64 * stepped).ceil() as u32).max(1),
+        );
         let entry = sizes.entry(media_id).or_insert(size);
         *entry = (entry.0.max(size.0), entry.1.max(size.1));
     }

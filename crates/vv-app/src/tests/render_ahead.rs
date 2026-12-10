@@ -4772,7 +4772,7 @@ fn shown_sizes_fit_a_4k_media_into_a_720p_timeline_a_step_above() {
         "a viewer smaller than the timeline still decodes at its resolution"
     );
     assert_eq!(shown_sizes(&project, timeline, 2.0)[&media], (2716, 1528));
-    assert_eq!(shown_sizes(&project, timeline, 4.0)[&media], (3840, 2160));
+    assert_eq!(shown_sizes(&project, timeline, 4.0)[&media], (5431, 3055));
 }
 
 #[test]
@@ -4793,14 +4793,40 @@ fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
 }
 
 #[test]
-fn shown_sizes_never_grow_a_media_above_its_own_size() {
+fn decode_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
     let timeline = project.timelines.insert(timeline_at(
         (1920, 1080),
         vec![media_clip(1, media, 0, 100)],
     ));
-    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (640, 360));
+    let sizes = DecodeSizes {
+        divisor: 1,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(sizes.max_size(media, &project.media_pool[media]), None);
+}
+
+#[test]
+fn a_zoom_keeps_detail_under_a_preview_divisor() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut zoomed = media_clip(1, media, 0, 100);
+    zoomed.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let timeline = project
+        .timelines
+        .insert(timeline_at((3840, 2160), vec![zoomed]));
+    let sizes = DecodeSizes {
+        divisor: 4,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(
+        sizes.max_size(media, &project.media_pool[media]),
+        Some((1920, 1080))
+    );
 }
 
 #[test]
@@ -4840,4 +4866,135 @@ fn decode_sizes_divide_the_shown_size_and_leave_a_native_one_alone() {
         shown: HashMap::from([(media, (3840, 2160))]),
     };
     assert_eq!(native.max_size(media, &item), None);
+}
+
+/// 1x playback as the viewer does it, on a real file: each 60 Hz refresh
+/// sets the target, builds the layers and composes them. Prints the share
+/// of refreshes with the frame at the playhead and the UI-thread cost.
+/// `VV_BENCH_CLIP=<path> VV_BENCH_HW=off|nvdec|vulkan VV_BENCH_DIVISOR=n cargo test --release -p vv-app bench_playback -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual measurement, not a correctness assertion"]
+fn bench_playback() {
+    let Ok(path) = std::env::var("VV_BENCH_CLIP") else {
+        return;
+    };
+    let mode = std::env::var("VV_BENCH_HW").unwrap_or_else(|_| "auto".into());
+    crate::hw_decode::apply(crate::hw_decode::HwDecodeMode::from_id(&mode).unwrap());
+    let secs: f64 = std::env::var("VV_BENCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(15.0);
+    let path = std::path::PathBuf::from(path);
+    let meta = vv_media::probe(&path).unwrap();
+    let mut project = Project::default();
+    let media = project.media_pool.insert(MediaItem {
+        content_hash: vv_media::content_fingerprint(&path).unwrap(),
+        path,
+        meta: meta.clone(),
+        compound: None,
+        folder: None,
+    });
+    let mut timeline = timeline_with(vec![Track {
+        kind: TrackKind::Video,
+        clips: vec![media_clip(1, media, 0, meta.duration_frames)],
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }]);
+    timeline.fps = meta.fps;
+    timeline.resolution = (meta.width, meta.height);
+    let fps = meta.fps.as_f64();
+    let timeline_id = project.timelines.insert(timeline.clone());
+    let budget = crate::DEFAULT_CACHE_BUDGET_BYTES;
+    let frame_bytes = vv_media::yuv420_frame_bytes(meta.width, meta.height) as f64;
+    let affordable_secs = budget as f64 * 0.85 / (frame_bytes * fps);
+    let scale = (affordable_secs / (DEFAULT_LOOKAHEAD_SECS + DEFAULT_BEHIND_SECS)).min(1.0);
+    let mut render_ahead = RenderAhead::spawn(
+        project.clone(),
+        timeline_id,
+        budget,
+        None,
+        DEFAULT_LOOKAHEAD_SECS * scale,
+        DEFAULT_BEHIND_SECS * scale,
+    );
+    let compositor = vv_render::Compositor::new_headless();
+    let clip = timeline.tracks[0].clips[0].clone();
+    let divisor: u32 = std::env::var("VV_BENCH_DIVISOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let output = vv_render::OutputFrame::exact(meta.width, meta.height).reduced(divisor);
+    render_ahead.set_preview_divisor(divisor);
+
+    render_ahead.jump_to(0);
+    std::thread::sleep(Duration::from_secs(2));
+    let t0 = std::time::Instant::now();
+    let (mut shown, mut refreshes, mut miss_run, mut longest_miss) = (0, 0, 0, 0);
+    let (mut ui, mut layers_ms, mut render_ms) = (Vec::new(), 0.0, 0.0);
+    while t0.elapsed().as_secs_f64() < secs {
+        let tick = refreshes as f64 / fps;
+        if let Some(wait) = Duration::from_secs_f64(tick).checked_sub(t0.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let playhead = (t0.elapsed().as_secs_f64() * fps) as FrameIdx;
+        render_ahead.set_target(playhead);
+        let start = std::time::Instant::now();
+        let mut provider =
+            vv_session::frame_provider::GpuCompounds::new(&mut render_ahead, &compositor)
+                .with_preview_divisor(divisor);
+        let layers = vv_session::frame_provider::track_layers_at(
+            &project,
+            &timeline,
+            0,
+            &clip,
+            playhead,
+            timeline.resolution,
+            &mut provider,
+        )
+        .unwrap();
+        let hit = !layers.is_empty();
+        let layers = vv_session::frame_provider::stack_layers(
+            [(None, layers)],
+            &mut provider,
+            timeline.resolution,
+        );
+        let render: Vec<vv_render::Layer> = layers
+            .iter()
+            .map(vv_session::frame_provider::OwnedLayer::as_render)
+            .collect();
+        let built = std::time::Instant::now();
+        let texture = compositor.render_layers_to_texture(&render, output);
+        let rendered = std::time::Instant::now();
+        compositor.read_rgba_texture(&texture, 1, 1);
+        layers_ms += (built - start).as_secs_f64() * 1000.0;
+        render_ms += (rendered - built).as_secs_f64() * 1000.0;
+        ui.push(start.elapsed().as_secs_f64() * 1000.0);
+        refreshes += 1;
+        if hit {
+            shown += 1;
+            miss_run = 0;
+        } else {
+            if miss_run == 0 {
+                eprintln!("miss from refresh {refreshes} (playhead {playhead})");
+            }
+            miss_run += 1;
+            longest_miss = longest_miss.max(miss_run);
+        }
+    }
+    ui.sort_by(f64::total_cmp);
+    let late = ((t0.elapsed().as_secs_f64() * fps) as usize).saturating_sub(refreshes);
+    eprintln!(
+        "RESULT {mode} /{divisor} {}x{}@{fps:.0}: layers {:.1} ms, render call {:.1} ms, shown {shown}/{refreshes}, longest miss {longest_miss}, refreshes dropped {late}, UI ms mean {:.1} p50 {:.1} p95 {:.1} max {:.1}",
+        meta.width,
+        meta.height,
+        layers_ms / ui.len() as f64,
+        render_ms / ui.len() as f64,
+        ui.iter().sum::<f64>() / ui.len() as f64,
+        ui[ui.len() / 2],
+        ui[ui.len() * 95 / 100],
+        ui[ui.len() - 1],
+    );
 }

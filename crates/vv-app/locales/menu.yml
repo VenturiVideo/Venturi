@@ -185,8 +185,12 @@ menu.preview_resolution:
   it: "Risoluzione anteprima"
 
 menu.preview_resolution_hint:
-  en: "Composes the viewer at a fraction of the timeline's resolution: smoother playback on weak graphics cards. Export always uses the full resolution."
-  it: "Compone il viewer a una frazione della risoluzione della timeline: playback più fluido sulle schede grafiche deboli. L'export usa sempre la risoluzione piena."
+  en: "Composes the viewer at a fraction of the timeline's resolution: smoother playback on weak graphics cards. Auto follows the pixels the viewer shows. Export always uses the full resolution."
+  it: "Compone il viewer a una frazione della risoluzione della timeline: playback più fluido sulle schede grafiche deboli. Auto segue i pixel che il viewer mostra. L'export usa sempre la risoluzione piena."
+
+menu.preview_resolution_auto:
+  en: "Auto (viewer size)"
+  it: "Auto (dimensione del viewer)"
 
 menu.preview_resolution_full:
   en: "Full"

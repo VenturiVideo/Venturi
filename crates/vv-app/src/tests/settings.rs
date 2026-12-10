@@ -112,7 +112,7 @@ fn save_then_load_keeps_custom_shortcuts_and_defaults_for_the_rest() {
     );
     assert!(!loaded.proxy_enabled);
     assert_eq!(loaded.proxy_quality, ProxyQuality::default());
-    assert_eq!(loaded.preview_resolution, PreviewResolution::Full);
+    assert_eq!(loaded.preview_resolution, PreviewResolution::Auto);
     assert_eq!(
         loaded.cache_budget_bytes,
         Settings::default().cache_budget_bytes
@@ -556,4 +556,17 @@ fn the_scanned_state_is_written_as_before() {
         written(Some(Vec::new())),
         (serde_json::json!([]), serde_json::json!(true))
     );
+}
+
+#[test]
+fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
+    let auto = PreviewResolution::Auto;
+    assert_eq!(auto.divisor(1.0), 1);
+    assert_eq!(auto.divisor(2.0), 1, "zoomed in");
+    assert_eq!(auto.divisor(0.6), 1);
+    assert_eq!(auto.divisor(0.5), 2);
+    assert_eq!(auto.divisor(0.31), 3, "4K in a 1200-pixel viewer");
+    assert_eq!(auto.divisor(0.05), 4);
+    assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
+    assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }
