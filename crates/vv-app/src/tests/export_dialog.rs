@@ -319,3 +319,18 @@ fn default_output_path_names_project_and_timeline_next_to_the_project() {
         PathBuf::from("/videos/trip-a_b.mp4")
     );
 }
+
+#[test]
+fn preferred_dialog_decodes_with_vulkan_when_the_machine_has_it() {
+    let dialog = ExportDialog::preferred(
+        PathBuf::from("out.mp4"),
+        vec![HwDevice::Cuda, HwDevice::Vulkan(None)],
+    );
+    assert_eq!(
+        dialog.selected_decoders(),
+        [HwDevice::Vulkan(None), HwDevice::Cuda]
+    );
+
+    let dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), vec![HwDevice::Cuda]);
+    assert!(dialog.selected_decoders().is_empty());
+}

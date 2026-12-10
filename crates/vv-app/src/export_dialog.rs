@@ -74,8 +74,14 @@ impl ExportDialog {
     /// With the settings of `ExportSettings::preferred`.
     pub fn preferred(output_path: PathBuf, gpu_decoders: Vec<HwDevice>) -> Self {
         let settings = ExportSettings::with_preferred_audio(output_path);
+        // Only Vulkan decoding keeps the frames on the GPU through the export.
+        let decoder = gpu_decoders
+            .iter()
+            .find(|device| matches!(device, HwDevice::Vulkan(_)))
+            .cloned();
         Self {
             encoder_pending: true,
+            decoder,
             ..Self::new(settings, gpu_decoders)
         }
     }
