@@ -305,6 +305,10 @@ struct OwnedDeviceRef {
 }
 
 impl SharedVulkanDevice {
+    pub fn encodes_h264(&self) -> bool {
+        self.0.encodes_h264
+    }
+
     /// A new reference to the device for an H.264 encoder, if it has a
     /// queue for one.
     pub(crate) fn h264_encode_ref(&self) -> Option<*mut ffi::AVBufferRef> {

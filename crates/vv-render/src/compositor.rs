@@ -1258,6 +1258,51 @@ impl Compositor {
     /// Like `render_layers`, but dense I420 BT.709 limited: doing the conversion on
     /// the GPU saves doing it on the CPU and halves the readback.
     pub fn render_layers_i420(&self, layers: &[Layer], output: OutputFrame) -> Vec<u8> {
+        let (pool, len) = self.convert_to_yuv(layers, output, false);
+        let I420Buffers {
+            storage,
+            readback,
+            size,
+            ..
+        } = pool.i420.as_ref().unwrap();
+
+        // Waits for the composition first, so the readback time is the copy alone.
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wgpu device poll failed");
+        let start = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vv-render i420 readback encoder"),
+            });
+        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, *size);
+        crate::submit(&self.queue, Some(encoder.finish()));
+        let frame = self.map_read(readback, |data| data[..len].to_vec());
+        add_copy_time(start);
+        frame
+    }
+
+    /// Like `render_layers_i420`, but dense NV12 left on the GPU: `take`
+    /// gets the buffer holding it, valid as submitted until it returns.
+    pub fn render_layers_nv12_with<R>(
+        &self,
+        layers: &[Layer],
+        output: OutputFrame,
+        take: impl FnOnce(&wgpu::Buffer) -> R,
+    ) -> R {
+        let (pool, _) = self.convert_to_yuv(layers, output, true);
+        take(&pool.i420.as_ref().unwrap().storage)
+    }
+
+    /// Submits the composition and its conversion into the pool's `i420`
+    /// storage buffer; with the pool, the length of the frame in bytes.
+    fn convert_to_yuv(
+        &self,
+        layers: &[Layer],
+        output: OutputFrame,
+        interleaved: bool,
+    ) -> (std::sync::MutexGuard<'_, TexturePool>, usize) {
         const WORKGROUP: u32 = 256;
         const MAX_GROUPS_PER_DIM: u32 = 65535;
 
@@ -1270,7 +1315,16 @@ impl Compositor {
         let groups = total_words.div_ceil(WORKGROUP);
         let groups_x = groups.min(MAX_GROUPS_PER_DIM);
         let groups_y = groups.div_ceil(groups_x);
-        let params: [u32; 8] = [w, h, cw, ch, groups_x * WORKGROUP, total_words, 0, 0];
+        let params: [u32; 8] = [
+            w,
+            h,
+            cw,
+            ch,
+            groups_x * WORKGROUP,
+            total_words,
+            interleaved.into(),
+            0,
+        ];
 
         let buffer_size = total_words as wgpu::BufferAddress * 4;
         let mut pool = self.pool.lock().unwrap();
@@ -1300,7 +1354,6 @@ impl Compositor {
         let I420Buffers {
             storage,
             params: params_buffer,
-            readback,
             ..
         } = pool.i420.as_ref().unwrap();
         self.queue
@@ -1341,22 +1394,7 @@ impl Compositor {
         }
         crate::submit(&self.queue, Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [work]);
-
-        // Waits for the composition first, so the readback time is the copy alone.
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("wgpu device poll failed");
-        let start = Instant::now();
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("vv-render i420 readback encoder"),
-            });
-        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, buffer_size);
-        crate::submit(&self.queue, Some(encoder.finish()));
-        let frame = self.map_read(readback, |data| data[..len].to_vec());
-        add_copy_time(start);
-        frame
+        (pool, len)
     }
 
     /// Like `render_layers_i420`, but RGBA8 with a transparent background
