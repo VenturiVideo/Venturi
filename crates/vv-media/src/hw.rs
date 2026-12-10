@@ -105,7 +105,7 @@ static FAILED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::defaul
 fn device_ref(device: &HwDevice) -> Option<*mut ffi::AVBufferRef> {
     if let HwDevice::VulkanShared(shared) = device {
         // SAFETY: `shared` holds a reference until it is dropped.
-        return Some(unsafe { ffi::av_buffer_ref(shared.0.0) });
+        return Some(unsafe { ffi::av_buffer_ref(shared.0.device) });
     }
     crate::probe::ensure_init();
     let mut devices = DEVICES.lock().unwrap();
@@ -299,7 +299,21 @@ pub(crate) fn download(
 #[derive(Clone)]
 pub struct SharedVulkanDevice(Arc<OwnedDeviceRef>);
 
-struct OwnedDeviceRef(*mut ffi::AVBufferRef);
+struct OwnedDeviceRef {
+    device: *mut ffi::AVBufferRef,
+    encodes_h264: bool,
+}
+
+impl SharedVulkanDevice {
+    /// A new reference to the device for an H.264 encoder, if it has a
+    /// queue for one.
+    pub(crate) fn h264_encode_ref(&self) -> Option<*mut ffi::AVBufferRef> {
+        // SAFETY: `self` holds a reference until it is dropped.
+        self.0
+            .encodes_h264
+            .then(|| unsafe { ffi::av_buffer_ref(self.0.device) })
+    }
+}
 
 // SAFETY: as `DeviceRef`; this one is freed only by its own drop.
 unsafe impl Send for OwnedDeviceRef {}
@@ -308,7 +322,7 @@ unsafe impl Sync for OwnedDeviceRef {}
 impl Drop for OwnedDeviceRef {
     fn drop(&mut self) {
         // SAFETY: the reference `wrap_vulkan_device` created.
-        unsafe { ffi::av_buffer_unref(&mut self.0) };
+        unsafe { ffi::av_buffer_unref(&mut self.device) };
     }
 }
 
@@ -431,6 +445,10 @@ pub unsafe fn wrap_vulkan_device(
         const GRAPHICS_COMPUTE_TRANSFER: u32 = 0x1 | 0x2 | 0x4;
         const VIDEO_DECODE: u32 = 0x20;
         const VIDEO_ENCODE: u32 = 0x40;
+        // VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR
+        const ENCODE_H264: u32 = 0x10000;
+        let encodes_h264 =
+            device.encode_family.is_some() && device.encode_video_caps & ENCODE_H264 != 0;
         let families = [
             Some((device.graphics_family, GRAPHICS_COMPUTE_TRANSFER, 0)),
             Some((device.decode_family, VIDEO_DECODE, device.decode_video_caps)),
@@ -463,7 +481,10 @@ pub unsafe fn wrap_vulkan_device(
             return Err(ffmpeg::Error::from(ret).into());
         }
         Ok(HwDevice::VulkanShared(SharedVulkanDevice(Arc::new(
-            OwnedDeviceRef(buf),
+            OwnedDeviceRef {
+                device: buf,
+                encodes_h264,
+            },
         ))))
     }
 }
