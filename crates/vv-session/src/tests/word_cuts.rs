@@ -834,6 +834,111 @@ fn a_kept_word_placed_wholly_in_silence_does_not_split_the_pause() {
     assert_eq!(plan.cuts, [(29, 71)]);
 }
 
+/// Whether `track_words` still lists `word` after `plan` on a clip spanning
+/// `0..length` at `FPS`: one piece between cuts plays its middle or
+/// `MIN_PLAYED_SECS` of it.
+fn listed(plan: &CutPlan, word: &TimelineWord, length: FrameIdx) -> bool {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for &(start, end) in &plan.cuts {
+        pieces.push((at, start));
+        at = end;
+    }
+    pieces.push((at, length));
+    pieces.iter().any(|&(start, end)| {
+        let (start, end) = (start as f64, end as f64);
+        let played = end.min(word.end) - start.max(word.start);
+        (start..end).contains(&middle(word)) || played + 1e-9 >= MIN_PLAYED_SECS * FPS
+    })
+}
+
+/// No piece left between two cuts is shorter than `MIN_PAUSE_CUT_SECS`.
+fn assert_no_sliver(plan: &CutPlan) {
+    for pair in plan.cuts.windows(2) {
+        assert!(
+            (pair[1].0 - pair[0].1) as f64 >= MIN_PAUSE_CUT_SECS * FPS,
+            "sliver between {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// Parakeet put a short kept word in the quiet just before the sound it
+/// belongs to. The default trim would cut its middle and `transcribe` would
+/// stop listing it: the quiet kept moves to that side instead, the pause
+/// staying within `max_pause`.
+#[test]
+fn a_kept_word_in_the_quiet_before_its_sound_stays_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    // Quiet runs 24.8..75.2: 2.2 frames kept after "uno", 5.2 before "due".
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// The same word placed in the quiet right after the sound before it.
+#[test]
+fn a_kept_word_in_the_quiet_after_its_sound_stays_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(27.0, 32.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(30, 73)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// Showing the word would leave more than `max_pause` of quiet: the pause is
+/// trimmed as usual and the word is given up.
+#[test]
+fn a_kept_word_too_far_into_the_quiet_does_not_grow_the_pause() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(60.0, 64.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A dropped item before the quiet: it stays removed while the kept word
+/// before the next sound stays listed, and no sliver is left.
+#[test]
+fn a_kept_word_after_a_dropped_item_stays_listed_and_the_item_removed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(30.0, 45.0, "brutto"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.2, 1.8, -20.0, 0.9),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[[30, 45]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"]);
+    assert!(plan.not_removed.is_empty());
+    assert!(listed(&plan, &items[2], 100), "{:?}", plan.cuts);
+    assert_no_sliver(&plan);
+}
+
 /// A clip's levels stop at the stream's last whole window, a fraction of a
 /// frame before the clip's end: the pause running on into the next clip is
 /// still one pause.

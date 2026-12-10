@@ -577,7 +577,7 @@ pub struct TimelineWord {
 
 /// A word belongs to a clip when the clip plays at least this much of it
 /// (media seconds); the middle also counts, keeping very short words.
-const MIN_PLAYED_SECS: f64 = 0.1;
+pub(crate) const MIN_PLAYED_SECS: f64 = 0.1;
 
 /// The words `clip` plays, in order, clamped to it: one belongs when the
 /// clip plays `MIN_PLAYED_SECS` of it or its middle is inside.
