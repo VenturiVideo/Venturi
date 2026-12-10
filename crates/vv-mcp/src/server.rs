@@ -2,34 +2,46 @@
 //! `ToolCall`, submits it to the host and waits for the result.
 
 use base64::Engine;
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, PromptMessage, Role, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
+    tool_handler, tool_router,
+};
 use vv_session::Session;
 
 use crate::stdout_guard::ProtocolOut;
 use crate::tools::*;
 use crate::{McpHandle, channel, run_headless};
 
-const INSTRUCTIONS: &str = "\
-Venturi is a video editor. Ids (media, timelines, clips, markers) are strings. \
-Positions and lengths are integer frames of the timeline (fps in `get_timeline`); \
-only `source_in`/`source_out` are frames of the media. Tracks are named V1, V2... \
-and A1, A2... Every editing call is one undo step (`undo` reverts it); locked tracks \
-are never touched. A typical session: import_media, create_timeline with from_media, \
-insert_clip, then edit and save_project. To remove the pauses of speech, \
-`find_silences` (with `apply`, or delete_ranges on the ranges it lists); for bad takes, \
-delete_ranges with ripple keeps audio and video in sync. \
-Every result describing a timeline carries its `revision`; pass it back as `if_revision` \
-when editing, so an edit computed on a timeline that changed meanwhile (the user may be \
-editing it too) is refused instead of landing in the wrong place. \
-To cut by words (repeated takes, a script), `transcribe` the timeline: its phrases \
-(words between pauses or cuts) come in timeline frames, so cut them with delete_ranges \
-and the `revision` it returned, all the ranges of one read in one call, each edge in the \
-gap between two phrases; for a cut inside a phrase, ask its range again with detail \
-`words`. \
-Details in docs/MCP.md, section Transcribing.";
+/// The recording-cleaning steps: in `INSTRUCTIONS` and in the
+/// `clean_recording` prompt, which puts them in the user turn, where small
+/// models follow them better.
+macro_rules! recipe {
+    () => {
+        "1. `transcribe` the timeline (`detail` `phrases`, the default) and read every phrase. The text has no punctuation and a phrase ends at a pause or a cut, not at a sentence end: one sentence often spans several phrases.\n\
+2. List what goes, each with its reason. The goal is a recording that sounds said well in one take: every idea heard once, no abandoned attempt left. False starts: words said, broken off and said AGAIN right after, with the same words or nearly (\"let's open the let's open the file\", \"this command is this command lets us\", \"then then we go\"): drop the broken attempt, keep the restart. It is a false start only when the repetition follows: a sentence said in pieces, with pauses between them and nothing repeated, stays whole (`cut_words` shortens its pauses). Restatements: the same idea said two or more times in a row, even in other words: keep ONE, the most complete and fluent (not necessarily the last), and drop the others whole, never halfway. Repeated takes: a block of sentences said again from the start: keep the best version whole, drop the others whole. Fillers and asides: \"uh\", \"um\", \"okay\", \"so\" where the sentence does not need them, and remarks the speaker makes to themselves, not to the audience. `[?]`: speech the engine did not transcribe, usually a stumble: drop it between a sentence and its restart or next to a false start, keep it inside a kept sentence. Do not drop: a sentence that adds information, even when it opens like an earlier one; a piece that completes or continues the previous phrase, even after a long pause (\"we install it with the\" then \"package manager of course\" is one sentence); the word linking two kept sentences (\"and\", \"so\", \"but\"); the short word right before a restart that stays (\"is\", \"the\", \"a\"): a range starts at the first word of the attempt, not at the word before it. Then read the transcript once more looking ONLY for false starts and restatements (close repetitions, even of one to three words) and add the missed ones. For each doubtful spot `transcribe` its range with `detail` `words` to get the exact words to drop.\n\
+3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases or words as `transcribe` returned them) and their `revision` as `if_revision` (every read the ranges come from must have returned that same `revision`; if one differs the timeline changed in between: read again): it drops them and shortens the pauses between the kept words in the same undo step, so no `delete_ranges` and no `find_silences` are needed. Items listed in the result's `not_removed` stayed in the timeline (usually a word whose transcript bounds overlap a kept word with no audible gap between them): do not report them as removed; keep them, or take the overlap with `delete_ranges` at the price of the kept word's edge.\n\
+4. `transcribe` again and read it as a viewer would hear it: every sentence reaches its end, no repetition and no false start is left, no word is cut off or left alone. Fix what remains with one more `cut_words` (or `undo`)."
+    };
+}
+
+const RECIPE: &str = recipe!();
+
+const INSTRUCTIONS: &str = concat!(
+    "Venturi is a video editor. Ids (media, timelines, clips, markers) are strings; positions and lengths are integer frames of the timeline (fps in `get_timeline`), only `source_in`/`source_out` are frames of the media.\n\
+Every editing call is one undo step (`undo` reverts it) and locked tracks are never touched; every result describing a timeline carries its `revision`: pass it back as `if_revision` when editing, so an edit computed on a timeline that changed meanwhile is refused instead of landing in the wrong place.\n\
+\n\
+To clean a recording (pauses, retakes, false starts):\n",
+    recipe!(),
+    "\n\n\
+Details in docs/MCP.md, section Cleaning a recording."
+);
 
 type ToolReturn = Result<CallToolResult, ErrorData>;
 
@@ -37,6 +49,7 @@ type ToolReturn = Result<CallToolResult, ErrorData>;
 pub struct VenturiServer {
     handle: McpHandle,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 #[tool_router]
@@ -45,6 +58,7 @@ impl VenturiServer {
         Self {
             handle,
             tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -163,7 +177,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "Removes ranges [start, end) from the tracks, cutting the clips at the edges; with `ripple` the later material slides back, keeping all tracks in sync. With `media_id` the ranges are frames of that media (e.g. from its audio levels or a transcript) and Venturi finds where they are on the timeline, even after earlier cuts: prefer it whenever the ranges come from the media. The tool for removing silences or bad takes in one step."
+        description = "Removes ranges [start, end) from the tracks, cutting the clips at the edges; with `ripple` the later material slides back, keeping all tracks in sync. With `media_id` the ranges are frames of that media (e.g. from its audio levels) and Venturi finds where they are on the timeline, even after earlier cuts: prefer it whenever the ranges come from the media. To drop what `transcribe` found, `cut_words` is the tool for cleaning a recording."
     )]
     async fn delete_ranges(&self, Parameters(args): Parameters<DeleteRangesArgs>) -> ToolReturn {
         self.call(ToolCall::DeleteRanges(args)).await
@@ -278,24 +292,31 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "Audio loudness per window of frames: RMS and peak in dBFS (floored at -120, digital silence), from the decoded samples. Of one stream of a media (media frames) or of the timeline mix (timeline frames). Thresholds are yours: e.g. RMS below -45 dB for 10+ consecutive frames is usually a pause."
+        description = "Audio loudness per window of frames: RMS and peak in dBFS (floored at -120, digital silence), from the decoded samples. Of one stream of a media (media frames) or of the timeline mix (timeline frames). Thresholds are yours: e.g. RMS below -45 dB for 10+ consecutive frames is usually a pause. To remove pauses, prefer `find_silences`; this tool answers other loudness questions."
     )]
     async fn get_audio_levels(&self, Parameters(args): Parameters<AudioLevelsArgs>) -> ToolReturn {
         self.call(ToolCall::GetAudioLevels(args)).await
     }
 
     #[tool(
-        description = "Words spoken, as tuples named by `fields`: in an audio stream of a media (its frames), or on an audio track of a timeline (`timeline_id`, `track` default the first with media; its frames, after every cut, with the timeline's `revision`). `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second) or, on a timeline, two clips: enough to spot repeated takes and cut between phrases. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms. `language` (ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el) defaults to the one picked in Venturi's settings; a language not installed is downloaded first (1.2 GB, once). It runs at about 5x real time on the CPU, only on what no earlier request transcribed: the cache is per media and language and shared with the editor's Transcript panel, so what the panel shows, or anything asked before, answers at once, on the timeline too after cutting it."
+        description = "Words spoken, as tuples named by `fields`: in an audio stream of a media (its frames), or on an audio track of a timeline (`timeline_id`, `track` default the first with media; its frames, after every cut, with the timeline's `revision`). `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second) or, on a timeline, two clips: enough to spot repeated takes and cut between phrases. The text has no punctuation and no sentence capitals: a phrase ends at a pause or a cut, never at a sentence end, so judge where a sentence ends by its words. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. \"[?]\" marks speech the engine did not transcribe, often a mumble or a false start: listen to nothing, just treat it as a fragment to cut unless it sits inside a kept sentence. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; with the per-language models the spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms with the per-language models, about 0.1 s with Parakeet (its frames are 80 ms). Which engine transcribes is a setting of the user: Parakeet (multilingual, on the GPU, CPU as fallback, detects the language and ignores `language`) or the per-language models (`language`, ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el, default the one picked in Venturi's settings; a language not installed is downloaded first, 1.2 GB, once; about 5x real time on the CPU). Either way it runs only on what no earlier request transcribed: the cache is per media (plus language with the per-language models) and shared with the editor's Transcript panel, so what the panel shows, or anything asked before, answers at once, on the timeline too after cutting it. In the cleaning recipe of the server instructions, `transcribe` is steps 1 and 4, and `detail` `words` is how to choose the ranges to drop inside a phrase (repeated words, a restart)."
     )]
     async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
         self.call(ToolCall::Transcribe(args)).await
     }
 
     #[tool(
-        description = "The pauses of the speech on a timeline, found as the editor's Remove Silences does: voice activity detection (not loudness, so background noise and breaths are not speech) on the clips of an audio track (`track`, default the first with media) or on `clip_ids`. Returns the `[start, end)` timeline ranges to cut, each already keeping `head_secs`/`tail_secs` of the pause next to the speech, with the timeline's `revision`. A range counts only where every analyzed clip is without speech. With `apply` it removes them too, rippling every unlocked track, in one undo step; else cut them (or some) with delete_ranges and `ripple`. Unset parameters take the dialog's defaults, echoed in `params`. Each media stream is decoded and analyzed whole, once: the analysis is shared with the editor and kept until Venturi quits."
+        description = "The pauses of the speech on a timeline, found as the editor's Remove Silences does: voice activity detection (not loudness, so background noise and breaths are not speech) on the clips of an audio track (`track`, default the first with media) or on `clip_ids`. Returns the `[start, end)` timeline ranges to cut, each already keeping `head_secs`/`tail_secs` of the pause next to the speech, with the timeline's `revision`. A range counts only where every analyzed clip is without speech. Words of an existing transcript are never cut: transcribe first to protect quiet words. With `apply` it removes them too, rippling every unlocked track, in one undo step; else cut them (or some) with delete_ranges and `ripple`. Unset parameters take the dialog's defaults, echoed in `params`. Each media stream is decoded and analyzed whole, once: the analysis is shared with the editor and kept until Venturi quits. For pauses only, when there is no transcript: cleaning a recording that has one is `cut_words`'s job."
     )]
     async fn find_silences(&self, Parameters(args): Parameters<FindSilencesArgs>) -> ToolReturn {
         self.call(ToolCall::FindSilences(args)).await
+    }
+
+    #[tool(
+        description = "The tool for cleaning a recording, in one call: drops the transcribed items you list in `remove` (`[s, e]` timeline frames as `transcribe` returned them, a phrase or a word; every item whose middle is inside is dropped, may be empty) and shortens the pauses between the kept words (`max_pause` seconds, default 0.3). Pauses are measured on the audio, not on the transcript's word bounds: only audio near the recording's noise floor and without speech is a pause, so a breath or a word's tail the transcript missed is never trimmed, and silence the word bounds stretch over is still shortened. Each cut edge lands in quiet audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s (the transcript's timing tolerance on word bounds), or its middle third when very short, less any silence at its ends. Items listed in `not_removed` in the result stayed in the timeline — usually a word whose transcript bounds overlap a kept word with no audible gap between them. One undo step, rippling every unlocked track; pass the `revision` as `if_revision`. The audio track (`track`, default the first with media) must be transcribed already, in the language `language` names, as `transcribe` was called."
+    )]
+    async fn cut_words(&self, Parameters(args): Parameters<CutWordsArgs>) -> ToolReturn {
+        self.call(ToolCall::CutWords(args)).await
     }
 
     #[tool(
@@ -347,12 +368,51 @@ impl VenturiServer {
     }
 }
 
+#[prompt_router]
+impl VenturiServer {
+    #[prompt(
+        name = "clean_recording",
+        description = "Clean a recording: remove pauses, retakes, false starts and fillers from a timeline"
+    )]
+    async fn clean_recording(
+        &self,
+        Parameters(args): Parameters<CleanRecordingArgs>,
+    ) -> Vec<PromptMessage> {
+        vec![PromptMessage::new_text(
+            Role::User,
+            clean_recording_text(args.timeline.as_deref()),
+        )]
+    }
+}
+
+/// The `clean_recording` prompt's message: the task, then `RECIPE`.
+fn clean_recording_text(timeline: Option<&str>) -> String {
+    // Clients may send an argument left blank as "".
+    let target = match timeline.filter(|t| !t.trim().is_empty()) {
+        Some(timeline) => format!("timeline `{timeline}`"),
+        None => "the timeline of the open project (the active one; ask `get_project` if there \
+                 are several)"
+            .to_owned(),
+    };
+    format!(
+        "Clean the recording on {target}: remove its pauses, retakes, false starts and fillers \
+         following these steps, then give a short summary of what was removed and why.\n\n\
+         {RECIPE}"
+    )
+}
+
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for VenturiServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("venturi", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("venturi", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 }
 

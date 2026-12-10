@@ -4,10 +4,14 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use vv_core::{Clip, ClipId, ClipSource, FrameIdx, Project, TimelineId, TrackKind};
+use vv_transcribe::Word;
 use vv_vad::{SAMPLE_RATE, Vad, WINDOW_SECS};
+
+use crate::transcript::clip_words;
 
 /// `[start, end)` in timeline frames.
 pub type FrameRange = (FrameIdx, FrameIdx);
@@ -129,8 +133,23 @@ impl Default for SilenceParams {
 static SPEECH: LazyLock<Mutex<HashMap<StreamKey, Arc<SpeechAnalysis>>>> =
     LazyLock::new(Default::default);
 
+/// Bumped whenever an analysis enters the cache; see `speech_generation`.
+static SPEECH_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How many analyses the speech cache holds, process-wide: when it changes,
+/// a doc built from cached speech without an edit is stale.
+pub fn speech_generation() -> u64 {
+    SPEECH_GENERATION.load(Ordering::Relaxed)
+}
+
 pub fn cached_speech(key: StreamKey) -> Option<Arc<SpeechAnalysis>> {
     SPEECH.lock().unwrap().get(&key).cloned()
+}
+
+/// Caches an analysis and bumps `SPEECH_GENERATION`.
+fn cache_speech(key: StreamKey, speech: Arc<SpeechAnalysis>) {
+    SPEECH.lock().unwrap().insert(key, speech);
+    SPEECH_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `media_speech`, unless already done.
@@ -143,7 +162,7 @@ pub fn stream_speech(
         return Ok(speech);
     }
     let speech = Arc::new(media_speech(path, key.1, on_progress)?);
-    SPEECH.lock().unwrap().insert(key, speech.clone());
+    cache_speech(key, speech.clone());
     Ok(speech)
 }
 
@@ -212,13 +231,26 @@ pub fn missing_streams(
     missing
 }
 
+/// What a cached transcript has of a stream: its words, and the media
+/// ranges already transcribed.
+pub struct Transcript<'a> {
+    pub words: &'a [Word],
+    pub spans: &'a [(f64, f64)],
+}
+
 /// The timeline ranges to remove from `targets`; `None` while one of their
-/// streams is not analyzed.
-pub fn target_cuts(
+/// streams is not analyzed. `words_of` gives the transcript a cached one has
+/// of each stream: a word a clip plays is speech, never cut, and a speech
+/// stretch too short to be marked "[?]" at a clip edge with no word on it —
+/// what a cut left of a word — is not speech either, but only where the
+/// transcript covers it: speech never transcribed is kept. Streams without
+/// a transcript cut as the analysis alone says.
+pub fn target_cuts<'w>(
     project: &Project,
     timeline: TimelineId,
     targets: &[(usize, ClipId)],
     params: &SilenceParams,
+    words_of: impl Fn(StreamKey) -> Option<Transcript<'w>>,
 ) -> Option<Vec<FrameRange>> {
     let tl = project.timelines.get(timeline)?;
     let fps = tl.fps.as_f64();
@@ -233,18 +265,36 @@ pub fn target_cuts(
         let Some(item) = project.media_pool.get(media) else {
             continue;
         };
-        let speech = cached_speech((item.content_hash, clip.audio_stream_index))?;
+        let key = (item.content_hash, clip.audio_stream_index);
+        let speech = cached_speech(key)?;
         let spans = non_speech_spans(&speech, params.threshold);
-        clips.push((
-            (clip.timeline_start, clip.timeline_end()),
-            clip_ranges(clip, fps, &spans),
-        ));
+        let mut ranges = clip_ranges(clip, fps, &spans);
+        if let Some(transcript) = words_of(key) {
+            let words = clip_words(clip, fps, transcript.words)
+                .iter()
+                .map(|w| (w.start.floor() as FrameIdx, w.end.ceil() as FrameIdx))
+                .collect::<Vec<_>>();
+            ranges = subtract(&ranges, &words);
+            let span = (clip.timeline_start, clip.timeline_end());
+            let covered = clip_ranges(clip, fps, transcript.spans);
+            let slivers: Vec<FrameRange> = subtract(&[span], &union(ranges.iter().copied()))
+                .into_iter()
+                .filter(|&(start, end)| {
+                    (end - start) as f64 / fps * clip.speed().as_f64() < MIN_UNHEARD_SECS
+                        && (start == span.0 || end == span.1)
+                        && !words.iter().any(|&(ws, we)| ws < end && start < we)
+                        && covered.iter().any(|&(cs, ce)| cs <= start && end <= ce)
+                })
+                .collect();
+            ranges.extend(slivers);
+        }
+        clips.push(((clip.timeline_start, clip.timeline_end()), ranges));
     }
     Some(timeline_cuts(&clips, fps, params))
 }
 
 /// Windows `[start, end)` with speech.
-fn speech_runs(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(usize, usize)> {
+pub(crate) fn speech_runs(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(usize, usize)> {
     let probabilities = &analysis.probabilities;
     let release = (threshold - HYSTERESIS).max(0.01);
     let min_windows = (MIN_SPEECH_SECS / WINDOW_SECS).ceil() as usize;
@@ -305,6 +355,51 @@ pub fn non_speech_spans(analysis: &SpeechAnalysis, threshold: f32) -> Vec<(f64, 
     spans
 }
 
+/// Speech left uncovered by the transcript for at least this long.
+pub const MIN_UNHEARD_SECS: f64 = 0.25;
+/// Word bounds are that loose: a word is marked late at its start and early
+/// at its end.
+pub(crate) const WORD_MARGIN_SECS: f64 = 0.1;
+
+/// `words`, plus a pseudo-word (text `[?]`, confidence 0) over each stretch
+/// of at least `MIN_UNHEARD_SECS` of speech — found at the default threshold,
+/// as `find_silences` — that no word covers within `WORD_MARGIN_SECS` of its
+/// bounds: speech the engine did not transcribe, often a mumble or a false
+/// start. One pseudo-word per uncovered stretch. Sorted by start.
+pub fn with_unheard_words(words: &[Word], analysis: &SpeechAnalysis) -> Vec<Word> {
+    let mut unheard = Vec::new();
+    for (first, last) in speech_runs(analysis, SilenceParams::default().threshold) {
+        let (run_start, run_end) = (first as f64 * WINDOW_SECS, last as f64 * WINDOW_SECS);
+        let mut covered = run_start;
+        for word in words {
+            let (from, to) = (word.start - WORD_MARGIN_SECS, word.end + WORD_MARGIN_SECS);
+            if to <= covered || from >= run_end {
+                continue;
+            }
+            if from > covered {
+                unheard.push((covered, from));
+            }
+            covered = covered.max(to);
+        }
+        if covered < run_end {
+            unheard.push((covered, run_end));
+        }
+    }
+    let mut out: Vec<Word> = unheard
+        .into_iter()
+        .filter(|&(start, end)| end - start >= MIN_UNHEARD_SECS)
+        .map(|(start, end)| Word {
+            start,
+            end,
+            text: "[?]".into(),
+            confidence: 0.0,
+        })
+        .chain(words.iter().cloned())
+        .collect();
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
 /// The timeline frames of `clip` that play `spans`, rounded inwards: a
 /// frame partly in the speech is kept.
 pub fn clip_ranges(clip: &Clip, timeline_fps: f64, spans: &[(f64, f64)]) -> Vec<FrameRange> {
@@ -325,17 +420,23 @@ pub fn clip_ranges(clip: &Clip, timeline_fps: f64, spans: &[(f64, f64)]) -> Vec<
 /// The timeline ranges to remove, from the analyzed clips (their span and
 /// their ranges without speech). A pause counts where every clip covering it
 /// is without speech, and as a whole even across the cut between two clips;
-/// head and tail are kept only next to speech.
+/// head and tail are kept only next to speech, never where all the speech
+/// there stops at its clip's edge: there they would keep the neighbouring
+/// clip's material.
 pub fn timeline_cuts(
     clips: &[(FrameRange, Vec<FrameRange>)],
     timeline_fps: f64,
     params: &SilenceParams,
 ) -> Vec<FrameRange> {
     let without_speech = union(clips.iter().flat_map(|(_, ranges)| ranges.iter().copied()));
+    let clip_speech: Vec<(FrameRange, Vec<FrameRange>)> = clips
+        .iter()
+        .map(|&(span, ref ranges)| (span, subtract(&[span], &union(ranges.iter().copied()))))
+        .collect();
     let speech = union(
-        clips
+        clip_speech
             .iter()
-            .flat_map(|&(span, ref ranges)| subtract(&[span], &union(ranges.iter().copied()))),
+            .flat_map(|(_, speech)| speech.iter().copied()),
     );
     let frames = |secs: f64| (secs * timeline_fps - 1e-6).ceil().max(0.0) as FrameIdx;
     subtract(&without_speech, &speech)
@@ -344,10 +445,16 @@ pub fn timeline_cuts(
             (end - start) as f64 / timeline_fps + 1e-9 >= params.min_silence_secs
         })
         .filter_map(|(mut start, mut end)| {
-            if speech.iter().any(|&(_, e)| e == start) {
+            let tail = clip_speech
+                .iter()
+                .any(|(span, speech)| span.1 > start && speech.iter().any(|&(_, e)| e == start));
+            if tail {
                 start = start.saturating_add(frames(params.tail_secs));
             }
-            if speech.iter().any(|&(s, _)| s == end) {
+            let head = clip_speech
+                .iter()
+                .any(|(span, speech)| span.0 < end && speech.iter().any(|&(s, _)| s == end));
+            if head {
                 end = end.saturating_sub(frames(params.head_secs));
             }
             (start < end).then_some((start, end))

@@ -7,8 +7,9 @@ use std::rc::Rc;
 use super::*;
 use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
+use vv_session::silence;
 use vv_session::transcript::{
-    self, Cache, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
+    self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
 
 /// A pause this long sits on a line of its own.
@@ -32,7 +33,9 @@ struct Job {
     events: mpsc::Receiver<JobEvent>,
     progress: Option<Progress>,
     keys: Vec<StreamKey>,
-    language: &'static Language,
+    engine: Engine,
+    /// `None` under Parakeet, which detects the language itself.
+    language: Option<&'static Language>,
 }
 
 #[derive(Clone, Copy)]
@@ -45,8 +48,8 @@ struct Selection {
 }
 
 /// `(project epoch, timeline, track, history generation, streams
-/// revision)`: what the doc is built from.
-type DocKey = (u64, TimelineId, usize, u64, u64);
+/// revision, speech generation)`: what the doc is built from.
+type DocKey = (u64, TimelineId, usize, u64, u64, u64);
 
 /// The timeline and the frames a cut removes.
 type Cut = (TimelineId, (FrameIdx, FrameIdx));
@@ -106,9 +109,12 @@ struct HeaderAction {
 pub(crate) struct TranscriptPanel {
     track: Option<usize>,
     /// Picked here; else the default of the settings.
-    language: Option<&'static Language>,
+    pub(crate) language: Option<&'static Language>,
     /// The language of `streams`.
     streams_language: Option<&'static str>,
+    /// The engine `streams` is cached under: with no CTC language installed
+    /// `streams_language` is `None` for both engines.
+    streams_engine: Engine,
     /// Each stream's cache in `streams_language`, as last read from disk.
     streams: HashMap<StreamKey, Cache>,
     job: Option<Job>,
@@ -149,7 +155,26 @@ fn audio_tracks(tl: &Timeline) -> Vec<usize> {
 
 impl TranscriptPanel {
     pub(crate) fn job_language(&self) -> Option<&'static str> {
-        self.job.as_ref().map(|job| job.language.code)
+        self.job
+            .as_ref()
+            .map(|job| job.language.map_or(crate::langpacks::PARAKEET, |l| l.code))
+    }
+
+    /// The cache the panel has loaded of a stream, words and the ranges
+    /// they cover: `None` where the panel has none.
+    pub(crate) fn loaded_cache(&self, key: &StreamKey) -> Option<Cache> {
+        self.streams.get(key).cloned()
+    }
+
+    /// What a finished transcription job does to the panel.
+    #[cfg(test)]
+    pub(crate) fn load_stream(&mut self, key: StreamKey, cache: Cache) {
+        self.streams.insert(key, cache);
+        self.streams_revision += 1;
+    }
+
+    pub(crate) fn streams_revision(&self) -> u64 {
+        self.streams_revision
     }
 
     fn cached_matches(&mut self, key: DocKey, doc: &Doc) -> Matches {
@@ -177,15 +202,29 @@ impl VenturiApp {
 
     fn transcript_needs(&self, timeline_id: TimelineId, track: usize) -> Vec<Need> {
         let project = &self.session.project;
-        let length = project.timelines[timeline_id].total_frames();
-        transcript::track_needs(project, timeline_id, track, 0..length, 0)
+        let tl = &project.timelines[timeline_id];
+        let length = tl.total_frames();
+        // As far past the window as a word can reach, so its edges are
+        // transcribed whole.
+        let margin = (transcript::EDGE_WORD_SECS * tl.fps.as_f64()).ceil() as i64;
+        transcript::track_needs(project, timeline_id, track, 0..length, margin)
     }
 
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {
-        let streams = &self.transcript_panel.streams;
-        transcript::track_words(&self.session.project, timeline_id, track, |key| {
-            streams.get(&key).map(|cache| cache.words.as_slice())
-        })
+        // Unheard speech shows only where the stream is analyzed already:
+        // the panel never starts a decode itself.
+        transcript::track_words(
+            &self.session.project,
+            timeline_id,
+            track,
+            |key| {
+                self.transcript_panel
+                    .streams
+                    .get(&key)
+                    .map(|cache| cache.words.as_slice())
+            },
+            silence::cached_speech,
+        )
     }
 
     /// The language picked in the panel while installed, else the default.
@@ -199,7 +238,8 @@ impl VenturiApp {
     fn start_transcription(
         &mut self,
         ctx: &egui::Context,
-        language: &'static Language,
+        engine: Engine,
+        language: Option<&'static Language>,
         needs: Vec<Need>,
     ) {
         let (tx, events) = mpsc::channel();
@@ -216,6 +256,7 @@ impl VenturiApp {
                         &need.path,
                         need.key.0,
                         need.key.1,
+                        engine,
                         language,
                         range.clone(),
                         |progress| {
@@ -249,12 +290,14 @@ impl VenturiApp {
             events,
             progress: None,
             keys,
+            engine,
             language,
         });
         self.transcript_panel.error = None;
     }
 
     pub(crate) fn poll_transcription(&mut self) {
+        let engine = self.langpacks.engine();
         let panel = &mut self.transcript_panel;
         let Some(job) = &mut panel.job else {
             return;
@@ -267,11 +310,11 @@ impl VenturiApp {
             }
         }
         if let Some(result) = finished {
-            // Of another language if it was switched meanwhile: read when
-            // switched back.
-            if panel.streams_language == Some(job.language.code) {
+            // Of another language or engine if it was switched meanwhile:
+            // read when switched back.
+            if panel.streams_language == job.language.map(|l| l.code) && engine == job.engine {
                 for &key in &job.keys {
-                    let cache = transcript::cached(key.0, key.1, job.language);
+                    let cache = transcript::cached(key.0, key.1, job.engine, job.language);
                     panel.streams.insert(key, cache);
                     panel.streams_revision += 1;
                 }
@@ -292,6 +335,7 @@ impl VenturiApp {
             track,
             self.session.history.generation(),
             self.transcript_panel.streams_revision,
+            silence::speech_generation(),
         )
     }
 
@@ -408,15 +452,20 @@ impl VenturiApp {
             ui.label(t!("transcript.no_audio"));
             return None;
         };
-        let language = self.transcript_language();
+        let engine = self.langpacks.engine();
+        let language = match engine {
+            Engine::Parakeet => None,
+            Engine::Ctc => self.transcript_language(),
+        };
         let panel = &mut self.transcript_panel;
-        if panel.streams_language != language.map(|l| l.code) {
+        if panel.streams_language != language.map(|l| l.code) || panel.streams_engine != engine {
             panel.streams_language = language.map(|l| l.code);
+            panel.streams_engine = engine;
             panel.streams.clear();
             panel.streams_revision += 1;
             panel.selection = None;
         }
-        let Some(language) = language else {
+        if language.is_none() && engine == Engine::Ctc {
             let action = self.transcript_header(ui, timeline_id, track, None, 0.0);
             if action.open_settings {
                 self.open_settings(settings_dialog::Section::Transcript);
@@ -424,13 +473,13 @@ impl VenturiApp {
             ui.separator();
             ui.label(t!("transcript.no_language"));
             return None;
-        };
+        }
         let needs = self.transcript_needs(timeline_id, track);
         let panel = &mut self.transcript_panel;
         for need in &needs {
             if let std::collections::hash_map::Entry::Vacant(entry) = panel.streams.entry(need.key)
             {
-                entry.insert(transcript::cached(need.key.0, need.key.1, language));
+                entry.insert(transcript::cached(need.key.0, need.key.1, engine, language));
                 panel.streams_revision += 1;
             }
         }
@@ -455,13 +504,12 @@ impl VenturiApp {
         let panel = &self.transcript_panel;
         let here = (self.session.epoch(), timeline_id, track);
         if !missing.is_empty() && panel.job.is_none() && panel.auto == Some(here) {
-            self.start_transcription(ui.ctx(), language, missing);
+            self.start_transcription(ui.ctx(), engine, language, missing);
         } else {
-            let action =
-                self.transcript_header(ui, timeline_id, track, Some(language), missing_secs);
+            let action = self.transcript_header(ui, timeline_id, track, language, missing_secs);
             if action.transcribe {
                 self.transcript_panel.auto = Some(here);
-                self.start_transcription(ui.ctx(), language, missing);
+                self.start_transcription(ui.ctx(), engine, language, missing);
             }
             if action.cut {
                 self.cut_transcript_selection();
@@ -485,6 +533,7 @@ impl VenturiApp {
         let mut action = HeaderAction::default();
         let cut = self.transcript_cut();
         let installed = self.langpacks.installed().to_vec();
+        let engine = self.langpacks.engine();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
         let panel = &mut self.transcript_panel;
@@ -556,7 +605,7 @@ impl VenturiApp {
                     _ => t!("transcript.cut_hint"),
                 })
                 .clicked();
-            if language.is_none() {
+            if language.is_none() && engine == Engine::Ctc {
                 action.open_settings = ui
                     .button(t!("transcript.get_language"))
                     .on_hover_text(t!("transcript.get_language_hint"))

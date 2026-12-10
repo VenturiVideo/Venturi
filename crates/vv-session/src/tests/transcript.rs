@@ -80,13 +80,44 @@ fn a_cache_of_another_model_is_discarded() {
     };
     let italian = language("it").unwrap();
     save_cache(&path, &stale).unwrap();
-    assert!(load_cache(&path, italian).spans.is_empty());
+    assert!(load_cache(&path, italian.repo).spans.is_empty());
     let current = Cache {
         model: italian.repo.into(),
         ..stale
     };
     save_cache(&path, &current).unwrap();
-    assert_eq!(load_cache(&path, italian).spans, [(0.0, 1.0)]);
+    assert_eq!(load_cache(&path, italian.repo).spans, [(0.0, 1.0)]);
+}
+
+#[test]
+fn the_cache_file_and_model_are_separate_per_engine() {
+    let italian = language("it").unwrap();
+    assert_eq!(
+        cache_file_name(7, 0, Some(italian), Engine::Ctc).as_deref(),
+        Some("0000000000000007_0_it.json")
+    );
+    assert_eq!(
+        cache_file_name(7, 0, None, Engine::Parakeet).as_deref(),
+        Some("0000000000000007_0_parakeet2.json"),
+        "Parakeet's cache carries no language: it detects it"
+    );
+    assert_eq!(
+        cache_file_name(7, 0, None, Engine::Ctc),
+        None,
+        "the CTC engine has no file without a language"
+    );
+    assert_eq!(model_name(Engine::Ctc, Some(italian)), italian.repo);
+    assert_eq!(model_name(Engine::Parakeet, None), "parakeet-tdt-0.6b-v3");
+}
+
+#[test]
+fn the_engine_round_trips_through_its_name() {
+    for engine in [Engine::Ctc, Engine::Parakeet] {
+        assert_eq!(parse_engine(engine.name()), Some(engine));
+    }
+    assert_eq!(parse_engine(" parakeet "), Some(Engine::Parakeet));
+    assert_eq!(parse_engine("gpu"), None);
+    assert_eq!(Engine::default(), Engine::Ctc);
 }
 
 #[test]
@@ -101,10 +132,30 @@ fn clip_words_are_placed_where_the_clip_plays_them() {
     ];
     let placed = clip_words(&clip, FPS, &words);
     let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
-    assert_eq!(texts, ["edge", "inside"]);
+    // "after" starts 0.1 s before the clip ends: the clip plays 0.1 s of it.
+    assert_eq!(texts, ["edge", "inside", "after"]);
     assert_eq!((placed[1].start, placed[1].end), (125.0, 135.0));
     // "edge" starts before the clip: it is clipped to its first frame.
     assert_eq!(placed[0].start, 100.0);
+    // "after" ends past the clip: it is clipped to its last frame.
+    assert_eq!((placed[2].start, placed[2].end), (197.5, 200.0));
+}
+
+#[test]
+fn a_word_the_clip_barely_plays_is_listed_and_clamped() {
+    // Media seconds 2..6 at timeline frame 100: the clip plays 0.15 s of it,
+    // while its middle (99.375 frames) falls before the clip.
+    let clip = clip(100, 50, 100, Rational::one());
+    let placed = clip_words(&clip, FPS, &[word(1.8, 2.15, "half")]);
+    assert_eq!(placed.len(), 1);
+    assert_eq!((placed[0].start, placed[0].end), (100.0, 103.75));
+}
+
+#[test]
+fn a_word_with_less_than_a_tenth_inside_is_not_listed() {
+    // 0.05 s inside the clip (media seconds 2..6), middle outside.
+    let clip = clip(100, 50, 100, Rational::one());
+    assert!(clip_words(&clip, FPS, &[word(1.9, 2.05, "sliver")]).is_empty());
 }
 
 #[test]
@@ -183,13 +234,31 @@ fn commits_of_two_workers_both_stay() {
     let path = dir.path().join("t.json");
     let italian = language("it").unwrap();
     // Two workers loaded the empty cache; each commits its own span.
-    commit(&path, italian, (0.0, 10.0), vec![word(1.0, 1.5, "uno")]).unwrap();
-    let cache = commit(&path, italian, (20.0, 30.0), vec![word(21.0, 21.5, "due")]).unwrap();
+    commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(1.0, 1.5, "uno")],
+    )
+    .unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (20.0, 30.0),
+        vec![word(21.0, 21.5, "due")],
+    )
+    .unwrap();
     assert_eq!(cache.spans, [(0.0, 10.0), (20.0, 30.0)]);
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["uno", "due"]);
     // Committing a span again replaces its words.
-    let cache = commit(&path, italian, (0.0, 10.0), vec![word(2.0, 2.5, "tre")]).unwrap();
+    let cache = commit(
+        &path,
+        italian.repo,
+        (0.0, 10.0),
+        vec![word(2.0, 2.5, "tre")],
+    )
+    .unwrap();
     let texts: Vec<_> = cache.words.iter().map(|w| w.text.as_str()).collect();
     assert_eq!(texts, ["tre", "due"]);
 }
@@ -291,12 +360,288 @@ fn track_words_are_where_the_timeline_plays_them() {
         word(1.2, 1.4, "cut"),
         word(2.2, 2.4, "b"),
     ];
-    let placed = track_words(&project, timeline, 1, |key| {
-        (key == (7, 0)).then_some(&words[..])
-    });
+    let placed = track_words(
+        &project,
+        timeline,
+        1,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
     let found: Vec<_> = placed
         .iter()
         .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
         .collect();
     assert_eq!(found, [("a", 5.0, 10.0), ("b", 30.0, 35.0)]);
+}
+
+/// One clip split in two back to back, the cut crossing the word at media
+/// second 1.0: the halves are a plain split, so the word is listed once,
+/// spanning both.
+#[test]
+fn a_split_clip_lists_a_word_once_spanning_both_halves() {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "split.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 7,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out, at) in [(0, 25, 0), (25, 50, 25)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            at,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let words = [word(0.9, 1.1, "split")];
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].text, "split");
+    // From the first half's start to the second half's end: 22.5..27.5.
+    assert!((placed[0].start - 22.5).abs() < 1e-9, "{}", placed[0].start);
+    assert!((placed[0].end - 27.5).abs() < 1e-9, "{}", placed[0].end);
+}
+
+/// One clip split at frames 25 and 26: the one-frame middle piece plays too
+/// little of the word at media 0.8–1.44 s to list it, but the source runs on
+/// unbroken, so the word is still listed once.
+#[test]
+fn a_word_across_a_one_frame_piece_of_a_split_is_listed_once() {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "split.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 7,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out) in [(0, 25), (25, 26), (26, 50)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            source_in,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let words = [word(0.8, 1.44, "parola")];
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
+    let found: Vec<_> = placed
+        .iter()
+        .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
+        .collect();
+    assert_eq!(found, [("parola", 20.0, 36.0)]);
+}
+
+/// Two clips back to back on one stream: the first plays media 0–2 s, the
+/// second 2–4 s, at 25 fps — the shape a cut by words leaves: the second
+/// clip starts right where the first one's last word ends.
+fn clips_after_a_cut() -> (Project, TimelineId) {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "cut.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 8,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out, at) in [(0, 50, 0), (50, 100, 50)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            at,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    (project, timeline)
+}
+
+/// Speech over the whole first 2.3 s: past "uno"'s end, into the clip the
+/// cut left after it.
+fn speech_past_a_word_end() -> SpeechAnalysis {
+    SpeechAnalysis {
+        probabilities: std::iter::repeat_n(0.9, 72)
+            .chain(std::iter::repeat_n(0.0, 53))
+            .collect(),
+        levels_db: std::iter::repeat_n(-20.0, 72)
+            .chain(std::iter::repeat_n(-60.0, 53))
+            .collect(),
+    }
+}
+
+/// The speech a cut left after a word's end: no word of the clip lists it,
+/// so it is "[?]", however little of the word's widening reaches into it.
+#[test]
+fn track_words_marks_the_speech_a_cut_left_after_a_word() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.9, "uno")];
+    let speech = speech_past_a_word_end();
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "[?]"], "{placed:?}");
+    // The stretch 2.0–2.304 s of the second clip's media: frames 50..57.6.
+    assert!((placed[1].start - 50.0).abs() < 1e-9, "{}", placed[1].start);
+    assert!((placed[1].end - 57.6).abs() < 1e-9, "{}", placed[1].end);
+    assert_eq!(placed[1].confidence, 0.0);
+}
+
+/// A word of the clip covers the stretch: nothing is marked.
+#[test]
+fn track_words_marks_nothing_when_a_word_of_the_clip_covers_it() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.9, "uno"), word(2.0, 2.3, "dopo")];
+    let speech = speech_past_a_word_end();
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "dopo"], "{placed:?}");
+}
+
+/// The whole session path on a real clip, through the engine the build
+/// picks (Parakeet on the GPU with the feature), twice in one process:
+/// the second call loads the model again.
+/// `cargo test -p vv-session --features parakeet-webgpu -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn a_headless_transcript_of_a_real_clip() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let wav = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap()
+        .join(".cache/venturi/bench-audio/a-2026-09-24_09-22-47.wav");
+    let language = language("it").unwrap();
+    let engine = engine();
+    // Fresh hashes per run: caches left by an earlier run would skip the
+    // model load and the decoding.
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        ^ (u64::from(std::process::id()) << 32);
+    let mut cache_files = Vec::new();
+    let result = (|| -> Result<(), String> {
+        for step in 0..2u64 {
+            let content_hash = unique + step;
+            // The cache file name, as `media_transcript` derives it.
+            let language = (engine == Engine::Ctc).then_some(language);
+            cache_files.push(cache_path(content_hash, 0, language, engine).unwrap());
+            let words = media_transcript(
+                &wav,
+                content_hash,
+                0,
+                engine,
+                language,
+                0.0..30.0,
+                |progress| {
+                    if let Progress::Transcribing { secs, total } = progress {
+                        eprintln!("{secs:.1}/{total:.1} s");
+                    }
+                    ControlFlow::Continue(())
+                },
+            )?;
+            for w in &words {
+                println!(
+                    "{:8.2} {:8.2} {:.2} {}",
+                    w.start, w.end, w.confidence, w.text
+                );
+            }
+        }
+        Ok(())
+    })();
+    for file in &cache_files {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(file.with_extension("lock"));
+    }
+    result.unwrap();
 }

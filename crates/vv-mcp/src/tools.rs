@@ -40,6 +40,7 @@ pub enum ToolCall {
     GetAudioLevels(AudioLevelsArgs),
     Transcribe(TranscribeArgs),
     FindSilences(FindSilencesArgs),
+    CutWords(CutWordsArgs),
     Export(ExportArgs),
     ExportStatus(JobArgs),
     CancelExport(JobArgs),
@@ -87,6 +88,7 @@ impl ToolCall {
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
             ToolCall::Transcribe(_) => "transcribe",
             ToolCall::FindSilences(_) => "find_silences",
+            ToolCall::CutWords(_) => "cut_words",
             ToolCall::Export(_) => "export",
             ToolCall::ExportStatus(_) => "export_status",
             ToolCall::CancelExport(_) => "cancel_export",
@@ -811,6 +813,7 @@ pub struct TranscribeArgs {
     pub end: Option<i64>,
     /// ISO 639-1 code of the language spoken, default the one picked in
     /// Venturi's settings. One not installed yet is downloaded (1.2 GB).
+    /// Ignored by the Parakeet engine, which detects the language itself.
     #[serde(default)]
     pub language: Option<String>,
     /// `phrases` (default): `[s, e, text]`, words grouped between pauses.
@@ -840,6 +843,12 @@ pub struct FindSilencesArgs {
     /// Or only these clips; a video clip stands for the audio linked to it.
     #[serde(default)]
     pub clip_ids: Option<Vec<String>>,
+    /// ISO 639-1 code of the language spoken, as `transcribe` was called
+    /// with: the words of the transcript it cached are never cut. Default
+    /// the one picked in Venturi's settings. Ignored by the Parakeet
+    /// engine, which detects the language itself.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Speech probability, between 0 and 1, above which speech starts;
     /// default 0.5. Lower it if quiet speech gets cut.
     #[serde(default)]
@@ -857,6 +866,43 @@ pub struct FindSilencesArgs {
     /// step. Default false: only list them.
     #[serde(default)]
     pub apply: bool,
+}
+
+/// Arguments of the `clean_recording` prompt.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct CleanRecordingArgs {
+    /// Timeline id or name; default the active timeline, or the only one.
+    #[serde(default)]
+    pub timeline: Option<String>,
+}
+
+/// Drops transcribed items by words and shortens the pauses in one pass:
+/// the tool for cleaning a recording.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct CutWordsArgs {
+    pub timeline_id: String,
+    /// The timeline's `revision` from your last read: the call is refused
+    /// if the timeline changed since.
+    #[serde(default)]
+    pub if_revision: Option<String>,
+    /// The audio track ("A1", ...) whose transcript it cuts, default the
+    /// first with media on it.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// ISO 639-1 code of the language spoken, as `transcribe` was called
+    /// with: the transcript it cached is the one cut. Default the one
+    /// picked in Venturi's settings. Ignored by the Parakeet engine, which
+    /// detects the language itself.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// `[s, e]` timeline frames as `transcribe` returned them (a phrase or
+    /// a word): every item whose middle is inside one is dropped. May be
+    /// empty: only the pauses get shortened.
+    pub remove: Vec<[i64; 2]>,
+    /// A pause between two kept items longer than this shrinks to it, in
+    /// seconds. Default 0.3; 0 is refused.
+    #[serde(default)]
+    pub max_pause: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]

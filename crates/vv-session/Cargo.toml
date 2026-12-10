@@ -6,6 +6,9 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+parakeet-webgpu = ["vv-transcribe/parakeet-webgpu"]
+
 [dependencies]
 vv-audio = { path = "../vv-audio" }
 vv-core = { path = "../vv-core" }
