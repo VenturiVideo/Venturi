@@ -442,6 +442,9 @@ impl Encoder {
         };
         frame.set_pts(Some(video.next_pts));
         frame.set_kind(ffmpeg::picture::Type::None);
+        // The muxer needs the final frame's duration to end the edit list.
+        // SAFETY: this is an owned frame and one unit is one output frame.
+        unsafe { (*frame.as_mut_ptr()).duration = 1 };
         video.encoder.send_frame(&frame)?;
         video.next_pts += 1;
         drain_packets(
@@ -571,7 +574,7 @@ fn open_video_encoder(
         (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709;
         (*raw).color_trc = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
     }
-    let mut flags = codec::Flags::empty();
+    let mut flags = codec::Flags::from_bits_retain(ffmpeg::ffi::AV_CODEC_FLAG_FRAME_DURATION);
     if global_header {
         flags |= codec::Flags::GLOBAL_HEADER;
     }
