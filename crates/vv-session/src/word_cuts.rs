@@ -297,7 +297,11 @@ pub fn plan_word_cuts(
         .map(|(&(_, _, start, end), &needed)| ((start, end), needed))
         .chain(dips.iter().map(|&dip| (dip, dip)))
         .collect();
-    let (pauses, listed) = trim_pauses(
+    let Trimmed {
+        cuts: pauses,
+        listed,
+        given_back,
+    } = trim_pauses(
         &audio,
         &holes,
         &kept,
@@ -316,6 +320,13 @@ pub fn plan_word_cuts(
     }
     let mut cuts = Vec::new();
     for (planned_start, planned_end, start, end) in placed {
+        // Its pause cut stands for it, less the quiet given back.
+        if given_back
+            .iter()
+            .any(|&(run_start, run_end)| run_start <= start && end <= run_end)
+        {
+            continue;
+        }
         let (start, end) = (
             snap(start.round() as FrameIdx, &guards, fps, clips),
             snap(end.round() as FrameIdx, &guards, fps, clips),
@@ -566,12 +577,20 @@ type Span = (f64, f64);
 /// A removal's cut and the span of the dropped items it must contain.
 type Removal = (Span, Span);
 
+/// What `trim_pauses` gives.
+struct Trimmed {
+    cuts: Vec<Span>,
+    /// The kept items shown by moving the quiet kept (`listing_keeps`).
+    listed: Vec<Span>,
+    /// The runs whose removals gave quiet back to show an item: the run's
+    /// cut replaces theirs.
+    given_back: Vec<Span>,
+}
+
 /// The cuts shortening the pauses measured on the audio: every quiet
 /// stretch outside the kept cores, joined with the removals it touches,
 /// keeps half of `max_pause` next to the sound on each side (none at the
-/// timeline's ends). Only quiet audio is added to the removals. Also gives
-/// the spans of the kept items the quiet kept was moved to show
-/// (`listing_keeps`).
+/// timeline's ends). Only quiet audio is added to the removals.
 fn trim_pauses(
     audio: &AudioMap,
     holes: &[(f64, f64)],
@@ -580,15 +599,20 @@ fn trim_pauses(
     half: f64,
     min_cut: f64,
     length: f64,
-) -> (Vec<Span>, Vec<Span>) {
+) -> Trimmed {
     let mut pieces: Vec<(f64, f64, Option<Span>)> = audio
         .quiet
         .iter()
         .flat_map(|&(start, end)| subtract(start, end, holes))
         .map(|(start, end)| (start, end, None))
         .collect();
+    let mut trimmed = Trimmed {
+        cuts: Vec::new(),
+        listed: Vec::new(),
+        given_back: Vec::new(),
+    };
     if pieces.is_empty() {
-        return (Vec::new(), Vec::new());
+        return trimmed;
     }
     pieces.extend(
         removals
@@ -596,8 +620,6 @@ fn trim_pauses(
             .map(|&((start, end), needed)| (start, end, Some(needed))),
     );
     pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut cuts = Vec::new();
-    let mut listed = Vec::new();
     let mut next = 0;
     while next < pieces.len() {
         let run_start = pieces[next].0;
@@ -660,15 +682,21 @@ fn trim_pauses(
                     .filter(|item| !hides(moved_cut, item, audio))
                     .map(|item| (item.start, item.end))
                     .collect();
-                if !shown.is_empty() {
+                let trades = kept
+                    .iter()
+                    .any(|item| !hides(default, item, audio) && hides(moved_cut, item, audio));
+                if !shown.is_empty() && !trades {
                     cut = Some(moved_cut);
-                    listed.extend(shown);
+                    trimmed.listed.extend(shown);
+                    if removed.is_some() {
+                        trimmed.given_back.push(run);
+                    }
                 }
             }
         }
-        cuts.extend(cut);
+        trimmed.cuts.extend(cut);
     }
-    (cuts, listed)
+    trimmed
 }
 
 /// True when `cut` leaves `item` unlisted by `track_words`: its middle cut
@@ -699,11 +727,18 @@ fn listing_keeps(
         // Whole frames: the cut edges are rounded.
         let from_start = (middle(item).min(item.start + need).floor() + 1.0) - run.0;
         let from_end = run.1 - middle(item).max(item.end - need).floor();
+        // One out of reach must not keep the others hidden.
+        if from_start.min(from_end) > budget {
+            continue;
+        }
         if from_start <= from_end {
             need_start = need_start.max(from_start);
         } else {
             need_end = need_end.max(from_end);
         }
+    }
+    if need_start == 0.0 && need_end == 0.0 {
+        return None;
     }
     let start = need_start.max(keeps.0.min(budget - need_end));
     let end = need_end.max(keeps.1.min(budget - need_start));

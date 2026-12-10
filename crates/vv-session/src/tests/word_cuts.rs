@@ -968,3 +968,60 @@ fn a_pause_across_a_clip_edge_is_one_pause() {
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     assert_eq!(plan.cuts, [(29, 71)]);
 }
+
+/// A short kept word right after the sound before a dropped item: the quiet
+/// given back to list it must come off the removal's own cut too.
+#[test]
+fn quiet_given_back_from_a_removal_stays_given_back() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(28.0, 29.0, "e"),
+        item(30.0, 45.0, "brutto"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.152, 1.8, -20.0, 0.9),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[[30, 45]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"]);
+    assert!(listed(&plan, &items[1], 100), "{:?}", plan.cuts);
+}
+
+/// Two short kept words in one pause, one at each end, with room to list
+/// only one: the one the default trim lists is not traded for the other.
+#[test]
+fn listing_one_word_never_hides_a_listed_one() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(27.0, 30.0, "a"),
+        item(68.0, 72.0, "b"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert!(listed(&plan, &items[1], 100), "{:?}", plan.cuts);
+}
+
+/// Two hidden words in one pause, one too far into the quiet to list: the
+/// other is still listed.
+#[test]
+fn a_word_out_of_reach_does_not_stop_listing_another() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(60.0, 64.0, "far"),
+        item(68.0, 72.0, "near"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[2], 100));
+}
