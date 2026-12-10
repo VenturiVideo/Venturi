@@ -611,7 +611,14 @@ pub fn export_timeline(
     let (decoded_tx, decoded_rx) =
         std::sync::mpsc::sync_channel::<Result<Vec<OwnedLayer>, ExportError>>(RENDER_AHEAD_FRAMES);
     let (composed_tx, composed_rx) =
-        std::sync::mpsc::sync_channel::<Result<Vec<u8>, ExportError>>(RENDER_AHEAD_FRAMES);
+        std::sync::mpsc::sync_channel::<Result<Composed, ExportError>>(RENDER_AHEAD_FRAMES);
+    let gpu_target = importer.as_ref().and_then(|importer| {
+        Some(GpuTarget {
+            frames: encoder.shared_frames()?,
+            writer: importer.nv12_writer(),
+        })
+    });
+    let gpu_target = gpu_target.as_ref();
     let resolution = timeline.resolution;
     let output = vv_render::OutputFrame::scaled(out_w, out_h, resolution);
     {
@@ -682,8 +689,9 @@ pub fn export_timeline(
             for decoded in decoded_rx {
                 let t = std::time::Instant::now();
                 let exclusion = decode_exclusion.as_ref().map(|l| l.lock().unwrap());
-                let composed = decoded
-                    .map(|layers| compose_export_frame(compositor, &layers, output, settings));
+                let composed = decoded.and_then(|layers| {
+                    compose_for_encoder(compositor, &layers, output, settings, gpu_target)
+                });
                 drop(exclusion);
                 let copy = vv_render::take_copy_time();
                 progress.lock().unwrap().compose.add(t.elapsed(), copy);
@@ -707,15 +715,18 @@ pub fn export_timeline(
             if cancel.load(Ordering::Relaxed) {
                 return Err(ExportError::Cancelled);
             }
-            let frame_i420 = match composed_rx.recv() {
-                Ok(frame_i420) => frame_i420?,
+            let composed = match composed_rx.recv() {
+                Ok(composed) => composed?,
                 Err(_) => return Err(ExportError::Cancelled),
             };
             let t = std::time::Instant::now();
             let uploaded = encoder.upload_time();
-            encoder
-                .write_video_frame(&frame_i420)
-                .map_err(ExportError::failed)?;
+            match &composed {
+                Composed::I420(frame) => encoder.write_video_frame(frame),
+                Composed::Gpu(frame) => encoder.write_gpu_frame(frame),
+            }
+            .map_err(ExportError::failed)?;
+            drop(composed);
             if let Some(audio) = &mut audio {
                 audio.write_until(&mut encoder, frame + 1)?;
             }
@@ -816,6 +827,7 @@ fn decode_video_frame(
     Ok(layers)
 }
 
+#[cfg(test)]
 fn compose_video_frame(
     compositor: &vv_render::Compositor,
     layers: &[OwnedLayer],
@@ -825,15 +837,84 @@ fn compose_video_frame(
     compositor.render_layers_i420(&layers, output)
 }
 
+/// A composed frame on its way to the encoder.
+enum Composed {
+    I420(Vec<u8>),
+    /// A frame of the encoder's own pool, written on the GPU.
+    Gpu(vv_media::HwFrame),
+}
+
+/// Where the compose stage leaves frames for a Vulkan encoder on its
+/// device, so they never go through system memory (#124).
+struct GpuTarget {
+    frames: vv_media::EncoderFrames,
+    writer: vv_render::video_interop::Nv12Writer,
+}
+
+impl GpuTarget {
+    fn compose(
+        &self,
+        compositor: &vv_render::Compositor,
+        layers: &[vv_render::Layer],
+        output: vv_render::OutputFrame,
+    ) -> Result<Composed, ExportError> {
+        let frame = self.frames.take().map_err(ExportError::failed)?;
+        {
+            let mut lock = frame
+                .lock_vulkan()
+                .ok_or_else(|| ExportError::failed("encoder frame is not a single Vulkan image"))?;
+            let state = lock.state();
+            let image = vv_render::video_interop::ExternalImage {
+                image: state.image,
+                layout: state.layout,
+                set_access: state.set_access,
+                queue_family: state.queue_family,
+                semaphore: state.semaphore,
+                semaphore_value: state.semaphore_value,
+            };
+            compositor.render_layers_nv12_with(layers, output, |nv12| {
+                // SAFETY: an NV12 image of the writer's device (the encoder
+                // was opened on it) of the output's even size, locked with
+                // its state; the encoder waits for the semaphore value the
+                // copy signals.
+                unsafe { self.writer.write(nv12, image, output.width, output.height) }
+            });
+        }
+        Ok(Composed::Gpu(frame))
+    }
+}
+
+#[cfg(test)]
 fn compose_export_frame(
     compositor: &vv_render::Compositor,
     layers: &[OwnedLayer],
     output: vv_render::OutputFrame,
     settings: &ExportSettings,
 ) -> Vec<u8> {
+    match compose_for_encoder(compositor, layers, output, settings, None) {
+        Ok(Composed::I420(frame)) => frame,
+        _ => unreachable!("without a GPU target the frame is read back"),
+    }
+}
+
+/// With `gpu`, the frame is written into one of the encoder's.
+fn compose_for_encoder(
+    compositor: &vv_render::Compositor,
+    layers: &[OwnedLayer],
+    output: vv_render::OutputFrame,
+    settings: &ExportSettings,
+    gpu: Option<&GpuTarget>,
+) -> Result<Composed, ExportError> {
+    let finish = |layers: &[vv_render::Layer]| match gpu {
+        Some(gpu) => gpu.compose(compositor, layers, output),
+        None => Ok(Composed::I420(
+            compositor.render_layers_i420(layers, output),
+        )),
+    };
     let (width, height) = output.timeline_size;
     if !settings.needs_timeline_texture(output.timeline_size) {
-        return compose_video_frame(compositor, layers, output);
+        let layers: Vec<vv_render::Layer> = layers.iter().map(OwnedLayer::as_render).collect();
+        return finish(&layers);
     }
     // Resize the completed timeline so clip positions, masks and effects keep their geometry.
     let layers: Vec<_> = layers.iter().map(OwnedLayer::as_render).collect();
@@ -859,7 +940,7 @@ fn compose_export_frame(
             ..Default::default()
         },
     );
-    compositor.render_layers_i420(&[layer], output)
+    finish(&[layer])
 }
 
 /// Writes the audio mix to the encoder as it arrives, aligned to the video

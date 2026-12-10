@@ -1768,6 +1768,63 @@ fn zero_copy_export_writes_the_same_video() {
     assert!(got == expected, "the videos differ");
 }
 
+/// With the Vulkan encoder on the decoder's device, the composed frame
+/// reaches it without a readback or an upload, and the video is the same.
+/// Skipped where the device cannot do both.
+#[test]
+fn zero_copy_export_to_the_vulkan_encoder_writes_the_same_video() {
+    let vulkan = vec![vv_media::HwDevice::Vulkan(None)];
+    let shares_encoder = zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard)
+        .is_some_and(|(_, _, hw)| {
+            hw.iter().any(|device| match device {
+                vv_media::HwDevice::VulkanShared(shared) => shared.encodes_h264(),
+                _ => false,
+            })
+        });
+    if !shares_encoder || !vv_media::VideoCodec::Vulkan.is_available() {
+        eprintln!("no Vulkan decode and encode on one device here: skipped");
+        return;
+    }
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 60);
+    let dir = TempDir::new("vv-zero-copy-encode");
+    let export = |zero_copy: bool| {
+        let mut settings = ExportSettings::new(dir.join(format!("zero-copy-{zero_copy}.mp4")));
+        settings.audio = None;
+        settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::Vulkan);
+        settings.hw_decode = vulkan.clone();
+        settings.zero_copy = zero_copy;
+        let progress = Mutex::new(ExportProgress::default());
+        export_timeline(
+            &project,
+            timeline_id,
+            &settings,
+            0..60,
+            &progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let progress = progress.into_inner().unwrap();
+        // The encoder uploads only the frames that were read back.
+        assert_eq!(progress.encode.copy.is_zero(), zero_copy);
+        let mut decoder = vv_media::Decoder::open(&settings.output_path).unwrap();
+        std::iter::from_fn(|| decoder.next_frame().unwrap())
+            .map(|(_, frame)| {
+                let chroma = match &frame.chroma {
+                    vv_media::Chroma::Planar { u, v } => [u.clone(), v.clone()],
+                    vv_media::Chroma::Interleaved(uv) => [uv.clone(), Vec::new()],
+                };
+                (frame.y.clone(), chroma)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = export(false);
+    let got = export(true);
+    assert!(expected.len() >= 59);
+    assert_eq!(got.len(), expected.len());
+    assert!(got == expected, "the videos differ");
+}
+
 fn timeline_with_plugin(enabled: bool, audio_clip: bool) -> Timeline {
     let mut audio = Track::new(TrackKind::Audio);
     if audio_clip {

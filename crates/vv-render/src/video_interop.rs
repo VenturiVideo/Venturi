@@ -395,6 +395,16 @@ impl FrameImporter {
         }
     }
 
+    /// For the other direction, on the same device.
+    pub fn nv12_writer(&self) -> Nv12Writer {
+        Nv12Writer {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            raw: self.raw.clone(),
+            family: self.family,
+        }
+    }
+
     fn planes(&self, width: u32, height: u32) -> (wgpu::Texture, wgpu::Texture) {
         let mut pool = self.pool.lock().unwrap();
         if let Some(i) = pool
@@ -567,5 +577,131 @@ impl FrameImporter {
             matrix,
             full_range,
         }
+    }
+}
+
+/// Copies composed frames into images owned by someone else (FFmpeg's
+/// encoder) on the device of a `FrameImporter`.
+pub struct Nv12Writer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    raw: ash::Device,
+    family: u32,
+}
+
+impl Nv12Writer {
+    /// `nv12`: a dense `width` x `height` NV12 frame, as
+    /// `Compositor::render_layers_nv12_with` hands it. Returns at once: the
+    /// copy runs on the queue, and the image's semaphore says when it is
+    /// done.
+    ///
+    /// # Safety
+    /// `image` must be an 8-bit NV12 image of one memory plane of this
+    /// device, `width` x `height` with even sizes, its state as given, and
+    /// stay alive until the copy is done.
+    pub unsafe fn write(
+        &self,
+        nv12: &wgpu::Buffer,
+        mut image: ExternalImage,
+        width: u32,
+        height: u32,
+    ) {
+        let mut transition = self.device.create_command_encoder(&Default::default());
+        transition.transition_resources(
+            std::iter::once(wgpu::BufferTransition {
+                buffer: nv12,
+                state: wgpu::BufferUses::COPY_SRC,
+            }),
+            std::iter::empty(),
+        );
+
+        let dst = vk::Image::from_raw(image.image);
+        let owner = *image.queue_family;
+        let (src_family, dst_family) = if owner == vk::QUEUE_FAMILY_IGNORED {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        } else {
+            (owner, self.family)
+        };
+        let dst_layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        // From UNDEFINED: the whole image is overwritten.
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(dst)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(dst_layout)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .src_queue_family_index(src_family)
+            .dst_queue_family_index(dst_family)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        let (cw, ch) = (width / 2, height / 2);
+        let regions = [
+            (vk::ImageAspectFlags::PLANE_0, 0, width, height),
+            (
+                vk::ImageAspectFlags::PLANE_1,
+                u64::from(width) * u64::from(height),
+                cw,
+                ch,
+            ),
+        ]
+        .map(|(plane, offset, w, h)| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .buffer_row_length(w)
+                .buffer_image_height(h)
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(plane)
+                        .layer_count(1),
+                )
+                .image_extent(vk::Extent3D {
+                    width: w,
+                    height: h,
+                    depth: 1,
+                })
+        });
+        // Raw commands may not share an encoder with wgpu's.
+        let mut copy = self.device.create_command_encoder(&Default::default());
+        // SAFETY: wgpu tracks `nv12` as COPY_SRC; the image is the caller's.
+        unsafe {
+            let src = nv12.as_hal::<Vulkan>().unwrap().raw_handle();
+            copy.as_hal_mut::<Vulkan, _, _>(|encoder| {
+                let cb = encoder.unwrap().raw_handle();
+                self.raw.cmd_pipeline_barrier(
+                    cb,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+                self.raw
+                    .cmd_copy_buffer_to_image(cb, src, dst, dst_layout, &regions);
+            });
+        }
+        *image.layout = dst_layout.as_raw();
+        (image.set_access)(vk::AccessFlags::TRANSFER_WRITE.as_raw().into());
+        if dst_family != vk::QUEUE_FAMILY_IGNORED {
+            *image.queue_family = dst_family;
+        }
+        let buffers = [transition.finish(), copy.finish()];
+        let semaphore = vk::Semaphore::from_raw(image.semaphore);
+        let _submitting = crate::Submitting::new();
+        {
+            // SAFETY: the semaphore is the image's, its values FFmpeg's.
+            let hal_queue = unsafe { self.queue.as_hal::<Vulkan>() }.unwrap();
+            hal_queue.add_wait_semaphore(
+                semaphore,
+                Some(*image.semaphore_value),
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+            *image.semaphore_value += 1;
+            hal_queue.add_signal_semaphore(semaphore, Some(*image.semaphore_value));
+        }
+        self.queue.submit(buffers);
     }
 }
