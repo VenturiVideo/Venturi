@@ -66,12 +66,13 @@ use paste_attributes::PasteAttributesDialog;
 use project_io::*;
 use properties_panel::*;
 use settings::Action;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use timeline_audio::TimelineAudio;
+use vv_core::command::MoveTrack;
 use vv_core::edit::TargetTracks;
 use vv_core::{ClipId, FolderId, FrameIdx, MediaId, TimelineId, Track, TrackKind};
 use vv_session::{export, forced_relink, frame_provider, relink_job, worker};
@@ -3060,20 +3061,92 @@ impl VenturiApp {
     }
 
     pub(crate) fn undo(&mut self) {
-        self.session.history.undo(&mut self.session.project);
-        self.forget_removed_entities();
+        self.go_to_history(self.session.history.position().saturating_sub(1));
     }
 
     pub(crate) fn redo(&mut self) {
-        self.session.history.redo(&mut self.session.project);
-        self.forget_removed_entities();
+        self.go_to_history(self.session.history.position() + 1);
     }
 
     pub(crate) fn go_to_history(&mut self, position: usize) {
+        let current = self.session.history.position();
+        let movement = (current.min(position)..current.max(position))
+            .find_map(|step| self.session.history.track_move_at(step));
+        if movement.is_some()
+            && (self.take.is_some()
+                || self.undo_group_open()
+                || self.timeline_state.gesture_active())
+        {
+            return;
+        }
         self.session
             .history
             .go_to(&mut self.session.project, position);
         self.forget_removed_entities();
+
+        if let Some(movement) = movement {
+            let applied = self.session.history.position();
+            if current.abs_diff(applied) > 1 {
+                // Other history steps can add or remove tracks between moves.
+                self.timeline_state.clear_selection();
+                self.keyframe_editor = Default::default();
+                self.mixer_panel = Default::default();
+                self.close_track_edit_dialogs();
+                if let Some(audio) = &mut self.timeline_audio {
+                    let timelines: HashSet<_> = (current.min(applied)..current.max(applied))
+                        .filter_map(|step| self.session.history.track_move_at(step))
+                        .map(|movement| movement.timeline)
+                        .collect();
+                    for timeline in timelines {
+                        audio.invalidate_track_levels(timeline);
+                    }
+                }
+            } else if current != applied {
+                self.track_order_changed(movement);
+            }
+        }
+    }
+
+    fn move_timeline_track(&mut self, movement: MoveTrack) {
+        if self.take.is_some() || self.undo_group_open() || self.timeline_state.gesture_active() {
+            return;
+        }
+        let project = &mut self.session.project;
+        if !project
+            .timelines
+            .get(movement.timeline)
+            .is_some_and(|tl| movement.is_valid(tl))
+        {
+            return;
+        }
+        self.session.history.do_command(project, Box::new(movement));
+        self.track_order_changed(movement);
+    }
+
+    fn track_order_changed(&mut self, movement: MoveTrack) {
+        let is_audio = self.session.project.timelines[movement.timeline].tracks[movement.to].kind
+            == TrackKind::Audio;
+        if is_audio && let Some(audio) = &mut self.timeline_audio {
+            audio.invalidate_track_levels(movement.timeline);
+        }
+        if self.timeline_id != Some(movement.timeline) {
+            return;
+        }
+        self.timeline_state.remap_track_selection(movement);
+        self.keyframe_editor.remap_track(movement);
+        if is_audio {
+            // Mixer effect windows and meters refer to strip indices.
+            self.mixer_panel = Default::default();
+        }
+        self.close_track_edit_dialogs();
+    }
+
+    fn close_track_edit_dialogs(&mut self) {
+        self.paste_attributes = None;
+        self.preset_dialog = None;
+        self.speed_dialog = None;
+        self.silence_dialog = None;
+        self.timeline_state.silence_preview.clear();
     }
 
     /// Drops the UI's references to timelines, media and folders gone from
@@ -4445,41 +4518,6 @@ impl VenturiApp {
         }
         self.show_silence_dialog(ui.ctx());
 
-        // Targets of the panel: the selected clips by track kind, in order
-        // (track, start). The frame of each is the playhead in its own source
-        // space; the first gives the shown values, the changes go to all of them.
-        let mut video_targets: Vec<PanelTarget> = Vec::new();
-        let mut audio_targets: Vec<PanelTarget> = Vec::new();
-        if let Some(timeline_id) = self.timeline_id {
-            let tl = &self.session.project.timelines[timeline_id];
-            for &(track_index, clip_id) in &self.timeline_state.selected {
-                let Some(track) = tl.tracks.get(track_index) else {
-                    continue;
-                };
-                let Some(clip) = track.clip(clip_id) else {
-                    continue;
-                };
-                let local = (self.timeline_state.playhead - clip.timeline_start)
-                    .clamp(0, clip.timeline_len.saturating_sub(1));
-                let target = PanelTarget {
-                    timeline: timeline_id,
-                    track_index,
-                    clip_id,
-                    source_frame: clip.source_frame_at(clip.timeline_start + local),
-                    timeline_start: clip.timeline_start,
-                    is_solid_color: matches!(clip.source, vv_core::ClipSource::SolidColor),
-                    is_text: matches!(clip.source, vv_core::ClipSource::Text),
-                };
-                match track.kind {
-                    vv_core::TrackKind::Video => video_targets.push(target),
-                    vv_core::TrackKind::Audio => audio_targets.push(target),
-                }
-            }
-        }
-        for targets in [&mut video_targets, &mut audio_targets] {
-            targets.sort_by_key(|t| (t.track_index, t.timeline_start));
-        }
-
         let mut preview_action = None;
         if self.settings.panels.media_pool_open || self.settings.panels.effects_open {
             egui::Panel::left("left_column")
@@ -4633,6 +4671,9 @@ impl VenturiApp {
                         is_playing,
                     );
                     media_drop = drop;
+                    if let Some(movement) = self.timeline_state.track_move_requested.take() {
+                        self.move_timeline_track(movement);
+                    }
                     if let Some((nested_id, clip, at)) = enter_compound {
                         self.enter_compound_timeline(nested_id, at, Some(clip));
                     }
@@ -4698,6 +4739,41 @@ impl VenturiApp {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();
+
+        // Targets of the panel: the selected clips by track kind, in order
+        // (track, start). The frame of each is the playhead in its own source
+        // space; the first gives the shown values, the changes go to all of them.
+        let mut video_targets: Vec<PanelTarget> = Vec::new();
+        let mut audio_targets: Vec<PanelTarget> = Vec::new();
+        if let Some(timeline_id) = self.timeline_id {
+            let tl = &self.session.project.timelines[timeline_id];
+            for &(track_index, clip_id) in &self.timeline_state.selected {
+                let Some(track) = tl.tracks.get(track_index) else {
+                    continue;
+                };
+                let Some(clip) = track.clip(clip_id) else {
+                    continue;
+                };
+                let local = (self.timeline_state.playhead - clip.timeline_start)
+                    .clamp(0, clip.timeline_len.saturating_sub(1));
+                let target = PanelTarget {
+                    timeline: timeline_id,
+                    track_index,
+                    clip_id,
+                    source_frame: clip.source_frame_at(clip.timeline_start + local),
+                    timeline_start: clip.timeline_start,
+                    is_solid_color: matches!(clip.source, vv_core::ClipSource::SolidColor),
+                    is_text: matches!(clip.source, vv_core::ClipSource::Text),
+                };
+                match track.kind {
+                    vv_core::TrackKind::Video => video_targets.push(target),
+                    vv_core::TrackKind::Audio => audio_targets.push(target),
+                }
+            }
+        }
+        for targets in [&mut video_targets, &mut audio_targets] {
+            targets.sort_by_key(|t| (t.track_index, t.timeline_start));
+        }
 
         let (mut pending_effects, mut pending_playhead) =
             self.show_properties_panel(ui, &video_targets, &audio_targets);

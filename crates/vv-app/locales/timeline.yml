@@ -24,6 +24,14 @@ timeline.remove_track:
   en: "Remove track"
   it: "Rimuovi track"
 
+timeline.move_track_up:
+  en: "Move track up"
+  it: "Sposta track in alto"
+
+timeline.move_track_down:
+  en: "Move track down"
+  it: "Sposta track in basso"
+
 timeline.new_video_track:
   en: "+ new Video track"
   it: "+ nuova track Video"

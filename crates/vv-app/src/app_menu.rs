@@ -830,6 +830,7 @@ fn command_label(label: vv_core::CommandLabel) -> std::borrow::Cow<'static, str>
     match label {
         L::AddTrack => t!("history.add_track"),
         L::RemoveTrack => t!("history.remove_track"),
+        L::MoveTrack => t!("history.move_track"),
         L::MuteTrack => t!("history.mute_track"),
         L::SoloTrack => t!("history.solo_track"),
         L::LockTrack => t!("history.lock_track"),

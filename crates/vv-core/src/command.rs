@@ -26,6 +26,7 @@ pub trait Command: std::fmt::Debug + Send + std::any::Any {
 pub enum CommandLabel {
     AddTrack,
     RemoveTrack,
+    MoveTrack,
     MuteTrack,
     SoloTrack,
     LockTrack,
@@ -247,6 +248,18 @@ impl History {
         self.undo_stack.len()
     }
 
+    /// Track move at a zero-based history step, whether applied or redoable.
+    pub fn track_move_at(&self, step: usize) -> Option<MoveTrack> {
+        let command = if let Some(offset) = step.checked_sub(self.position()) {
+            self.redo_stack.iter().rev().nth(offset)?
+        } else {
+            self.undo_stack.get(step)?
+        };
+        (command.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<MoveTrack>()
+            .copied()
+    }
+
     /// Undoes or redoes until the first `position` steps are left applied.
     pub fn go_to(&mut self, project: &mut Project, position: usize) {
         while self.undo_stack.len() > position {
@@ -351,6 +364,52 @@ impl Command for RemoveTrack {
         let tl = &mut project.timelines[self.timeline];
         let index = self.track_index.min(tl.tracks.len());
         tl.tracks.insert(index, track);
+    }
+}
+
+/// Swaps consecutive tracks of the same kind, preserving the other kind's slots.
+#[derive(Debug, Clone, Copy)]
+pub struct MoveTrack {
+    pub timeline: TimelineId,
+    pub from: usize,
+    pub to: usize,
+}
+
+impl MoveTrack {
+    pub fn is_valid(&self, timeline: &Timeline) -> bool {
+        let (first, last) = (self.from.min(self.to), self.from.max(self.to));
+        let Some([first, between @ .., last]) = timeline.tracks.get(first..=last) else {
+            return false;
+        };
+        first.kind == last.kind && between.iter().all(|track| track.kind != first.kind)
+    }
+
+    pub fn map_index(&self, index: usize) -> usize {
+        if index == self.from {
+            self.to
+        } else if index == self.to {
+            self.from
+        } else {
+            index
+        }
+    }
+}
+
+impl Command for MoveTrack {
+    fn label(&self) -> CommandLabel {
+        CommandLabel::MoveTrack
+    }
+
+    fn apply(&mut self, project: &mut Project) {
+        self.undo(project);
+    }
+
+    fn undo(&self, project: &mut Project) {
+        if let Some(timeline) = project.timelines.get_mut(self.timeline)
+            && self.is_valid(timeline)
+        {
+            timeline.tracks.swap(self.from, self.to);
+        }
     }
 }
 
