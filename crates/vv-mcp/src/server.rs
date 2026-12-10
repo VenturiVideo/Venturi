@@ -388,7 +388,7 @@ impl VenturiServer {
 /// The `clean_recording` prompt's message: the task, then `RECIPE`.
 fn clean_recording_text(timeline: Option<&str>) -> String {
     // Clients may send an argument left blank as "".
-    let target = match timeline.map(str::trim).filter(|t| !t.is_empty()) {
+    let target = match timeline.filter(|t| !t.trim().is_empty()) {
         Some(timeline) => format!("timeline `{timeline}`"),
         None => "the timeline of the open project (the active one; ask `get_project` if there \
                  are several)"

@@ -168,3 +168,8 @@ async fn the_clean_recording_prompt_puts_the_recipe_in_a_user_message() {
 fn a_blank_timeline_argument_is_no_argument() {
     assert_eq!(clean_recording_text(Some(" ")), clean_recording_text(None));
 }
+
+#[test]
+fn a_timeline_argument_goes_in_as_given() {
+    assert!(clean_recording_text(Some(" Take ")).contains("timeline ` Take `"));
+}

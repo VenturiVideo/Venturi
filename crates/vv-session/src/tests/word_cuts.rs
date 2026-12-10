@@ -527,6 +527,32 @@ fn an_overlapping_removal_whose_dip_is_in_another_kept_core_is_not_cut() {
     );
 }
 
+/// Two removals around one kept item, both finding its only dip: the
+/// second cut would erase the kept item, so it is not made.
+#[test]
+fn two_dip_cuts_never_erase_the_kept_item_between_them() {
+    let items = [
+        item(97.0, 113.0, "A"),
+        item(100.0, 120.0, "B"),
+        item(107.0, 127.0, "C"),
+    ];
+    let loud = levels(200, 56..57, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 200),
+        media_at_start: 0.0,
+        frames_per_media_sec: 60.0,
+        levels_db: &loud,
+        speech_probs: &[],
+    }];
+    let plan = plan_word_cuts(&items, &[[104, 106], [116, 118]], 0.4, 60.0, 200, &clips);
+    assert_eq!(plan.dropped, ["A"]);
+    assert_eq!(plan.not_removed, ["C"]);
+    let played: FrameIdx = (100..120)
+        .filter(|&f| !plan.cuts.iter().any(|&(s, e)| s <= f && f < e))
+        .count() as FrameIdx;
+    assert!(played > 0, "the kept \"B\" is cut whole: {:?}", plan.cuts);
+}
+
 /// The same pair with flat levels: no dip between two loud stretches, so
 /// nothing is cut for the item — and it answers as not removed.
 #[test]
