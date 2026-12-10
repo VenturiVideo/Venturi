@@ -208,6 +208,22 @@ struct SharedState {
     behind_secs: AtomicU64,
     /// See `RenderAhead::set_viewer_scale`: bits of an `f64`.
     viewer_scale: AtomicU64,
+    zero_copy: Option<ZeroCopy>,
+}
+
+/// Decoding on the compositor's device, where the frames stay
+/// (`RenderAhead::spawn_zero_copy`).
+#[derive(Clone)]
+pub struct ZeroCopy {
+    pub importer: Arc<vv_render::video_interop::FrameImporter>,
+    /// `HwDevice::VulkanShared` on the compositor's device.
+    pub decoder: vv_media::HwDevice,
+    /// Also for frames decoded at full size. Not on an integrated GPU: there
+    /// the copies wait on the same queue behind compositions too slow for
+    /// the frame rate, and FFmpeg waits on the copies before decoding on.
+    pub at_full_size: bool,
+    /// Off while the Playback decoder is not Vulkan: read when a decoder opens.
+    pub enabled: Arc<AtomicBool>,
 }
 
 /// See the module docs. One per `VenturiApp`.
@@ -228,6 +244,28 @@ impl RenderAhead {
         lookahead_secs: f64,
         behind_secs: f64,
     ) -> Self {
+        Self::spawn_zero_copy(
+            project,
+            timeline_id,
+            cache_budget_bytes,
+            proxy,
+            lookahead_secs,
+            behind_secs,
+            None,
+        )
+    }
+
+    /// Like `spawn`, decoding first on `zero_copy`'s device: the frames
+    /// it decodes are cached on the GPU, `video_frame_for` hands them out.
+    pub fn spawn_zero_copy(
+        project: Project,
+        timeline_id: TimelineId,
+        cache_budget_bytes: usize,
+        proxy: Option<ProxyQuality>,
+        lookahead_secs: f64,
+        behind_secs: f64,
+        zero_copy: Option<ZeroCopy>,
+    ) -> Self {
         let shared = Arc::new(SharedState {
             caches: SharedFrameCache::new(),
             target: LiveTarget::still(0),
@@ -236,6 +274,7 @@ impl RenderAhead {
             lookahead_secs: AtomicU64::new(lookahead_secs.max(0.0).to_bits()),
             behind_secs: AtomicU64::new(behind_secs.max(0.0).to_bits()),
             viewer_scale: AtomicU64::new(1f64.to_bits()),
+            zero_copy,
         });
         let (tx, rx) = mpsc::channel();
         let thread_shared = shared.clone();
@@ -371,9 +410,13 @@ impl RenderAhead {
     }
 
     /// The decoded frame for `(media_id, source_frame)`, if already
-    /// cached.
+    /// cached in system memory.
     pub fn get_frame(&self, media_id: MediaId, source_frame: FrameIdx) -> Option<Arc<FrameYuv420>> {
-        self.shared.caches.get(media_id, source_frame)
+        self.shared
+            .caches
+            .get(media_id, source_frame)?
+            .cpu()
+            .cloned()
     }
 
     /// Keyframes stand in for some media: a frame missing may just lie
@@ -416,10 +459,24 @@ impl Drop for RenderAhead {
 impl crate::frame_provider::FrameProvider for RenderAhead {
     fn frame_for(
         &mut self,
-        _project: &Project,
+        project: &Project,
         clip: &vv_core::Clip,
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<FrameYuv420>>, crate::export::ExportError> {
+        Ok(self
+            .video_frame_for(project, clip, timeline_frame)?
+            .and_then(|frame| match frame {
+                crate::frame_provider::VideoFrame::Cpu(frame) => Some(frame),
+                crate::frame_provider::VideoFrame::Gpu(_) => None,
+            }))
+    }
+
+    fn video_frame_for(
+        &mut self,
+        _project: &Project,
+        clip: &vv_core::Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<crate::frame_provider::VideoFrame>, crate::export::ExportError> {
         let Some((media_id, source_frame)) =
             crate::frame_provider::media_source_frame(clip, timeline_frame)
         else {
@@ -434,7 +491,16 @@ impl crate::frame_provider::FrameProvider for RenderAhead {
         self.served_keyframe |= near
             .as_ref()
             .is_some_and(|(_, how)| *how == vv_media::Served::Keyframe);
-        Ok(near.map(|(frame, _)| frame))
+        Ok(near.and_then(|(frame, _)| match frame {
+            vv_media::CachedFrame::Cpu(frame) => {
+                Some(crate::frame_provider::VideoFrame::Cpu(frame))
+            }
+            vv_media::CachedFrame::Gpu(frame) => frame
+                .frame
+                .downcast::<vv_render::GpuYuvFrame>()
+                .ok()
+                .map(crate::frame_provider::VideoFrame::Gpu),
+        }))
     }
 }
 
@@ -645,6 +711,7 @@ fn worker_loop(
             load_secs(&shared.behind_secs),
             &shared.target,
             &pacing,
+            shared.zero_copy.as_ref(),
         );
         retry_immediately = outcome.interrupted;
         shared.caught_up.store(outcome.caught_up, Ordering::Relaxed);
@@ -969,6 +1036,7 @@ fn without_already_cached_chunks(
 /// back and the decoder passed it, or if the cache has a hole
 /// where the decoder thinks it already went through. `went_backward` is decided
 /// once per cycle: per media the order of the segments would dirty it.
+#[cfg(test)]
 fn position_decoder(
     caches: &SharedFrameCache,
     open: &mut HashMap<MediaId, OpenDecoder>,
@@ -980,6 +1048,34 @@ fn position_decoder(
     is_image: bool,
     hw_priority: vv_media::HwPriority,
     max_size: Option<(u32, u32)>,
+) -> Positioned {
+    position_decoder_with(
+        caches,
+        open,
+        media_id,
+        path,
+        segment_start,
+        went_backward,
+        is_all_intra,
+        is_image,
+        hw_priority,
+        max_size,
+        None,
+    )
+}
+
+fn position_decoder_with(
+    caches: &SharedFrameCache,
+    open: &mut HashMap<MediaId, OpenDecoder>,
+    media_id: MediaId,
+    path: &Path,
+    segment_start: FrameIdx,
+    went_backward: bool,
+    is_all_intra: bool,
+    is_image: bool,
+    hw_priority: vv_media::HwPriority,
+    max_size: Option<(u32, u32)>,
+    zero_copy: Option<&ZeroCopy>,
 ) -> Positioned {
     if open.get(&media_id).is_some_and(|o| o.resolved_path != path) {
         open.remove(&media_id);
@@ -1010,7 +1106,7 @@ fn position_decoder(
     // No decoder open for this media: here the real open is
     // unavoidable (first time, or a media different from the one open so far).
     let debug_start = debug_enabled().then(std::time::Instant::now);
-    let Some(mut decoder) = open_decoder(path, is_image, hw_priority, max_size) else {
+    let Some(mut decoder) = open_decoder(path, is_image, hw_priority, max_size, zero_copy) else {
         return Positioned::Failed;
     };
     let secs = segment_start as f64 / decoder.fps().as_f64().max(1e-9);
@@ -1035,17 +1131,68 @@ fn open_decoder(
     is_image: bool,
     hw_priority: vv_media::HwPriority,
     max_size: Option<(u32, u32)>,
+    zero_copy: Option<&ZeroCopy>,
 ) -> Option<Decoder> {
     // An image must be opened with `open_image`, or it would hit EOF after the
     // first frame.
     let opened = if is_image {
         Decoder::open_image(path)
     } else {
-        Decoder::open_with(path, &crate::hw_decode::devices(), hw_priority)
+        let shared = zero_copy
+            .filter(|z| z.enabled.load(Ordering::Relaxed))
+            .filter(|z| z.at_full_size || max_size.is_some())
+            .map(|z| z.decoder.clone());
+        let devices: Vec<vv_media::HwDevice> = shared
+            .into_iter()
+            .chain(crate::hw_decode::devices())
+            .collect();
+        Decoder::open_with(path, &devices, hw_priority)
     };
     let mut decoder = opened.ok()?;
     decoder.set_max_size(max_size);
+    decoder.set_keep_on_gpu(matches!(
+        decoder.hw_device(),
+        Some(vv_media::HwDevice::VulkanShared(_))
+    ));
     Some(decoder)
+}
+
+/// A frame as cached: one left on the GPU is scaled into the compositor's
+/// textures.
+fn cached(
+    frame: vv_media::DecodedFrame,
+    zero_copy: Option<&ZeroCopy>,
+) -> Result<vv_media::CachedFrame, String> {
+    match (frame, zero_copy) {
+        (vv_media::DecodedFrame::Cpu(frame), _) => Ok(vv_media::CachedFrame::Cpu(frame)),
+        (vv_media::DecodedFrame::Gpu(frame), Some(zero_copy)) => {
+            let gpu = crate::export::import_now(&zero_copy.importer, &frame)
+                .map_err(|e| e.to_string())?;
+            let bytes = vv_media::yuv420_frame_bytes(gpu.width(), gpu.height());
+            Ok(vv_media::CachedFrame::Gpu(vv_media::GpuFrame {
+                frame: Arc::new(gpu),
+                bytes,
+            }))
+        }
+        (vv_media::DecodedFrame::Gpu(_), None) => Err("GPU frame without zero-copy".into()),
+    }
+}
+
+/// `decode` (an FFmpeg decode call) under the NVIDIA exclusion
+/// (`FrameImporter::decode_exclusion`), its frame as cached.
+fn decode_cached(
+    zero_copy: Option<&ZeroCopy>,
+    decode: impl FnOnce() -> Result<Option<(FrameIdx, vv_media::DecodedFrame)>, vv_media::MediaError>,
+) -> Result<Option<(FrameIdx, vv_media::CachedFrame)>, String> {
+    let exclusion = zero_copy
+        .and_then(|z| z.importer.decode_exclusion.as_ref())
+        .map(|l| l.lock().unwrap());
+    let decoded = decode().map_err(|e| e.to_string());
+    drop(exclusion);
+    match decoded? {
+        Some((idx, frame)) => Ok(Some((idx, cached(frame, zero_copy)?))),
+        None => Ok(None),
+    }
 }
 
 /// The first frame from `landing` on that the transit towards `segment` must
@@ -1246,6 +1393,7 @@ fn walk_and_fill(
         behind_secs,
         target,
         &RefCell::new(Pacing::default()),
+        None,
     )
 }
 
@@ -1265,6 +1413,7 @@ fn walk_and_fill_paced(
     behind_secs: f64,
     target: &LiveTarget,
     pacing: &RefCell<Pacing>,
+    zero_copy: Option<&ZeroCopy>,
 ) -> WalkOutcome {
     let jumps = target.jumps();
     let Some(timeline) = project.timelines.get(timeline_id) else {
@@ -1428,6 +1577,7 @@ fn walk_and_fill_paced(
         jumps,
         window: &forward_segments,
         hw_priority: vv_media::HwPriority::Normal,
+        zero_copy,
         keyframe_first: paused && target.keyframes_when_behind(),
         pacing,
         // In fast playback the decision on keyframes is taken between cycles:
@@ -1779,7 +1929,9 @@ fn show_landing_first(
     if transit as f64 / throughput <= KEYFRAME_FIRST_AFTER_SECS {
         return;
     }
-    let Ok(Some((keyframe, frame))) = od.decoder.landing_frame() else {
+    let Ok(Some((keyframe, frame))) =
+        decode_cached(ctx.zero_copy, || od.decoder.landing_any_frame())
+    else {
         return;
     };
     if !ctx.caches.contains(media_id, keyframe)
@@ -1849,15 +2001,21 @@ fn fill_keyframes(
             let od = match open.entry(media_id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let Some(decoder) =
-                        open_decoder(&path, item.meta.is_image(), ctx.hw_priority, max_size)
-                    else {
+                    let Some(decoder) = open_decoder(
+                        &path,
+                        item.meta.is_image(),
+                        ctx.hw_priority,
+                        max_size,
+                        ctx.zero_copy,
+                    ) else {
                         break;
                     };
                     e.insert(OpenDecoder::fresh(decoder, path.clone(), is_proxy))
                 }
             };
-            let Ok(Some((keyframe, frame))) = od.decoder.keyframe_before(seek_to) else {
+            let Ok(Some((keyframe, frame))) =
+                decode_cached(ctx.zero_copy, || od.decoder.keyframe_before_any(seek_to))
+            else {
                 break;
             };
             if let Some(t) = debug_start {
@@ -1912,6 +2070,7 @@ struct FillContext<'a> {
     window: &'a [WantedRange],
     /// Behind is `Low`: the HW surfaces go to the window ahead first.
     hw_priority: vv_media::HwPriority,
+    zero_copy: Option<&'a ZeroCopy>,
     /// Paused with keyframes allowed: a seek far from its frame shows the
     /// keyframe it landed on first.
     keyframe_first: bool,
@@ -1968,7 +2127,7 @@ fn fill_segments(
         // Proxy only if enabled and already generated; otherwise the source, until the
         // proxy shows up on disk.
         let (path, is_proxy) = decode_path(item, ctx.proxy);
-        match position_decoder(
+        match position_decoder_with(
             ctx.caches,
             open,
             segment.media_id,
@@ -1979,6 +2138,7 @@ fn fill_segments(
             item.meta.is_image(),
             ctx.hw_priority,
             max_size,
+            ctx.zero_copy,
         ) {
             Positioned::Failed => continue,
             // Going on in sequence towards a segment ahead (a jump shorter
@@ -2058,7 +2218,7 @@ fn fill_segments(
                     Err(_) => break,
                 }
             } else {
-                match od.decoder.next_frame() {
+                match decode_cached(ctx.zero_copy, || od.decoder.next_any_frame()) {
                     Ok(Some((idx, frame))) => {
                         let frame_bytes = frame.byte_len();
                         if idx >= segment.source_start {

@@ -318,6 +318,9 @@ struct VenturiApp {
     /// egui-wgpu device/queue, shared with the compositor: a texture from
     /// another device cannot be registered in egui. `None` in the tests.
     egui_render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// The UI's device is shared with FFmpeg's Vulkan decoders: the timeline
+    /// preview decodes onto it, without a round trip through system memory.
+    zero_copy: Option<render_ahead::ZeroCopy>,
     /// The clip the Color window edits, which its scopes measure while the
     /// playhead is on it.
     scope_target: Option<PanelTarget>,
@@ -539,6 +542,7 @@ impl Default for VenturiApp {
             last_viewer_frame_kind: None,
             viewer_keyframe: false,
             egui_render_state: None,
+            zero_copy: None,
             scope_target: None,
             scope_frame: None,
             scope_generation: 0,
@@ -1583,13 +1587,14 @@ impl VenturiApp {
     /// `sync_render_ahead`/`RenderAhead::update_project`).
     fn spawn_render_ahead_if_needed(&mut self, timeline_id: TimelineId) {
         if self.render_ahead.is_none() {
-            self.render_ahead = Some(render_ahead::RenderAhead::spawn(
+            self.render_ahead = Some(render_ahead::RenderAhead::spawn_zero_copy(
                 self.session.project.clone(),
                 timeline_id,
                 self.settings.cache_budget_bytes,
                 self.settings.proxy(),
                 self.settings.lookahead_secs,
                 self.settings.behind_secs,
+                self.zero_copy.clone(),
             ));
             self.apply_preview_resolution();
             self.render_ahead_generation = self.session.history.generation();
@@ -1946,6 +1951,9 @@ impl VenturiApp {
                 frame_provider::OwnedContent::Video { frame, .. } => {
                     Some((frame.width, frame.height))
                 }
+                frame_provider::OwnedContent::GpuVideo { frame, .. } => {
+                    Some((frame.width(), frame.height()))
+                }
                 _ => None,
             })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
@@ -2098,9 +2106,15 @@ impl VenturiApp {
             .iter()
             .map(frame_provider::OwnedLayer::as_render)
             .collect();
+        let exclusion = self
+            .zero_copy
+            .as_ref()
+            .and_then(|z| z.importer.decode_exclusion.as_ref())
+            .map(|l| l.lock().unwrap());
         let texture = self
             .compositor
             .render_layers_to_texture(&render_layers, output);
+        drop(exclusion);
         drop(render_layers);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut renderer = render_state.renderer.write();
@@ -2506,6 +2520,15 @@ impl VenturiApp {
         vv_media::hw::set_budget_bytes(self.settings.hw_decode_budget_bytes());
         if self.settings.hw_decode != before.hw_decode {
             hw_decode::apply(self.settings.hw_decode);
+            if let Some(zero_copy) = &self.zero_copy {
+                let vulkan_first = matches!(
+                    hw_decode::devices().first(),
+                    Some(vv_media::HwDevice::Vulkan(_))
+                );
+                zero_copy
+                    .enabled
+                    .store(vulkan_first, std::sync::atomic::Ordering::Relaxed);
+            }
             for render_ahead in self.render_aheads() {
                 render_ahead.reopen_decoders();
             }
@@ -5190,19 +5213,44 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
+    let zero_copy = preview_zero_copy(settings.hw_decode);
+    let wgpu_setup = match &zero_copy {
+        Some(device) => eframe::egui_wgpu::WgpuSetupExisting {
+            instance: device.instance.clone(),
+            adapter: device.adapter.clone(),
+            device: device.device.clone(),
+            queue: device.queue.clone(),
+        }
+        .into(),
+        None => eframe::egui_wgpu::WgpuSetupCreateNew {
+            device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+                label: Some("egui wgpu device"),
+                required_limits: vv_render::device_limits(adapter),
+                ..Default::default()
+            }),
+            ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+        }
+        .into(),
+    };
+    let zero_copy = zero_copy.map(|mut device| {
+        let gpu = device.adapter.get_info();
+        // Not known to be needed here: kept from before the export limited
+        // its own to NVENC (#133), until the preview is checked without it.
+        if gpu.vendor == hw_decode::NVIDIA_VENDOR_ID {
+            device.importer.decode_exclusion = Some(Default::default());
+        }
+        render_ahead::ZeroCopy {
+            at_full_size: gpu.device_type != wgpu::DeviceType::IntegratedGpu,
+            importer: std::sync::Arc::new(device.importer),
+            decoder: device.decoder,
+            enabled: std::sync::Arc::new(true.into()),
+        }
+    });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport,
         wgpu_options: eframe::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetupCreateNew {
-                device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
-                    label: Some("egui wgpu device"),
-                    required_limits: vv_render::device_limits(adapter),
-                    ..Default::default()
-                }),
-                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
-            }
-            .into(),
+            wgpu_setup,
             ..Default::default()
         },
         ..Default::default()
@@ -5221,6 +5269,7 @@ fn main() -> eframe::Result<()> {
             });
             theme::apply(&cc.egui_ctx);
             let mut app = VenturiApp::default();
+            app.zero_copy = zero_copy;
             let egui_ctx = cc.egui_ctx.clone();
             let plugin_ctx = egui_ctx.clone();
             vv_plugin::set_restart_waker(std::sync::Arc::new(move || plugin_ctx.request_repaint()));
@@ -5260,6 +5309,29 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// The UI's device, opened with Vulkan video decode when the Playback
+/// decoder is Vulkan; `None` to let eframe open its own.
+fn preview_zero_copy(mode: hw_decode::HwDecodeMode) -> Option<vv_session::export::ZeroCopyDevice> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let gpus = vv_render::vulkan_adapters();
+    let first = hw_decode::resolve(mode, &gpus, false).into_iter().next()?;
+    let vv_media::HwDevice::Vulkan(adapter_name) = first else {
+        return None;
+    };
+    // Auto decodes on the integrated GPU of a hybrid laptop: the UI stays on
+    // the discrete one.
+    let on = |t| gpus.iter().any(|g| g.device_type == t);
+    let decodes_on = gpus.iter().find(|g| Some(&g.name) == adapter_name.as_ref());
+    if decodes_on.is_some_and(|g| g.device_type != wgpu::DeviceType::DiscreteGpu)
+        && on(wgpu::DeviceType::DiscreteGpu)
+    {
+        return None;
+    }
+    vv_session::export::open_zero_copy(adapter_name.as_deref())
 }
 
 /// `vv-app mcp [project.vvproj]`: an MCP server on stdin/stdout, no window.

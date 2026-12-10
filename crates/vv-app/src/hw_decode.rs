@@ -41,7 +41,7 @@ impl HwDecodeMode {
     }
 }
 
-const NVIDIA_VENDOR_ID: u32 = 0x10de;
+pub(crate) const NVIDIA_VENDOR_ID: u32 = 0x10de;
 const INTEL_VENDOR_ID: u32 = 0x8086;
 
 /// Mesa's ANV offers Vulkan video before Gen12 only behind this flag, read

@@ -289,8 +289,10 @@ impl EncoderFrames {
         if ret < 0 {
             return Err(ffmpeg::Error::from(ret).into());
         }
+        let size = (gpu.width(), gpu.height());
         Ok(crate::HwFrame::new(
             &gpu,
+            size,
             vv_core::ColorMatrix::Bt709,
             false,
         ))

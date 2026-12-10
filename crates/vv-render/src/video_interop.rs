@@ -24,6 +24,7 @@ static PRIORITY: [f32; 1] = [1.0];
 
 /// The device, and what FFmpeg needs to use it too.
 pub struct VideoDevice {
+    pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -244,7 +245,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     // adapter reported.
     let open = unsafe {
         hal_adapter.open_with_callback(
-            wgpu::Features::empty(),
+            adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
             &limits,
             &wgpu::MemoryHints::Performance,
             Some(callback),
@@ -258,12 +259,13 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     let Ok(open) = open else {
         return unavailable("device creation failed");
     };
-    // SAFETY: `open` comes from this adapter, with no features.
+    // SAFETY: `open` comes from this adapter, with the features asked here.
     let (device, queue) = unsafe {
         adapter.create_device_from_hal::<Vulkan>(
             open,
             &wgpu::DeviceDescriptor {
                 label: Some("vv-render video device"),
+                required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
                 required_limits: limits,
                 ..Default::default()
             },
@@ -276,6 +278,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         .handle()
         .as_raw();
     Some(VideoDevice {
+        instance,
         adapter,
         device,
         queue,
@@ -340,10 +343,17 @@ impl GpuYuvFrame {
     }
 }
 
+/// Plane pairs kept for reuse: the preview's cache returns them by the
+/// dozen, possibly at a size no longer asked for.
+const POOLED_PLANES: usize = 8;
+
 impl Drop for GpuYuvFrame {
     fn drop(&mut self) {
         if let Some(planes) = self.planes.take() {
-            self.pool.lock().unwrap().push(planes);
+            let mut pool = self.pool.lock().unwrap();
+            if pool.len() < POOLED_PLANES {
+                pool.push(planes);
+            }
         }
     }
 }
@@ -374,6 +384,118 @@ pub struct FrameImporter {
     raw: ash::Device,
     family: u32,
     pool: Arc<Mutex<Vec<(wgpu::Texture, wgpu::Texture)>>>,
+    scaler: std::sync::OnceLock<Scaler>,
+    completer: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Completion>>>,
+}
+
+/// An `import_now` whose semaphore value the host signals once the
+/// submission is done: FFmpeg waits for it before touching the image again.
+struct Completion {
+    index: wgpu::SubmissionIndex,
+    semaphore: vk::Semaphore,
+    value: u64,
+    _keepalive: Box<dyn Send>,
+}
+
+/// Box filter from the planes of an NV12 image into smaller ones.
+struct Scaler {
+    layout: wgpu::BindGroupLayout,
+    y: wgpu::RenderPipeline,
+    uv: wgpu::RenderPipeline,
+}
+
+const SCALER_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+// Source pixels per target pixel; the source size.
+@group(0) @binding(1) var<uniform> params: vec4f;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+// Mean of the source pixels whose centers fall in the target pixel.
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    let scale = params.xy;
+    let size = vec2i(params.zw);
+    let lo = vec2i(ceil(floor(p.xy) * scale - 0.5));
+    let hi = max(vec2i(ceil((floor(p.xy) + 1.0) * scale - 0.5)), lo + 1);
+    var sum = vec4f(0.0);
+    for (var y = lo.y; y < min(hi.y, lo.y + 8); y++) {
+        for (var x = lo.x; x < min(hi.x, lo.x + 8); x++) {
+            sum += textureLoad(src, clamp(vec2i(x, y), vec2i(0), size - 1), 0);
+        }
+    }
+    let n = f32((min(hi.x, lo.x + 8) - lo.x) * (min(hi.y, lo.y + 8) - lo.y));
+    return sum / n;
+}
+"#;
+
+impl Scaler {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vv-render plane scaler"),
+            source: wgpu::ShaderSource::Wgsl(SCALER_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vv-render plane scaler"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vv-render plane scaler"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vv-render plane scaler"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        Self {
+            y: pipeline(wgpu::TextureFormat::R8Unorm),
+            uv: pipeline(wgpu::TextureFormat::Rg8Unorm),
+            layout,
+        }
+    }
 }
 
 impl FrameImporter {
@@ -392,7 +514,239 @@ impl FrameImporter {
             raw: hal_device.raw_device().clone(),
             family,
             pool: Default::default(),
+            scaler: Default::default(),
+            completer: Default::default(),
         }
+    }
+
+    fn complete(&self, completion: Completion) {
+        let sender = self.completer.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Completion>();
+            let (device, raw) = (self.device.clone(), self.raw.clone());
+            std::thread::Builder::new()
+                .name("vv-render import completer".into())
+                .spawn(move || {
+                    for c in rx {
+                        let _ = device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(c.index),
+                            timeout: None,
+                        });
+                        // SAFETY: FFmpeg's timeline semaphore, below `value` until now.
+                        let _ = unsafe {
+                            raw.signal_semaphore(
+                                &vk::SemaphoreSignalInfo::default()
+                                    .semaphore(c.semaphore)
+                                    .value(c.value),
+                            )
+                        };
+                    }
+                })
+                .expect("spawning the import completer");
+            Mutex::new(tx)
+        });
+        let _ = sender.lock().unwrap().send(completion);
+    }
+
+    /// Like `import`, scaled down to `target` (at most the frame's size),
+    /// without staging semaphores on the queue, whose other users (the
+    /// UI's) may submit meanwhile: it waits for the decode on the CPU, and
+    /// the host signals the semaphore value it leaves once the copy is done,
+    /// keeping `keepalive` until then.
+    ///
+    /// # Safety
+    /// As `import`.
+    pub unsafe fn import_now(
+        &self,
+        image: ExternalImage,
+        size: (u32, u32),
+        target: (u32, u32),
+        matrix: vv_core::ColorMatrix,
+        full_range: bool,
+        keepalive: Box<dyn Send>,
+    ) -> Result<GpuYuvFrame, vk::Result> {
+        let semaphore = vk::Semaphore::from_raw(image.semaphore);
+        let values = [*image.semaphore_value];
+        // SAFETY: FFmpeg's timeline semaphore, of this device.
+        unsafe {
+            self.raw.wait_semaphores(
+                &vk::SemaphoreWaitInfo::default()
+                    .semaphores(std::slice::from_ref(&semaphore))
+                    .values(&values),
+                u64::MAX,
+            )
+        }?;
+        let scaler = self.scaler.get_or_init(|| Scaler::new(&self.device));
+        let (width, height) = size;
+        let (tw, th) = (target.0.clamp(1, width), target.1.clamp(1, height));
+        let (y, uv) = self.planes(tw, th);
+        let wrapped_size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // SAFETY: the caller's image, alive and untouched by FFmpeg until
+        // this returns; wgpu never destroys it (drop callback, external
+        // memory) and believes it in RESOURCE, where the barrier below puts it.
+        let source = unsafe {
+            let hal_texture = self.device.as_hal::<Vulkan>().unwrap().texture_from_raw(
+                vk::Image::from_raw(image.image),
+                &wgpu::hal::TextureDescriptor {
+                    label: Some("vv-render decoded image"),
+                    size: wrapped_size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::NV12,
+                    usage: wgpu::TextureUses::RESOURCE,
+                    memory_flags: wgpu::hal::MemoryFlags::empty(),
+                    view_formats: vec![],
+                },
+                Some(Box::new(|| {})),
+                wgpu::hal::vulkan::TextureMemory::External,
+            );
+            self.device.create_texture_from_hal::<Vulkan>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("vv-render decoded image"),
+                    size: wrapped_size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::NV12,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::TextureUses::RESOURCE,
+            )
+        };
+
+        let owner = *image.queue_family;
+        let (src_family, dst_family) = if owner == vk::QUEUE_FAMILY_IGNORED {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        } else {
+            (owner, self.family)
+        };
+        let read_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let barrier = vk::ImageMemoryBarrier::default()
+            .image(vk::Image::from_raw(image.image))
+            .old_layout(vk::ImageLayout::from_raw(*image.layout))
+            .new_layout(read_layout)
+            .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(src_family)
+            .dst_queue_family_index(dst_family)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(1),
+            );
+        let mut transition = self.device.create_command_encoder(&Default::default());
+        // SAFETY: a barrier on the caller's image, in its own command buffer
+        // (raw commands may not share an encoder with wgpu's).
+        unsafe {
+            transition.as_hal_mut::<Vulkan, _, _>(|encoder| {
+                self.raw.cmd_pipeline_barrier(
+                    encoder.unwrap().raw_handle(),
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier],
+                );
+            });
+        }
+        let mut passes = self.device.create_command_encoder(&Default::default());
+        let planes = [
+            (
+                &y,
+                &scaler.y,
+                wgpu::TextureAspect::Plane0,
+                wgpu::TextureFormat::R8Unorm,
+                (width, height),
+            ),
+            (
+                &uv,
+                &scaler.uv,
+                wgpu::TextureAspect::Plane1,
+                wgpu::TextureFormat::Rg8Unorm,
+                (width.div_ceil(2), height.div_ceil(2)),
+            ),
+        ];
+        for (target, pipeline, aspect, format, (sw, sh)) in planes {
+            let view = source.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(format),
+                aspect,
+                ..Default::default()
+            });
+            let params = [
+                sw as f32 / target.width() as f32,
+                sh as f32 / target.height() as f32,
+                sw as f32,
+                sh as f32,
+            ];
+            let buffer = wgpu::util::DeviceExt::create_buffer_init(
+                &self.device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("vv-render plane scaler"),
+                    contents: &params.map(f32::to_ne_bytes).concat(),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            );
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vv-render plane scaler"),
+                layout: &scaler.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let target_view = target.create_view(&Default::default());
+            let mut pass = passes.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vv-render plane scaler"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let index = crate::submit(&self.queue, [transition.finish(), passes.finish()]);
+        drop(source);
+        *image.semaphore_value += 1;
+        self.complete(Completion {
+            index,
+            semaphore,
+            value: *image.semaphore_value,
+            _keepalive: keepalive,
+        });
+        *image.layout = read_layout.as_raw();
+        let mut image = image;
+        (image.set_access)(vk::AccessFlags::SHADER_READ.as_raw().into());
+        if dst_family != vk::QUEUE_FAMILY_IGNORED {
+            *image.queue_family = dst_family;
+        }
+        Ok(GpuYuvFrame {
+            planes: Some((y, uv)),
+            pool: self.pool.clone(),
+            matrix,
+            full_range,
+        })
     }
 
     /// For the other direction, on the same device.
@@ -426,7 +780,9 @@ impl FrameImporter {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })
         };

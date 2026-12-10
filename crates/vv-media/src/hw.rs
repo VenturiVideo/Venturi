@@ -205,7 +205,21 @@ pub(crate) unsafe fn attach(
     if codec.is_null() {
         return None;
     }
+    // SAFETY: a plain field, filled from the stream parameters.
+    let stream_format = unsafe { (*ctx).pix_fmt };
     for device in devices {
+        // Anything else would be downloaded, on the queue the sharer submits
+        // to without FFmpeg's lock (the UI's).
+        if matches!(device, HwDevice::VulkanShared(_))
+            && !matches!(
+                stream_format,
+                ffi::AVPixelFormat::AV_PIX_FMT_YUV420P
+                    | ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
+                    | ffi::AVPixelFormat::AV_PIX_FMT_NV12
+            )
+        {
+            continue;
+        }
         let Some(pix_fmt) = hw_pix_fmt(codec, device.device_type()) else {
             continue;
         };
@@ -499,6 +513,9 @@ pub struct HwFrame {
     frame: ffmpeg::frame::Video,
     pub width: u32,
     pub height: u32,
+    /// The size `Decoder::set_max_size` asks for: scaling it is up to the
+    /// consumer.
+    pub target: (u32, u32),
     pub matrix: vv_core::ColorMatrix,
     pub full_range: bool,
 }
@@ -511,12 +528,14 @@ unsafe impl Sync for HwFrame {}
 impl HwFrame {
     pub(crate) fn new(
         frame: &ffmpeg::frame::Video,
+        target: (u32, u32),
         matrix: vv_core::ColorMatrix,
         full_range: bool,
     ) -> Self {
         Self {
             width: frame.width(),
             height: frame.height(),
+            target,
             frame: reference(frame),
             matrix,
             full_range,
