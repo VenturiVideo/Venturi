@@ -2,26 +2,46 @@
 //! `ToolCall`, submits it to the host and waits for the result.
 
 use base64::Engine;
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, PromptMessage, Role, ServerCapabilities,
+    ServerConfig,
+};
+use rmcp::{
+    ErrorData, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
+    tool_handler, tool_router,
+};
 use vv_session::Session;
 
 use crate::stdout_guard::ProtocolOut;
 use crate::tools::*;
 use crate::{McpHandle, channel, run_headless};
 
-const INSTRUCTIONS: &str = "Venturi is a video editor. Ids (media, timelines, clips, markers) are strings; positions and lengths are integer frames of the timeline (fps in `get_timeline`), only `source_in`/`source_out` are frames of the media.\n\
-Every editing call is one undo step (`undo` reverts it) and locked tracks are never touched; every result describing a timeline carries its `revision`: pass it back as `if_revision` when editing, so an edit computed on a timeline that changed meanwhile is refused instead of landing in the wrong place.\n\
-\n\
-To clean a recording (pauses, retakes, false starts):\n\
-1. `transcribe` the timeline (`detail` `phrases`, the default) and read every phrase. The text has no punctuation and a phrase ends at a pause or a cut, not at a sentence end: one sentence often spans several phrases.\n\
+/// The recording-cleaning steps: in `INSTRUCTIONS` and in the
+/// `clean_recording` prompt, which puts them in the user turn, where small
+/// models follow them better.
+macro_rules! recipe {
+    () => {
+        "1. `transcribe` the timeline (`detail` `phrases`, the default) and read every phrase. The text has no punctuation and a phrase ends at a pause or a cut, not at a sentence end: one sentence often spans several phrases.\n\
 2. List what goes, each with its reason. The goal is a recording that sounds said well in one take: every idea heard once, no abandoned attempt left. False starts: words said, broken off and said AGAIN right after, with the same words or nearly (\"let's open the let's open the file\", \"this command is this command lets us\", \"then then we go\"): drop the broken attempt, keep the restart. It is a false start only when the repetition follows: a sentence said in pieces, with pauses between them and nothing repeated, stays whole (`cut_words` shortens its pauses). Restatements: the same idea said two or more times in a row, even in other words: keep ONE, the most complete and fluent (not necessarily the last), and drop the others whole, never halfway. Repeated takes: a block of sentences said again from the start: keep the best version whole, drop the others whole. Fillers and asides: \"uh\", \"um\", \"okay\", \"so\" where the sentence does not need them, and remarks the speaker makes to themselves, not to the audience. `[?]`: speech the engine did not transcribe, usually a stumble: drop it between a sentence and its restart or next to a false start, keep it inside a kept sentence. Do not drop: a sentence that adds information, even when it opens like an earlier one; a piece that completes or continues the previous phrase, even after a long pause (\"we install it with the\" then \"package manager of course\" is one sentence); the word linking two kept sentences (\"and\", \"so\", \"but\"); the short word right before a restart that stays (\"is\", \"the\", \"a\"): a range starts at the first word of the attempt, not at the word before it. Then read the transcript once more looking ONLY for false starts and restatements (close repetitions, even of one to three words) and add the missed ones. For each doubtful spot `transcribe` its range with `detail` `words` to get the exact words to drop.\n\
 3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases or words as `transcribe` returned them) and the `revision` from the last read as `if_revision`: it drops them and shortens the pauses between the kept words in the same undo step, so no `delete_ranges` and no `find_silences` are needed. Items listed in the result's `not_removed` stayed in the timeline (usually a word whose transcript bounds overlap a kept word with no audible gap between them): do not report them as removed; keep them, or take the overlap with `delete_ranges` at the price of the kept word's edge.\n\
-4. `transcribe` again and read it as a viewer would hear it: every sentence reaches its end, no repetition and no false start is left, no word is cut off or left alone. Fix what remains with one more `cut_words` (or `undo`).\n\
+4. `transcribe` again and read it as a viewer would hear it: every sentence reaches its end, no repetition and no false start is left, no word is cut off or left alone. Fix what remains with one more `cut_words` (or `undo`)."
+    };
+}
+
+const RECIPE: &str = recipe!();
+
+const INSTRUCTIONS: &str = concat!(
+    "Venturi is a video editor. Ids (media, timelines, clips, markers) are strings; positions and lengths are integer frames of the timeline (fps in `get_timeline`), only `source_in`/`source_out` are frames of the media.\n\
+Every editing call is one undo step (`undo` reverts it) and locked tracks are never touched; every result describing a timeline carries its `revision`: pass it back as `if_revision` when editing, so an edit computed on a timeline that changed meanwhile is refused instead of landing in the wrong place.\n\
 \n\
-Details in docs/MCP.md, section Cleaning a recording.";
+To clean a recording (pauses, retakes, false starts):\n",
+    recipe!(),
+    "\n\n\
+Details in docs/MCP.md, section Cleaning a recording."
+);
 
 type ToolReturn = Result<CallToolResult, ErrorData>;
 
@@ -29,6 +49,7 @@ type ToolReturn = Result<CallToolResult, ErrorData>;
 pub struct VenturiServer {
     handle: McpHandle,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 #[tool_router]
@@ -37,6 +58,7 @@ impl VenturiServer {
         Self {
             handle,
             tool_router: Self::tool_router(),
+            prompt_router: Self::prompt_router(),
         }
     }
 
@@ -346,12 +368,51 @@ impl VenturiServer {
     }
 }
 
+#[prompt_router]
+impl VenturiServer {
+    #[prompt(
+        name = "clean_recording",
+        description = "Clean a recording: remove pauses, retakes, false starts and fillers from a timeline"
+    )]
+    async fn clean_recording(
+        &self,
+        Parameters(args): Parameters<CleanRecordingArgs>,
+    ) -> Vec<PromptMessage> {
+        vec![PromptMessage::new_text(
+            Role::User,
+            clean_recording_text(args.timeline.as_deref()),
+        )]
+    }
+}
+
+/// The `clean_recording` prompt's message: the task, then `RECIPE`.
+fn clean_recording_text(timeline: Option<&str>) -> String {
+    // Clients may send an argument left blank as "".
+    let target = match timeline.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(timeline) => format!("timeline `{timeline}`"),
+        None => "the timeline of the open project (the active one; ask `get_project` if there \
+                 are several)"
+            .to_owned(),
+    };
+    format!(
+        "Clean the recording on {target}: remove its pauses, retakes, false starts and fillers \
+         following these steps, then give a short summary of what was removed and why.\n\n\
+         {RECIPE}"
+    )
+}
+
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for VenturiServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("venturi", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("venturi", env!("CARGO_PKG_VERSION")))
+        .with_instructions(INSTRUCTIONS)
     }
 }
 

@@ -274,7 +274,18 @@ To clean a recording (pauses, retakes, false starts):
    reaches its end, no repetition and no false start is left, no word is cut
    off or left alone. Fix what remains with one more `cut_words` (or `undo`).
 
-The same recipe is in the server instructions sent to every client.
+The same recipe is in the server instructions sent to every client, and in
+the `clean_recording` [prompt](#prompts), which puts it in the user turn:
+small models follow it better there.
+
+## Prompts
+
+Besides tools, the server offers MCP prompts: ready-made user messages a
+client inserts into the conversation, usually shown as a slash command.
+
+| Prompt | Arguments | Message |
+|---|---|---|
+| `clean_recording` | `timeline?`: id or name; without it, the active timeline, or the only one | Clean the recording: the [recipe above](#cleaning-a-recording), ending with a short summary of what was removed and why |
 
 ## Transcribing
 

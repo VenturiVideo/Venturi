@@ -868,6 +868,14 @@ pub struct FindSilencesArgs {
     pub apply: bool,
 }
 
+/// Arguments of the `clean_recording` prompt.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct CleanRecordingArgs {
+    /// Timeline id or name; default the active timeline, or the only one.
+    #[serde(default)]
+    pub timeline: Option<String>,
+}
+
 /// Drops transcribed items by words and shortens the pauses in one pass:
 /// the tool for cleaning a recording.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
