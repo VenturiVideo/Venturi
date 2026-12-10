@@ -790,6 +790,17 @@ pub fn track_words<'a>(
                 }
             }
         }
+        // A piece too short to list a word playing through it must not
+        // forget the word: the next piece would list it again.
+        if plain && clip.freeze.is_none() && !clip.disabled {
+            let media_end = clip.media_secs_at(clip.timeline_end(), fps);
+            let carried = last.as_ref().into_iter().flat_map(|last| &last.slots);
+            let carried: Vec<_> = carried
+                .filter(|&&(i, _)| words[i].end > media_end && !slots.iter().any(|&(j, _)| j == i))
+                .copied()
+                .collect();
+            slots.extend(carried);
+        }
         if clip.freeze.is_none()
             && !clip.disabled
             && let Some(analysis) = speech_of(key)

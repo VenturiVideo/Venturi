@@ -432,6 +432,64 @@ fn a_split_clip_lists_a_word_once_spanning_both_halves() {
     assert!((placed[0].end - 27.5).abs() < 1e-9, "{}", placed[0].end);
 }
 
+/// One clip split at frames 25 and 26: the one-frame middle piece plays too
+/// little of the word at media 0.8–1.44 s to list it, but the source runs on
+/// unbroken, so the word is still listed once.
+#[test]
+fn a_word_across_a_one_frame_piece_of_a_split_is_listed_once() {
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path: "split.wav".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 100,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 7,
+        compound: None,
+        folder: None,
+    });
+    let mut audio = vv_core::Track::new(TrackKind::Audio);
+    for (source_in, source_out) in [(0, 25), (25, 26), (26, 50)] {
+        audio.clips.push(Clip::from_source_range(
+            project.alloc_clip_id(),
+            ClipSource::Media(media),
+            source_in,
+            source_out,
+            source_in,
+            Rational::one(),
+        ));
+    }
+    let timeline = project.timelines.insert(Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![audio],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let words = [word(0.8, 1.44, "parola")];
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (7, 0)).then_some(&words[..]),
+        |_| None,
+    );
+    let found: Vec<_> = placed
+        .iter()
+        .map(|w| (w.text.as_str(), w.start.round(), w.end.round()))
+        .collect();
+    assert_eq!(found, [("parola", 20.0, 36.0)]);
+}
+
 /// Two clips back to back on one stream: the first plays media 0–2 s, the
 /// second 2–4 s, at 25 fps — the shape a cut by words leaves: the second
 /// clip starts right where the first one's last word ends.

@@ -259,9 +259,11 @@ To clean a recording (pauses, retakes, false starts):
    missed ones. For each doubtful spot `transcribe` its range with `detail`
    `words` to get the exact words to drop.
 3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases
-   or words as `transcribe` returned them) and the `revision` from the last
-   read as `if_revision`: it drops them and shortens the pauses between the
-   kept words in the same undo step — pauses measured on the audio, every cut
+   or words as `transcribe` returned them) and their `revision` as
+   `if_revision` (every read the ranges come from must have returned that
+   same `revision`; if one differs the timeline changed in between: read
+   again): it drops them and shortens the pauses between the kept words in
+   the same undo step — pauses measured on the audio, every cut
    edge in quiet audio near the boundary, never inside the core of a kept word
    (its outer 0.1 s, the transcript's timing tolerance, and any silence at its
    ends may be cut). No `delete_ranges`, no `find_silences` after it. Ranges
