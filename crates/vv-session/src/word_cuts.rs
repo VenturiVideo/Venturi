@@ -303,7 +303,6 @@ pub fn plan_word_cuts(
     let Trimmed {
         cuts: pauses,
         listed,
-        given_back,
     } = trim_pauses(
         &audio,
         &holes,
@@ -321,10 +320,30 @@ pub fn plan_word_cuts(
     for &(start, end) in &audio.sound {
         guards.extend(subtract(start, end, &dropped_spans));
     }
+    let pause_cut = |(start, end): Span| {
+        let rounded = (start.round() as FrameIdx, end.round() as FrameIdx);
+        let snapped = (
+            snap(rounded.0, &guards, fps, clips),
+            snap(rounded.1, &guards, fps, clips),
+        );
+        [snapped, rounded]
+            .into_iter()
+            .find(|&(s, e)| s < e && !kept_protected_between(s as f64, e as f64, &holes))
+    };
     let mut cuts = Vec::new();
+    // Runs whose moved cut stands for their removals, less the quiet given
+    // back; only once it survives the check above.
+    let mut replaced: Vec<Span> = Vec::new();
+    for pause in pauses {
+        if let Some(cut) = pause_cut(pause.cut) {
+            cuts.push(cut);
+            replaced.extend(pause.replaces);
+        } else if let Some(cut) = pause.default.and_then(pause_cut) {
+            cuts.push(cut);
+        }
+    }
     for (planned_start, planned_end, start, end) in placed {
-        // Its pause cut stands for it, less the quiet given back.
-        if given_back
+        if replaced
             .iter()
             .any(|&(run_start, run_end)| run_start <= start && end <= run_end)
         {
@@ -346,19 +365,6 @@ pub fn plan_word_cuts(
             (start, end)
         };
         if start < end {
-            cuts.push((start, end));
-        }
-    }
-    for (start, end) in pauses {
-        let rounded = (start.round() as FrameIdx, end.round() as FrameIdx);
-        let snapped = (
-            snap(rounded.0, &guards, fps, clips),
-            snap(rounded.1, &guards, fps, clips),
-        );
-        if let Some(&(start, end)) = [snapped, rounded]
-            .iter()
-            .find(|&&(s, e)| s < e && !kept_protected_between(s as f64, e as f64, &holes))
-        {
             cuts.push((start, end));
         }
     }
@@ -595,12 +601,17 @@ type Removal = (Span, Span);
 
 /// What `trim_pauses` gives.
 struct Trimmed {
-    cuts: Vec<Span>,
+    cuts: Vec<PauseCut>,
     /// The kept items shown by moving the quiet kept (`listing_keeps`).
     listed: Vec<Span>,
-    /// The runs whose removals gave quiet back to show an item: the run's
-    /// cut replaces theirs.
-    given_back: Vec<Span>,
+}
+
+struct PauseCut {
+    cut: Span,
+    /// When `cut` was moved to show kept items: the cut it was moved from.
+    default: Option<Span>,
+    /// When the moved run held removals: the run, whose cut replaces theirs.
+    replaces: Option<Span>,
 }
 
 /// The cuts shortening the pauses measured on the audio: every quiet
@@ -625,7 +636,6 @@ fn trim_pauses(
     let mut trimmed = Trimmed {
         cuts: Vec::new(),
         listed: Vec::new(),
-        given_back: Vec::new(),
     };
     if pieces.is_empty() {
         return trimmed;
@@ -682,35 +692,41 @@ fn trim_pauses(
             };
             cut.filter(|&(start, end)| start < end)
         };
-        let mut cut = cut_with(keeps, false);
-        if let Some(default) = cut {
-            let hidden: Vec<&TimelineWord> = kept
+        let Some(default) = cut_with(keeps, false) else {
+            continue;
+        };
+        let mut cut = PauseCut {
+            cut: default,
+            default: None,
+            replaces: None,
+        };
+        let hidden: Vec<&TimelineWord> = kept
+            .iter()
+            .copied()
+            .filter(|&item| hides(default, item, audio))
+            .collect();
+        if !hidden.is_empty()
+            && let Some(moved) = listing_keeps(&hidden, run, keeps, 2.0 * half, audio)
+            && let Some(moved_cut) = cut_with(moved, true)
+        {
+            let shown: Vec<(f64, f64)> = hidden
                 .iter()
-                .copied()
-                .filter(|&item| hides(default, item, audio))
+                .filter(|item| !hides(moved_cut, item, audio))
+                .map(|item| (item.start, item.end))
                 .collect();
-            if !hidden.is_empty()
-                && let Some(moved) = listing_keeps(&hidden, run, keeps, 2.0 * half, audio)
-                && let Some(moved_cut) = cut_with(moved, true)
-            {
-                let shown: Vec<(f64, f64)> = hidden
-                    .iter()
-                    .filter(|item| !hides(moved_cut, item, audio))
-                    .map(|item| (item.start, item.end))
-                    .collect();
-                let trades = kept
-                    .iter()
-                    .any(|item| !hides(default, item, audio) && hides(moved_cut, item, audio));
-                if !shown.is_empty() && !trades {
-                    cut = Some(moved_cut);
-                    trimmed.listed.extend(shown);
-                    if removed.is_some() {
-                        trimmed.given_back.push(run);
-                    }
-                }
+            let trades = kept
+                .iter()
+                .any(|item| !hides(default, item, audio) && hides(moved_cut, item, audio));
+            if !shown.is_empty() && !trades {
+                cut = PauseCut {
+                    cut: moved_cut,
+                    default: Some(default),
+                    replaces: removed.map(|_| run),
+                };
+                trimmed.listed.extend(shown);
             }
         }
-        trimmed.cuts.extend(cut);
+        trimmed.cuts.push(cut);
     }
     trimmed
 }
