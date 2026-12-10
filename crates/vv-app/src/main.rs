@@ -5232,11 +5232,19 @@ fn main() -> eframe::Result<()> {
         }
         .into(),
     };
-    let zero_copy = zero_copy.map(|device| render_ahead::ZeroCopy {
-        at_full_size: device.adapter.get_info().device_type != wgpu::DeviceType::IntegratedGpu,
-        importer: std::sync::Arc::new(device.importer),
-        decoder: device.decoder,
-        enabled: std::sync::Arc::new(true.into()),
+    let zero_copy = zero_copy.map(|mut device| {
+        let gpu = device.adapter.get_info();
+        // Not known to be needed here: kept from before the export limited
+        // its own to NVENC (#133), until the preview is checked without it.
+        if gpu.vendor == hw_decode::NVIDIA_VENDOR_ID {
+            device.importer.decode_exclusion = Some(Default::default());
+        }
+        render_ahead::ZeroCopy {
+            at_full_size: gpu.device_type != wgpu::DeviceType::IntegratedGpu,
+            importer: std::sync::Arc::new(device.importer),
+            decoder: device.decoder,
+            enabled: std::sync::Arc::new(true.into()),
+        }
     });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
