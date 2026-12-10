@@ -132,3 +132,53 @@ fn x264_passes_the_color_check() {
     assert_eq!(VideoCodec::X264.check_colors().unwrap(), None);
     assert!(VideoCodec::X264.is_available());
 }
+
+/// A picture written right after an upload does not reach the frame
+/// uploaded before it. Skipped where there is no Vulkan device.
+#[test]
+fn vulkan_upload_keeps_its_picture_when_the_next_one_is_written() {
+    use ffmpeg::ffi;
+    let (width, height) = (3840, 2160);
+    let Ok(mut frames) = vulkan_frames(width, height) else {
+        eprintln!("no Vulkan device here: skipped");
+        return;
+    };
+    let fill = |nv12: &mut ffmpeg::frame::Video, value: u8| {
+        detach_from_upload(nv12);
+        nv12.data_mut(0).fill(value);
+        nv12.data_mut(1).fill(value);
+    };
+    let mut nv12 = ffmpeg::frame::Video::new(Pixel::NV12, width as u32, height as u32);
+    let mut wrong = Vec::new();
+    for picture in 0..200u8 {
+        fill(&mut nv12, picture);
+        // SAFETY: `frames` is the pool of this size.
+        let gpu = unsafe { upload(frames, &nv12) }.unwrap();
+        fill(&mut nv12, picture + 1);
+        let mut back = ffmpeg::frame::Video::empty();
+        // SAFETY: `back` is blank, `gpu` a frame of the pool.
+        let ret = unsafe { ffi::av_hwframe_transfer_data(back.as_mut_ptr(), gpu.as_ptr(), 0) };
+        assert!(ret >= 0, "download failed");
+        let stride = back.stride(0);
+        let luma = back.data(0);
+        let chroma = back.data(1);
+        let intact = (0..height as usize).all(|y| {
+            luma[y * stride..][..width as usize]
+                .iter()
+                .all(|&v| v == picture)
+        }) && (0..height as usize / 2).all(|y| {
+            chroma[y * stride..][..width as usize]
+                .iter()
+                .all(|&v| v == picture)
+        });
+        if !intact {
+            wrong.push(picture);
+        }
+    }
+    // SAFETY: the reference `vulkan_frames` returned.
+    unsafe { ffi::av_buffer_unref(&mut frames) };
+    assert!(
+        wrong.is_empty(),
+        "pictures overwritten after their upload: {wrong:?}"
+    );
+}
