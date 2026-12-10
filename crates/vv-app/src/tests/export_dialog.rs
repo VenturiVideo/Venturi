@@ -291,15 +291,19 @@ fn wait_for_encoder_checks(dialog: &mut ExportDialog) {
 }
 
 #[test]
-fn preferred_dialog_switches_to_nvenc_only_once_it_passed_its_check() {
+fn preferred_dialog_switches_to_a_gpu_encoder_only_once_it_passed_its_check() {
     let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
     assert_eq!(dialog.settings.video.codec, VideoCodec::X264);
     wait_for_encoder_checks(&mut dialog);
-    let nvenc = VideoCodec::Nvenc.is_available();
-    assert_eq!(dialog.settings.video.codec == VideoCodec::Nvenc, nvenc);
+    let expected = VideoCodec::preferred()
+        .iter()
+        .copied()
+        .find(|codec| codec.is_available())
+        .unwrap_or(VideoCodec::X264);
+    assert_eq!(dialog.settings.video.codec, expected);
 
     let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
-    dialog.nvenc_pending = false;
+    dialog.encoder_pending = false;
     wait_for_encoder_checks(&mut dialog);
     assert_eq!(dialog.settings.video.codec, VideoCodec::X264);
 }

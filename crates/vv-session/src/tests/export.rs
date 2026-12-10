@@ -1103,8 +1103,12 @@ fn white() -> Rgba {
 #[test]
 fn preferred_settings_pick_the_faster_encoders_only_when_available() {
     let settings = ExportSettings::preferred(PathBuf::from("out.mp4"));
-    let nvenc = vv_media::VideoCodec::Nvenc.is_available();
-    assert_eq!(settings.video.codec == vv_media::VideoCodec::Nvenc, nvenc);
+    let expected = vv_media::VideoCodec::preferred()
+        .iter()
+        .copied()
+        .find(|codec| codec.is_available())
+        .unwrap_or(vv_media::VideoCodec::X264);
+    assert_eq!(settings.video.codec, expected);
     assert_eq!(settings.video.preset, settings.video.codec.default_preset());
     let fdk = vv_media::AudioCodec::FdkAac.is_available();
     let audio = settings.audio.expect("audio included by default");

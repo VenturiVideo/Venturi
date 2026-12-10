@@ -70,12 +70,16 @@ impl ExportSettings {
     }
 
     /// Like `new`, but with the fastest encoders available on this
-    /// machine (NVENC, FDK). `new` stays deterministic for the tests.
-    /// Blocks on the NVENC check, up to a second the first time.
+    /// machine (`VideoCodec::preferred`, FDK). `new` stays deterministic
+    /// for the tests. Blocks on the encoders' checks, up to a second each
+    /// the first time.
     pub fn preferred(output_path: PathBuf) -> Self {
         let mut settings = Self::with_preferred_audio(output_path);
-        if vv_media::VideoCodec::Nvenc.is_available() {
-            settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::Nvenc);
+        let available = vv_media::VideoCodec::preferred()
+            .iter()
+            .find(|codec| codec.is_available());
+        if let Some(&codec) = available {
+            settings.video = vv_media::VideoSettings::for_codec(codec);
         }
         settings
     }

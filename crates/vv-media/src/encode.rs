@@ -23,6 +23,17 @@ pub enum VideoCodec {
 impl VideoCodec {
     pub const ALL: [Self; 4] = [Self::X264, Self::Nvenc, Self::VideoToolbox, Self::Vulkan];
 
+    /// The GPU encoders to default to, the first available one: Vulkan
+    /// ahead of NVENC, since it encodes what a Vulkan decoder left on the
+    /// GPU without a copy and without the NVENC lock (#133).
+    pub fn preferred() -> &'static [Self] {
+        if cfg!(target_os = "macos") {
+            &[]
+        } else {
+            &[Self::Vulkan, Self::Nvenc]
+        }
+    }
+
     /// The encoders that can exist on this platform.
     pub fn choices() -> &'static [Self] {
         if cfg!(target_os = "macos") {
