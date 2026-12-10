@@ -68,7 +68,11 @@ From the workspace root:
 ```sh
 cargo build -p vv-app            # debug
 cargo build -p vv-app --release  # release (optimised, much slower to compile)
+cargo build -p vv-app --profile fast-release
 ```
+
+`fast-release` is optimised like release but builds in parallel (no LTO);
+the binary is in `target/fast-release`. For local testing, not for shipping.
 
 The first build is slow (`ffmpeg-next`'s bindgen + compiling `wgpu`);
 subsequent ones are incremental.
