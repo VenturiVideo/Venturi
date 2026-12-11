@@ -240,18 +240,24 @@ To clean a recording (pauses, retakes, false starts):
      (`cut_words` shortens its pauses).
    - **Restatements**: the same idea said two or more times in a row, even in
      other words: keep ONE, the most complete and fluent (not necessarily the
-     last), and drop the others whole, never halfway.
+     last), and drop the others whole, never halfway. A sentence begun again
+     from its opening words right after it ended ("and a counter that is now
+     at eight and a counter that goes up at every change") is a second take
+     of that sentence even when both are complete: keep the more complete
+     one.
    - **Repeated takes**: a block of sentences said again from the start: keep
      the best version whole, drop the others whole.
    - **Fillers and asides**: "uh", "um", "okay", "so" where the sentence does
      not need them, and remarks the speaker makes to themselves, not to the
      audience.
-   - **`[?]`**: speech the engine did not transcribe, usually a stumble: drop
-     it between a sentence and its restart or next to a false start, keep it
-     inside a kept sentence.
+   - **`[?]`**: speech the engine could not transcribe, almost always a
+     stumble or a broken word, and the viewer hears it as one: drop it,
+     wherever it stands. Keep one only in the middle of a sentence that does
+     not read whole without it: a real word may hide there.
 
    Do not drop:
-   - a sentence that adds information, even when it opens like an earlier one.
+   - a sentence that adds information, even when it resembles an earlier one
+     (unless it is a second take, see above).
    - a piece that completes or continues the previous phrase, even after a
      long pause ("we install it with the" then "package manager of course" is
      one sentence).
@@ -321,8 +327,8 @@ The text has no punctuation and no sentence capitals: a phrase ends at a
 pause or a cut, never at a sentence end.
 
 `[?]` marks speech the engine did not transcribe, often a mumble or a false
-start: listen to nothing, just treat it as a fragment to cut unless it sits
-inside a kept sentence.
+start: listen to nothing, just treat it as a fragment to cut, unless the
+sentence around it does not read whole without it.
 
 Phrases are the cheap way to read a whole timeline: repeated takes usually
 sit in phrases of their own, and the gap between two phrases is a gap
