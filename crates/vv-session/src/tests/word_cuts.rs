@@ -1182,3 +1182,54 @@ fn two_listing_moves_never_hide_a_listed_word_together() {
         );
     }
 }
+
+/// A long pause full of clicks: every click goes with the pause.
+#[test]
+fn many_clicks_in_a_long_pause_all_go_with_it() {
+    let items = [item(0.0, 25.0, "uno"), item(1475.0, 1500.0, "due")];
+    let mut regions = vec![(0.0, 1.0, -20.0, 0.9)];
+    // A click every 0.32 s, each with 0.256 s of quiet around it.
+    let mut at = 1.28;
+    while at < 58.5 {
+        regions.push((at, at + 0.064, -20.0, 0.02));
+        at += 0.32;
+    }
+    regions.push((59.0, 60.0, -20.0, 0.9));
+    let (levels_db, speech_probs) = audio(60.0, &regions);
+    let clips = [whole_clip(1500, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 1500, &clips);
+    assert_eq!(plan.cuts, [(29, 1471)]);
+}
+
+/// A short word in the quiet after a word stays listed with exactly
+/// `MIN_PLAYED_SECS` of it played, the most the budget allows.
+#[test]
+fn a_kept_word_listed_by_exactly_its_minimum_played() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(29.5, 34.5, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(32, 75)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// Two short words in the quiet, each listable within the pause budget but
+/// not both: the cheaper one is listed rather than neither.
+#[test]
+fn of_two_hidden_words_too_costly_together_the_cheaper_is_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(29.0, 33.0, "a"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[2], 100));
+}

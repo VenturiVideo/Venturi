@@ -526,8 +526,19 @@ fn absorb_strays(played: &mut [Played], items: &[TimelineWord]) {
         let end = (at..played.len())
             .find(|&i| played[i].quiet)
             .unwrap_or(played.len());
-        let quiet_before = played[..at].iter().rev().take_while(|w| w.quiet).count();
-        let quiet_after = played[end..].iter().take_while(|w| w.quiet).count();
+        // `take(gap)`: absorbed clicks turn quiet, and a pause full of them
+        // would be walked over again for each.
+        let quiet_before = played[..at]
+            .iter()
+            .rev()
+            .take(gap)
+            .take_while(|w| w.quiet)
+            .count();
+        let quiet_after = played[end..]
+            .iter()
+            .take(gap)
+            .take_while(|w| w.quiet)
+            .count();
         let (from, to) = (played[at].from, played[end - 1].to);
         let stray = end - at <= longest
             && quiet_before >= gap
@@ -820,9 +831,10 @@ fn hidden_by(cuts: &[Span], item: &TimelineWord, audio: &AudioMap) -> bool {
 
 /// The quiet to keep at each end of `run` so `track_words` still lists the
 /// `hidden` items, each from its nearer end, the other end keeping less to
-/// stay within `budget`; `None` when that is not enough. Parakeet often puts
-/// a short word in the quiet next to its sound, which the default `keeps`
-/// would cut away.
+/// stay within `budget`; `None` when not one of them fits. When not all fit,
+/// the cheapest are listed: the costlier lie further into the quiet, where
+/// Parakeet misplaced them. Parakeet often puts a short word in the quiet
+/// next to its sound, which the default `keeps` would cut away.
 fn listing_keeps(
     hidden: &[&TimelineWord],
     run: (f64, f64),
@@ -830,20 +842,29 @@ fn listing_keeps(
     budget: f64,
     audio: &AudioMap,
 ) -> Option<(f64, f64)> {
+    // `(keep from the start, keep from the end)`, one of them 0.
+    let mut needs: Vec<(f64, f64)> = hidden
+        .iter()
+        .map(|item| {
+            let need = audio.min_played(middle(item));
+            // Whole frames: the cut edges are rounded. Only the middle has
+            // to lie strictly before the cut.
+            let from_start =
+                (middle(item).floor() + 1.0).min((item.start + need - 1e-6).ceil()) - run.0;
+            let from_end = run.1 - middle(item).max(item.end - need).floor();
+            if from_start <= from_end {
+                (from_start, 0.0)
+            } else {
+                (0.0, from_end)
+            }
+        })
+        .collect();
+    needs.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
     let (mut need_start, mut need_end) = (0.0_f64, 0.0_f64);
-    for item in hidden {
-        let need = audio.min_played(middle(item));
-        // Whole frames: the cut edges are rounded.
-        let from_start = (middle(item).min(item.start + need).floor() + 1.0) - run.0;
-        let from_end = run.1 - middle(item).max(item.end - need).floor();
-        // One out of reach must not keep the others hidden.
-        if from_start.min(from_end) > budget {
-            continue;
-        }
-        if from_start <= from_end {
-            need_start = need_start.max(from_start);
-        } else {
-            need_end = need_end.max(from_end);
+    for (start, end) in needs {
+        let (with_start, with_end) = (need_start.max(start), need_end.max(end));
+        if with_start + with_end <= budget {
+            (need_start, need_end) = (with_start, with_end);
         }
     }
     if need_start == 0.0 && need_end == 0.0 {
@@ -851,7 +872,7 @@ fn listing_keeps(
     }
     let start = need_start.max(keeps.0.min(budget - need_end));
     let end = need_end.max(keeps.1.min(budget - need_start));
-    (need_start + need_end <= budget).then_some((start.max(0.0), end.max(0.0)))
+    Some((start.max(0.0), end.max(0.0)))
 }
 
 /// A removal's edge: the nearest quiet audio within `QUIET_EDGE_SECS`, else
