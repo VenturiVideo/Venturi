@@ -1006,7 +1006,7 @@ impl VenturiApp {
             .show(ui.ctx(), |ui| {
                 let details_id = egui::Id::new("export_details_open");
                 let mut details = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
-                ui.set_width(if details { 520.0 } else { 360.0 });
+                ui.set_width(520.0);
                 if let Some(name) = &file_name {
                     ui.label(egui::RichText::new(name).strong());
                     ui.add_space(4.0);
@@ -1038,8 +1038,30 @@ impl VenturiApp {
                     });
                 }
 
+                ui.add_space(6.0);
+                let toggle = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let side = ui.spacing().icon_width;
+                        let (_, icon) =
+                            ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+                        let openness = ui.ctx().animate_bool(details_id, details);
+                        egui::collapsing_header::paint_default_icon(ui, openness, &icon);
+                        let label = ui.add(
+                            egui::Label::new(t!("project.export_details"))
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        );
+                        icon.union(label)
+                    })
+                    .inner
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if toggle.clicked() {
+                    details = !details;
+                    ui.data_mut(|d| d.insert_temp(details_id, details));
+                }
                 if details {
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     pipeline.show(ui);
                 }
 
@@ -1062,13 +1084,6 @@ impl VenturiApp {
                 // `horizontal` first: a bare right-to-left layout takes all the
                 // height left and stretches the window.
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(details, t!("project.export_details"))
-                        .clicked()
-                    {
-                        details = !details;
-                        ui.data_mut(|d| d.insert_temp(details_id, details));
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !done && ui.button(t!("common.cancel")).clicked() {
                             self.session.cancel_export(state.job);
