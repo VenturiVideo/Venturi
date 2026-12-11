@@ -12,6 +12,8 @@ mod media_tree;
 pub mod relink_job;
 mod session;
 pub mod silence;
+pub mod transcript;
+pub mod word_cuts;
 pub mod worker;
 
 pub use jobs::{JobId, OtioMerged, RelinkEnd, SessionEvent, Waker, file_label};

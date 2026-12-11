@@ -247,3 +247,6 @@ about.version:
 about.author:
   en: "Author: %{author}"
   it: "Autore: %{author}"
+about.transcription_model:
+  en: "Transcription model: license"
+  it: "Modello di trascrizione: licenza"

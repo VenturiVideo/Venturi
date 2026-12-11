@@ -298,3 +298,431 @@ fn export_runs_in_the_background_and_reports_its_state() {
         crate::Dispatch::Handled(Ok(_))
     ));
 }
+
+#[test]
+fn transcribe_refuses_what_it_cannot_transcribe() {
+    let dir = test_dir("transcribe-args");
+    let mut session = Session::default();
+    let audio = media_id(&import(&mut session, &[&silence_then_tone(&dir)]));
+    let video = media_id(&import(&mut session, &[&numbered_frames(&dir)]));
+    let args = |media: &str, stream, start, end| TranscribeArgs {
+        media_id: Some(media.into()),
+        stream,
+        timeline_id: None,
+        track: None,
+        start,
+        end,
+        language: None,
+        detail: None,
+        pause: None,
+    };
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&audio, Some(1), None, None))
+        ),
+        "the media has 1 audio streams"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&video, None, None, None))
+        ),
+        "the media has 0 audio streams"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(args(&audio, None, Some(10), Some(10)))
+        ),
+        "empty range 10..10"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(TranscribeArgs {
+                pause: Some(0),
+                ..args(&audio, None, None, None)
+            })
+        ),
+        "`pause` must be at least one frame"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(TranscribeArgs {
+                media_id: None,
+                ..args(&audio, None, None, None)
+            })
+        ),
+        "pass either `media_id` or `timeline_id`"
+    );
+
+    let timeline = timeline_from(&mut session, &audio);
+    let on_timeline = |track: Option<&str>, stream| TranscribeArgs {
+        media_id: None,
+        timeline_id: Some(timeline.clone()),
+        track: track.map(Into::into),
+        ..args(&audio, stream, None, None)
+    };
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(on_timeline(None, Some(0)))
+        ),
+        "`stream` is for `media_id`: each clip plays its own"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(on_timeline(Some("V1"), None))
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert!(
+        error(
+            &mut session,
+            ToolCall::Transcribe(on_timeline(Some("A9"), None))
+        )
+        .starts_with("no track \"A9\"")
+    );
+}
+
+#[test]
+fn transcript_language_depends_on_the_engine() {
+    use vv_session::transcript::Engine;
+    assert_eq!(
+        transcript_language(Engine::Ctc, Some("xx")).err().unwrap(),
+        "no model for `xx`: pass one of en, es, fr, de, it, pt, nl, pl, ru, hu, el"
+    );
+    assert!(
+        transcript_language(Engine::Parakeet, Some("sv"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        transcript_language(Engine::Parakeet, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        transcript_language(Engine::Ctc, Some("it"))
+            .unwrap()
+            .map(|l| l.code),
+        Some("it")
+    );
+}
+
+/// Times in frames.
+fn word(start: f64, end: f64, text: &str, confidence: f32) -> FrameWord {
+    FrameWord {
+        start,
+        end,
+        text: text.into(),
+        confidence,
+        clip: None,
+    }
+}
+
+#[test]
+fn transcript_comes_as_phrases_or_word_tuples() {
+    let words = [
+        word(25.0, 30.0, "dalle", 0.99),
+        word(32.5, 37.5, "nove", 0.9),
+        word(62.5, 67.5, "dalle", 0.5),
+        word(68.75, 75.0, "nove", 0.123),
+    ];
+    let (key, fields, phrases) = transcript_items(&words, TranscriptDetail::Phrases, 12);
+    assert_eq!((key, fields), ("phrases", &["s", "e", "text"][..]));
+    assert_eq!(
+        serde_json::to_string(&phrases).unwrap(),
+        r#"[[25,38,"dalle nove"],[62,75,"dalle nove"]]"#
+    );
+    let (_, _, one) = transcript_items(&words, TranscriptDetail::Phrases, 26);
+    assert_eq!(one.len(), 1);
+    let exact_pause = [word(60.0, 61.5, "a", 1.0), word(91.5, 96.0, "b", 1.0)];
+    let (_, _, split) = transcript_items(&exact_pause, TranscriptDetail::Phrases, 30);
+    assert_eq!(
+        split.len(),
+        2,
+        "a silence as long as `pause` ends the phrase"
+    );
+    let across_a_cut = [
+        FrameWord {
+            clip: Some(vv_core::ClipId(1)),
+            ..word(0.0, 5.0, "a", 1.0)
+        },
+        FrameWord {
+            clip: Some(vv_core::ClipId(2)),
+            ..word(5.0, 9.0, "b", 1.0)
+        },
+    ];
+    let (_, _, cut) = transcript_items(&across_a_cut, TranscriptDetail::Phrases, 30);
+    assert_eq!(cut.len(), 2, "a cut ends the phrase");
+
+    let (key, fields, full) = transcript_items(&words, TranscriptDetail::Full, 12);
+    assert_eq!((key, fields), ("words", &["s", "e", "w", "c"][..]));
+    assert_eq!(
+        serde_json::to_string(&full[3]).unwrap(),
+        r#"[68,75,"nove",12]"#
+    );
+    let (_, _, plain) = transcript_items(&words, TranscriptDetail::Words, 12);
+    assert_eq!(
+        serde_json::to_string(&plain[0]).unwrap(),
+        r#"[25,30,"dalle"]"#
+    );
+}
+
+fn spell(texts: &[&str]) -> Vec<String> {
+    plain_spellings(texts.iter().copied())
+}
+
+#[test]
+fn guessed_punctuation_is_stripped_from_word_ends() {
+    assert_eq!(
+        spell(&[
+            "prima,",
+            "poi",
+            "completamente...",
+            "fine…",
+            "davvero?!",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]),
+        [
+            "prima",
+            "poi",
+            "completamente",
+            "fine",
+            "davvero",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]
+    );
+}
+
+#[test]
+fn the_unheard_marker_is_kept_as_is() {
+    assert_eq!(spell(&["io.", "[?]", "Rimuovo"]), ["io", "[?]", "rimuovo"]);
+}
+
+#[test]
+fn a_capital_after_a_guessed_sentence_end_is_lowercased() {
+    assert_eq!(
+        spell(&["E", "se", "io.", "Rimuovo", "preso.", "Perdo,", "cancello"]),
+        ["e", "se", "io", "rimuovo", "preso", "perdo", "cancello"]
+    );
+    assert_eq!(spell(&["stato.", "È", "così"]), ["stato", "è", "così"]);
+}
+
+#[test]
+fn acronyms_mixed_case_and_mid_sentence_names_keep_their_case() {
+    assert_eq!(
+        spell(&[
+            "file.",
+            "TF",
+            "con",
+            "Terraform.",
+            "OpenTofu",
+            "e",
+            "Debian"
+        ]),
+        ["file", "TF", "con", "Terraform", "OpenTofu", "e", "Debian"]
+    );
+    // A comma is no sentence end.
+    assert_eq!(spell(&["Roma,", "Milano"]), ["roma", "Milano"]);
+}
+
+#[test]
+fn a_punctuation_only_word_is_left_empty_and_still_ends_the_sentence() {
+    assert_eq!(spell(&["fine", "...", "Poi"]), ["fine", "", "poi"]);
+}
+
+/// Synthesized speech with pauses at 0–1.04 s, 2.87–4.27 s and 5.41 s–end.
+fn speech_fixture() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../vv-session/src/tests/fixtures/speech.opus")
+}
+
+fn silences(timeline: &str) -> FindSilencesArgs {
+    FindSilencesArgs {
+        timeline_id: timeline.into(),
+        if_revision: None,
+        track: None,
+        clip_ids: None,
+        language: None,
+        threshold: None,
+        min_silence_secs: None,
+        head_secs: None,
+        tail_secs: None,
+        apply: false,
+    }
+}
+
+#[test]
+fn find_silences_lists_the_pauses_then_removes_them() {
+    let mut session = Session::default();
+    let media = media_id(&import(&mut session, &[&speech_fixture()]));
+    let timeline = timeline_from(&mut session, &media);
+    insert(&mut session, &timeline, &media, 0);
+    let length = |session: &Session| {
+        let id = crate::ids::timeline_id(&session.project, &timeline).unwrap();
+        session.project.timelines[id].total_frames()
+    };
+    let before = length(&session);
+
+    let found = run_deferred(&mut session, ToolCall::FindSilences(silences(&timeline)))
+        .unwrap()
+        .value;
+    let defaults = vv_session::silence::SilenceParams::default();
+    assert_eq!(
+        found["params"]["min_silence_secs"],
+        defaults.min_silence_secs
+    );
+    assert_eq!(found["applied"], false);
+    let ranges = found["ranges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 3, "{ranges:?}");
+    assert_eq!(
+        ranges[0][0], 0,
+        "the pause before the first word is cut whole"
+    );
+    assert_eq!(length(&session), before);
+
+    // The analysis is kept: the second call answers at once.
+    let applied = ok(
+        &mut session,
+        ToolCall::FindSilences(FindSilencesArgs {
+            if_revision: Some(found["revision"].as_str().unwrap().into()),
+            apply: true,
+            ..silences(&timeline)
+        }),
+    );
+    assert_eq!(applied["ranges"], found["ranges"]);
+    assert_eq!(applied["applied"], true);
+    let removed = applied["total_frames"].as_i64().unwrap();
+    assert!(removed > 0);
+    assert_eq!(length(&session), before - removed);
+
+    ok(&mut session, ToolCall::Undo);
+    assert_eq!(length(&session), before);
+}
+
+#[test]
+fn find_silences_refuses_what_it_cannot_analyze() {
+    let dir = test_dir("find-silences-args");
+    let mut session = Session::default();
+    let video = media_id(&import(&mut session, &[&numbered_frames(&dir)]));
+    let timeline = timeline_from(&mut session, &video);
+    insert(&mut session, &timeline, &video, 0);
+    let call = |args| ToolCall::FindSilences(args);
+    assert_eq!(
+        error(&mut session, call(silences(&timeline))),
+        "no audio clip of a media file to analyze"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                track: Some("V1".into()),
+                ..silences(&timeline)
+            })
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                track: Some("A1".into()),
+                clip_ids: Some(vec![]),
+                ..silences(&timeline)
+            })
+        ),
+        "pass either `track` or `clip_ids`"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                threshold: Some(1.5),
+                ..silences(&timeline)
+            })
+        ),
+        "`threshold` must be between 0 and 1"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(FindSilencesArgs {
+                head_secs: Some(-0.1),
+                ..silences(&timeline)
+            })
+        ),
+        "`head_secs` must be 0 or more"
+    );
+    assert!(!call(silences(&timeline)).mutates());
+    assert!(
+        call(FindSilencesArgs {
+            apply: true,
+            ..silences(&timeline)
+        })
+        .mutates()
+    );
+}
+
+fn cut_words(timeline: &str) -> CutWordsArgs {
+    CutWordsArgs {
+        timeline_id: timeline.into(),
+        if_revision: None,
+        track: None,
+        language: None,
+        remove: Vec::new(),
+        max_pause: None,
+    }
+}
+
+#[test]
+fn cut_words_refuses_bad_arguments() {
+    let mut session = Session::default();
+    let timeline = ok(&mut session, ToolCall::CreateTimeline(create("T")))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call = |args| ToolCall::CutWords(args);
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                track: Some("V1".into()),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                max_pause: Some(0.0),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`max_pause` must be more than 0"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                remove: vec![[5, 5]],
+                ..cut_words(&timeline)
+            })
+        ),
+        "invalid range [5, 5)"
+    );
+    assert_eq!(
+        error(&mut session, call(cut_words(&timeline))),
+        "no audio clip of a media file to analyze"
+    );
+    assert!(call(cut_words(&timeline)).mutates());
+}

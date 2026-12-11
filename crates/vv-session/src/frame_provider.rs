@@ -10,6 +10,14 @@ use vv_media::FrameYuv420;
 
 use crate::export::ExportError;
 
+/// A decoded frame, on the GPU when the export's decoders share the
+/// compositor's device.
+#[derive(Clone)]
+pub enum VideoFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(Arc<vv_render::GpuYuvFrame>),
+}
+
 /// `&mut self`: the export keeps the decoders open.
 pub trait FrameProvider {
     /// `Ok(None)` = not available now (preview: not cached yet;
@@ -21,6 +29,18 @@ pub trait FrameProvider {
         clip: &Clip,
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<FrameYuv420>>, ExportError>;
+
+    /// Like `frame_for`, possibly left on the GPU.
+    fn video_frame_for(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<VideoFrame>, ExportError> {
+        Ok(self
+            .frame_for(project, clip, timeline_frame)?
+            .map(VideoFrame::Cpu))
+    }
 
     /// The composed frame of `nested` (the nested timeline of a compound
     /// clip) at `local_frame`, as a GPU texture. `None` from the default
@@ -130,6 +150,11 @@ pub enum OwnedContent {
         /// Native resolution of the media (not of the proxy): the units of the crop.
         source_size: (u32, u32),
     },
+    /// As `Video`, decoded into the compositor's device.
+    GpuVideo {
+        frame: Arc<vv_render::GpuYuvFrame>,
+        source_size: (u32, u32),
+    },
     /// Compound clip composed on the GPU (see `FrameProvider::compound_texture`).
     Texture {
         texture: vv_render::PooledTexture,
@@ -147,6 +172,10 @@ impl OwnedLayer {
         let content = match &self.content {
             OwnedContent::Video { frame, source_size } => vv_render::LayerContent::Video {
                 frame: as_render_yuv_frame(frame),
+                source_size: *source_size,
+            },
+            OwnedContent::GpuVideo { frame, source_size } => vv_render::LayerContent::GpuVideo {
+                frame,
                 source_size: *source_size,
             },
             OwnedContent::Texture {
@@ -178,6 +207,13 @@ impl OwnedLayer {
             (
                 OwnedContent::Video { frame, source_size },
                 OwnedContent::Video {
+                    frame: frame2,
+                    source_size: source_size2,
+                },
+            ) => Arc::ptr_eq(frame, frame2) && source_size == source_size2,
+            (
+                OwnedContent::GpuVideo { frame, source_size },
+                OwnedContent::GpuVideo {
                     frame: frame2,
                     source_size: source_size2,
                 },
@@ -243,6 +279,15 @@ impl FrameProvider for GpuCompounds<'_> {
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<FrameYuv420>>, ExportError> {
         self.inner.frame_for(project, clip, timeline_frame)
+    }
+
+    fn video_frame_for(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<VideoFrame>, ExportError> {
+        self.inner.video_frame_for(project, clip, timeline_frame)
     }
 
     fn compound_texture(
@@ -457,14 +502,14 @@ fn clip_content(
         return Ok(ClipContent::Texture(texture));
     }
     Ok(provider
-        .frame_for(project, clip, timeline_frame)?
-        .map_or(ClipContent::None, ClipContent::Yuv))
+        .video_frame_for(project, clip, timeline_frame)?
+        .map_or(ClipContent::None, ClipContent::Frame))
 }
 
 /// The already obtained content of a clip, see `clip_content`.
 enum ClipContent {
     None,
-    Yuv(Arc<FrameYuv420>),
+    Frame(VideoFrame),
     Texture(vv_render::PooledTexture),
 }
 
@@ -512,7 +557,12 @@ fn build_layer(
             let source_size = clip_source_size(project, clip, timeline_size);
             match content {
                 ClipContent::None => return None,
-                ClipContent::Yuv(frame) => OwnedContent::Video { frame, source_size },
+                ClipContent::Frame(VideoFrame::Cpu(frame)) => {
+                    OwnedContent::Video { frame, source_size }
+                }
+                ClipContent::Frame(VideoFrame::Gpu(frame)) => {
+                    OwnedContent::GpuVideo { frame, source_size }
+                }
                 ClipContent::Texture(texture) => OwnedContent::Texture {
                     texture,
                     source_size,

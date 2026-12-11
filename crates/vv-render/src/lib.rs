@@ -5,15 +5,44 @@ pub mod compositor;
 pub mod scopes;
 mod smooth_cut;
 pub mod text;
+pub mod video_interop;
 
 pub use compositor::{
     Compositor, Layer, LayerContent, OutputFrame, PooledTexture, YuvChroma, YuvFrame,
     device_limits, fit_output_size, take_copy_time,
 };
 pub use scopes::{ScopeKind, Scopes};
+pub use video_interop::GpuYuvFrame;
 /// Re-exported: whoever owns a texture for `LayerContent::Texture` must use the
 /// same wgpu version as the compositor.
 pub use wgpu;
+
+/// Holds `video_interop::WGPU_QUEUE`: FFmpeg may submit to the same queue
+/// from its threads, and `video_interop` stages semaphores for the
+/// queue's next submit, which must be its own.
+pub(crate) struct Submitting;
+
+impl Submitting {
+    pub(crate) fn new() -> Self {
+        video_interop::WGPU_QUEUE.lock();
+        Self
+    }
+}
+
+impl Drop for Submitting {
+    fn drop(&mut self) {
+        video_interop::WGPU_QUEUE.unlock();
+    }
+}
+
+/// Every submit of this crate goes through here.
+pub(crate) fn submit(
+    queue: &wgpu::Queue,
+    buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
+) -> wgpu::SubmissionIndex {
+    let _submitting = Submitting::new();
+    queue.submit(buffers)
+}
 
 /// The Vulkan adapters of the machine, without opening them.
 pub fn vulkan_adapters() -> Vec<wgpu::AdapterInfo> {
