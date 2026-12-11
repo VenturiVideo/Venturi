@@ -1333,6 +1333,7 @@ fn two_listing_moves_never_hide_a_listed_word_together() {
         frames_per_media_sec: FPS,
         levels_db: &levels_db,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     for word in [&items[0], &items[1], &items[2], &items[4]] {
