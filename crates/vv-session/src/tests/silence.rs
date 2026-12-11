@@ -410,7 +410,7 @@ fn word(start: f64, end: f64, text: &str) -> Word {
 #[test]
 fn a_speech_run_with_no_words_is_marked_unheard() {
     let speech = analysis(&[(0.9, -20.0, 20)]);
-    let words = with_unheard_words(&[], &speech);
+    let words = with_unheard_words(&[], &speech, &[]);
     assert_eq!(words.len(), 1, "{words:?}");
     assert_eq!(words[0].text, "[?]");
     assert_eq!(words[0].confidence, 0.0);
@@ -421,7 +421,7 @@ fn a_speech_run_with_no_words_is_marked_unheard() {
 fn speech_fully_covered_by_words_is_not_marked() {
     let speech = analysis(&[(0.9, -20.0, 20)]);
     let words = [word(0.0, 0.32, "uno"), word(0.30, 0.64, "due")];
-    let marked = with_unheard_words(&words, &speech);
+    let marked = with_unheard_words(&words, &speech, &[]);
     assert_eq!(marked.len(), 2, "{marked:?}");
     assert!(!marked.iter().any(|w| w.text == "[?]"));
 }
@@ -431,7 +431,7 @@ fn an_uncovered_part_shorter_than_the_minimum_is_not_marked() {
     let speech = analysis(&[(0.9, -20.0, 30)]);
     // 0.2 s uncovered between the two words, widened by 0.1 s each side.
     let words = [word(0.0, 0.3, "uno"), word(0.7, 0.96, "due")];
-    let marked = with_unheard_words(&words, &speech);
+    let marked = with_unheard_words(&words, &speech, &[]);
     assert_eq!(marked.len(), 2, "{marked:?}");
     assert!(!marked.iter().any(|w| w.text == "[?]"));
 }
@@ -444,7 +444,7 @@ fn each_uncovered_stretch_gets_its_own_mark() {
         word(0.95, 1.25, "due"),
         word(1.8, 1.95, "tre"),
     ];
-    let marked = with_unheard_words(&words, &speech);
+    let marked = with_unheard_words(&words, &speech, &[]);
     let unheard: Vec<_> = marked.iter().filter(|w| w.text == "[?]").collect();
     assert_eq!(unheard.len(), 2, "{marked:?}");
     assert_spans(
@@ -459,7 +459,7 @@ fn each_uncovered_stretch_gets_its_own_mark() {
 #[test]
 fn a_short_uncovered_tail_sounding_on_from_a_word_is_part_of_it() {
     let speech = analysis(&[(0.9, -20.0, 28), (0.0, -60.0, 60)]);
-    let marked = with_unheard_words(&[word(0.0, 0.45, "Yeah")], &speech);
+    let marked = with_unheard_words(&[word(0.0, 0.45, "Yeah")], &speech, &[]);
     assert_eq!(marked.len(), 1, "{marked:?}");
     assert_spans(
         &[(marked[0].start, marked[0].end)],
@@ -472,7 +472,7 @@ fn a_short_uncovered_tail_sounding_on_from_a_word_is_part_of_it() {
 #[test]
 fn a_short_uncovered_head_sounding_on_into_a_word_is_part_of_it() {
     let speech = analysis(&[(0.0, -60.0, 3), (0.9, -20.0, 22), (0.0, -60.0, 60)]);
-    let marked = with_unheard_words(&[word(0.5, 0.8, "me")], &speech);
+    let marked = with_unheard_words(&[word(0.5, 0.8, "me")], &speech, &[]);
     assert_eq!(marked.len(), 1, "{marked:?}");
     assert_spans(&[(marked[0].start, marked[0].end)], &[(3.0 * W, 0.8)], 1e-9);
 }
@@ -489,7 +489,7 @@ fn uncovered_speech_apart_from_a_word_or_long_stays_unheard() {
     ]);
     let long = analysis(&[(0.9, -20.0, 31), (0.0, -60.0, 60)]);
     for speech in [after_a_gap, long] {
-        let marked = with_unheard_words(&[word(0.0, 0.3, "uno")], &speech);
+        let marked = with_unheard_words(&[word(0.0, 0.3, "uno")], &speech, &[]);
         let texts: Vec<_> = marked.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, ["uno", "[?]"], "{marked:?}");
         assert_eq!(marked[0].end, 0.3);

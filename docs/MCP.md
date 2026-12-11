@@ -253,7 +253,10 @@ To clean a recording (pauses, retakes, false starts):
    - **`[?]`**: speech the engine could not transcribe, almost always a
      stumble or a broken word, and the viewer hears it as one: drop it,
      wherever it stands. Keep one only in the middle of a sentence that does
-     not read whole without it: a real word may hide there.
+     not read whole without it: a real word may hide there. It often carries
+     a second engine's guess of what was mumbled, `[? let's open]`: a guess
+     that matches the words after it marks a false start of them, not a real
+     word.
 
    Do not drop:
    - a sentence that adds information, even when it resembles an earlier one
@@ -334,12 +337,19 @@ pause or a cut, never at a sentence end.
 
 `[?]` marks speech the engine did not transcribe, often a mumble or a false
 start: listen to nothing, just treat it as a fragment to cut, unless the
-sentence around it does not read whole without it.
+sentence around it does not read whole without it. `[? guess]` is the same
+item with what the CTC engine reads there (Parakeet transcripts only, and
+only when the CTC weights of the language are installed; they are never
+downloaded for it): a hint, not a transcript. Its confidence in `full` stays
+0, and `cut_words` drops or keeps it whole, listing it in `dropped` or
+`not_removed` as shown.
 
 On a timeline the result also has `repeats`, tuples named by
 `repeat_fields`: `[earlier, later, text]`, `earlier` and `later` the `[s, e]`
 of two occurrences of the same words heard close together, `text` the
-words. Case and punctuation are ignored and `[?]` never matches. A single
+words. Case and punctuation are ignored; `[?]` never matches, the words
+of a guess do (each with the frames of its whole item) but never match
+another guess. A single
 word counts only back to back within 2 s ("then then"), two words within
 3 s, three or more within 10 s ("let's open the let's open the file", "and
 a counter that is at eight and a counter that goes up"); each later

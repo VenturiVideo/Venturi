@@ -506,6 +506,10 @@ fn guessed_punctuation_is_stripped_from_word_ends() {
 #[test]
 fn the_unheard_marker_is_kept_as_is() {
     assert_eq!(spell(&["io.", "[?]", "Rimuovo"]), ["io", "[?]", "rimuovo"]);
+    assert_eq!(
+        spell(&["io.", "[? Ehm, il]", "Rimuovo"]),
+        ["io", "[? Ehm, il]", "rimuovo"]
+    );
 }
 
 #[test]

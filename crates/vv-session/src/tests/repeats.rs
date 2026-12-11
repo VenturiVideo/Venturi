@@ -125,3 +125,29 @@ fn each_later_occurrence_is_reported_once_with_its_longest_match() {
     assert_eq!(texts(&found), ["there are all", "then there are all the"]);
     assert_eq!(found[1].earlier, (0.0, 50.0));
 }
+
+/// A guess repeating the words after it is a false start: reported with
+/// the frames of its whole item.
+#[test]
+fn a_guess_repeating_the_next_words_is_found() {
+    let words = [
+        (0.0, 12.0, "[? ciao a]"),
+        (12.0, 20.0, "ciao"),
+        (20.0, 25.0, "a"),
+        (25.0, 35.0, "tutti"),
+    ];
+    let found = find_repeats(words, FPS);
+    assert_eq!(texts(&found), ["ciao a"]);
+    assert_eq!(found[0].earlier, (0.0, 12.0));
+    assert_eq!(found[0].later, (12.0, 25.0));
+}
+
+#[test]
+fn guesses_never_repeat_each_other() {
+    let words = [
+        (0.0, 10.0, "[? va va]"),
+        (10.0, 20.0, "[? va]"),
+        (20.0, 30.0, "bene"),
+    ];
+    assert!(find_repeats(words, FPS).is_empty());
+}

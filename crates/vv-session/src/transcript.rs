@@ -741,6 +741,19 @@ pub fn track_words<'a>(
     words_of: impl Fn(StreamKey) -> Option<&'a [Word]>,
     speech_of: impl Fn(StreamKey) -> Option<Arc<SpeechAnalysis>>,
 ) -> Vec<TimelineWord> {
+    track_words_guessed(project, timeline, track, words_of, speech_of, |_| None)
+}
+
+/// `track_words`, each "[?]" carrying the guess `guesses_of` has for its
+/// stream (see `UnheardGuesser`): `[? guess]`.
+pub fn track_words_guessed<'a>(
+    project: &Project,
+    timeline: TimelineId,
+    track: usize,
+    words_of: impl Fn(StreamKey) -> Option<&'a [Word]>,
+    speech_of: impl Fn(StreamKey) -> Option<Arc<SpeechAnalysis>>,
+    guesses_of: impl Fn(StreamKey) -> Option<&'a [Word]>,
+) -> Vec<TimelineWord> {
     let tl = &project.timelines[timeline];
     let fps = tl.fps.as_f64();
     let mut clips: Vec<_> = media_clips(tl, track).collect();
@@ -809,17 +822,17 @@ pub fn track_words<'a>(
                     quiet_level(&analysis.levels_db),
                 )
             });
-            for (start, end, owner) in unheard_words(clip, fps, runs, &analysis.levels_db, &listed)
-            {
-                match owner.and_then(|index| slots.get(index)) {
+            let guesses = guesses_of(key).unwrap_or(&[]);
+            for stretch in unheard_words(clip, fps, runs, &analysis.levels_db, &listed) {
+                match stretch.owner.and_then(|index| slots.get(index)) {
                     Some(&(_, slot)) => {
-                        placed[slot].start = placed[slot].start.min(start);
-                        placed[slot].end = placed[slot].end.max(end);
+                        placed[slot].start = placed[slot].start.min(stretch.start);
+                        placed[slot].end = placed[slot].end.max(stretch.end);
                     }
                     None => unheard.push(TimelineWord {
-                        start,
-                        end,
-                        text: "[?]".into(),
+                        start: stretch.start,
+                        end: stretch.end,
+                        text: unheard_text(guesses, stretch.media),
                         confidence: 0.0,
                         clip: clip.id,
                     }),
@@ -835,16 +848,26 @@ pub fn track_words<'a>(
     placed
 }
 
-/// The speech `clip` plays that no word of `listed` covers, in timeline
-/// frames, each with the index in `listed` of the word it is part of, if
-/// any. `runs` and `quiet_level` are the stream's.
+/// Speech a clip plays that no word it lists covers.
+struct Unheard {
+    /// Timeline frames.
+    start: f64,
+    end: f64,
+    /// Media seconds.
+    media: (f64, f64),
+    /// The index in the clip's listed words of the word it is part of.
+    owner: Option<usize>,
+}
+
+/// The speech `clip` plays that no word of `listed` covers. `runs` and
+/// `quiet_level` are the stream's.
 fn unheard_words(
     clip: &Clip,
     timeline_fps: f64,
     (runs, quiet_level): &(Vec<(usize, usize)>, f32),
     levels_db: &[f32],
     listed: &[&Word],
-) -> Vec<(f64, f64, Option<usize>)> {
+) -> Vec<Unheard> {
     let bounds = (
         clip.media_secs_at(clip.timeline_start, timeline_fps),
         clip.media_secs_at(clip.timeline_end(), timeline_fps),
@@ -854,14 +877,169 @@ fn unheard_words(
     let spans: Vec<(f64, f64)> = listed.iter().map(|w| (w.start, w.end)).collect();
     uncovered_speech(runs, bounds, &spans, levels_db, *quiet_level)
         .into_iter()
-        .map(|stretch| {
-            (
-                origin + stretch.start * frames_per_media_sec,
-                origin + stretch.end * frames_per_media_sec,
-                stretch.owner,
-            )
+        .map(|stretch| Unheard {
+            start: origin + stretch.start * frames_per_media_sec,
+            end: origin + stretch.end * frames_per_media_sec,
+            media: (stretch.start, stretch.end),
+            owner: stretch.owner,
         })
         .collect()
+}
+
+/// Guessed words below this confidence are left out: on breaths and sighs
+/// the CTC engine writes letters at 30–60%, on real speech it is surer.
+const MIN_GUESS_CONFIDENCE: f32 = 0.7;
+
+/// The text of unheard speech over `media` seconds: `[? guess]` with the
+/// words of `guesses` whose middle is inside, else `[?]`.
+pub(crate) fn unheard_text(guesses: &[Word], (start, end): (f64, f64)) -> String {
+    let guess: Vec<&str> = guesses
+        .iter()
+        .filter(|w| (start..end).contains(&midpoint(w)) && w.confidence >= MIN_GUESS_CONFIDENCE)
+        .map(|w| w.text.as_str())
+        .collect();
+    if guess.is_empty() {
+        UNHEARD.into()
+    } else {
+        format!("[? {}]", guess.join(" "))
+    }
+}
+
+const UNHEARD: &str = "[?]";
+
+/// Whether `text` is unheard speech, guessed (`[? …]`) or not (`[?]`).
+pub fn is_unheard(text: &str) -> bool {
+    text == UNHEARD || (text.starts_with("[? ") && text.ends_with(']'))
+}
+
+/// The guessed words of unheard speech: empty for `[?]` and for any word.
+pub fn unheard_guess(text: &str) -> Vec<&str> {
+    match text.strip_prefix("[? ").and_then(|t| t.strip_suffix(']')) {
+        Some(guess) => guess.split_whitespace().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The language unheard speech is guessed in: `asked` (the transcript's),
+/// else the default, only while `installed`.
+fn pick_guess_language(
+    asked: Option<&'static Language>,
+    default: impl FnOnce() -> Option<&'static Language>,
+    installed: impl Fn(&Language) -> bool,
+) -> Option<&'static Language> {
+    asked.or_else(default).filter(|l| installed(l))
+}
+
+/// The CTC engine's words over a stream's unheard speech in a transcript of
+/// `engine`, as `UnheardGuesser` left them in its cache; empty where nothing
+/// was guessed.
+pub fn guesses(
+    content_hash: u64,
+    stream: usize,
+    engine: Engine,
+    language: Option<&'static Language>,
+) -> Vec<Word> {
+    match (
+        engine,
+        pick_guess_language(language, default_language, installed),
+    ) {
+        (Engine::Parakeet, Some(language)) => {
+            cached(content_hash, stream, Engine::Ctc, Some(language)).words
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Reads with the CTC engine the speech that a transcript leaves uncovered:
+/// the guess `track_words_guessed` puts in each "[?]". Keeps the model
+/// between calls: the shared one is dropped, and loaded again (~5 s), as
+/// soon as no one holds it.
+#[derive(Default)]
+pub struct UnheardGuesser {
+    model: Option<(&'static str, Arc<vv_transcribe::Model>)>,
+}
+
+impl UnheardGuesser {
+    /// Guesses the unheard speech of `range` (seconds of the stream) in
+    /// `words`, the transcript `engine` wrote. Each stretch is transcribed
+    /// with a second of context on each side and cached as a CTC transcript
+    /// of the stream, keyed by media time: a "[?]" a cut shortened takes the
+    /// guessed words still inside it. Nothing happens for a CTC transcript
+    /// (the same engine heard nothing there) or without the language's CTC
+    /// weights on disk: they are never downloaded for this. The model loads
+    /// only when a stretch is not cached yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn guess(
+        &mut self,
+        path: &Path,
+        key: StreamKey,
+        engine: Engine,
+        language: Option<&'static Language>,
+        words: &[Word],
+        speech: &SpeechAnalysis,
+        range: Range<f64>,
+    ) -> Result<(), String> {
+        let language = match engine {
+            Engine::Ctc => None,
+            Engine::Parakeet => pick_guess_language(language, default_language, installed),
+        };
+        let Some(language) = language else {
+            return Ok(());
+        };
+        let mut done = cached(key.0, key.1, Engine::Ctc, Some(language)).spans;
+        read_unheard(Some(language), words, speech, range, |stretch| {
+            if missing(&done, stretch.clone()).is_empty() {
+                return Ok(());
+            }
+            if self
+                .model
+                .as_ref()
+                .is_none_or(|(code, _)| *code != language.code)
+            {
+                let weights = vv_transcribe::download::weights_path(&models_dir(), language);
+                let model = vv_transcribe::Model::shared(&weights, language)?;
+                self.model = Some((language.code, model));
+            }
+            media_transcript(
+                path,
+                key.0,
+                key.1,
+                Engine::Ctc,
+                Some(language),
+                stretch.clone(),
+                |_| ControlFlow::Continue(()),
+            )?;
+            add_span(&mut done, (stretch.start, stretch.end));
+            Ok(())
+        })
+    }
+}
+
+/// `UnheardGuesser::guess` with the reader given: `read` gets each unheard stretch,
+/// never when there is no `language` to read in.
+fn read_unheard(
+    language: Option<&Language>,
+    words: &[Word],
+    speech: &SpeechAnalysis,
+    range: Range<f64>,
+    mut read: impl FnMut(Range<f64>) -> Result<(), String>,
+) -> Result<(), String> {
+    if language.is_none() {
+        return Ok(());
+    }
+    let runs = speech_runs(speech, SilenceParams::default().threshold);
+    let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+    let stretches = uncovered_speech(
+        &runs,
+        (range.start, range.end),
+        &spans,
+        &speech.levels_db,
+        quiet_level(&speech.levels_db),
+    );
+    for stretch in stretches.into_iter().filter(|s| s.owner.is_none()) {
+        read(stretch.start..stretch.end)?;
+    }
+    Ok(())
 }
 
 /// Kept around a cut with no word on that side.

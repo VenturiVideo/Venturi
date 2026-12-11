@@ -263,7 +263,20 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
         })
         .ok();
         let words = match speech {
-            Some(speech) => silence::with_unheard_words(&words, &speech),
+            Some(speech) => {
+                guess_unheard(
+                    &mut transcript::UnheardGuesser::default(),
+                    &path,
+                    (hash, stream),
+                    engine,
+                    language,
+                    &words,
+                    &speech,
+                    range.clone(),
+                );
+                let guesses = transcript::guesses(hash, stream, engine, language);
+                silence::with_unheard_words(&words, &speech, &guesses)
+            }
             None => words,
         };
         let spellings = plain_spellings(words.iter().map(|w| w.text.as_str()));
@@ -350,22 +363,39 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         }
         // A failed speech analysis does not lose the transcript: the cached
         // words stand, unmarked.
-        let streams: HashMap<StreamKey, (Vec<Word>, Option<Arc<silence::SpeechAnalysis>>)> = needs
+        let mut guesser = transcript::UnheardGuesser::default();
+        let streams: HashMap<StreamKey, StreamTranscript> = needs
             .iter()
             .map(|n| {
                 let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
                 let speech =
                     silence::stream_speech(&n.path, n.key, |_| std::ops::ControlFlow::Continue(()))
                         .ok();
-                Ok((n.key, (words, speech)))
+                if let Some(speech) = &speech {
+                    for range in &n.ranges {
+                        guess_unheard(
+                            &mut guesser,
+                            &n.path,
+                            n.key,
+                            engine,
+                            language,
+                            &words,
+                            speech,
+                            range.clone(),
+                        );
+                    }
+                }
+                let guesses = transcript::guesses(n.key.0, n.key.1, engine, language);
+                Ok((n.key, (words, speech, guesses)))
             })
             .collect::<Result<_, ToolError>>()?;
-        let track_words = transcript::track_words(
+        let track_words = transcript::track_words_guessed(
             &snapshot,
             timeline,
             track,
-            |key| streams.get(&key).map(|(words, _)| words.as_slice()),
-            |key| streams.get(&key).and_then(|(_, speech)| speech.clone()),
+            |key| streams.get(&key).map(|(words, ..)| words.as_slice()),
+            |key| streams.get(&key).and_then(|(_, speech, _)| speech.clone()),
+            |key| streams.get(&key).map(|(.., guesses)| guesses.as_slice()),
         );
         let spellings = plain_spellings(track_words.iter().map(|w| w.text.as_str()));
         let words: Vec<_> = track_words
@@ -415,6 +445,26 @@ fn add_repeats<'a>(
         .collect();
     value["repeat_fields"] = json!(["earlier", "later", "text"]);
     value["repeats"] = repeats.into();
+}
+
+/// A stream's words, speech analysis and guesses of its unheard speech.
+type StreamTranscript = (Vec<Word>, Option<Arc<silence::SpeechAnalysis>>, Vec<Word>);
+
+/// `UnheardGuesser::guess`, whose failure only leaves "[?]" unguessed.
+#[allow(clippy::too_many_arguments)]
+fn guess_unheard(
+    guesser: &mut transcript::UnheardGuesser,
+    path: &std::path::Path,
+    key: StreamKey,
+    engine: transcript::Engine,
+    language: Option<&'static vv_session::transcript::Language>,
+    words: &[Word],
+    speech: &silence::SpeechAnalysis,
+    range: std::ops::Range<f64>,
+) {
+    if let Err(e) = guesser.guess(path, key, engine, language, words, speech, range) {
+        eprintln!("[transcribe] guessing unheard speech: {e}");
+    }
 }
 
 pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Dispatch {
@@ -793,6 +843,7 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
     let clips = cuttable_clips(project, request.timeline, request.track);
     let mut words_map: HashMap<StreamKey, Vec<Word>> = HashMap::new();
     let mut speech_map: HashMap<StreamKey, Arc<silence::SpeechAnalysis>> = HashMap::new();
+    let mut guesses_map: HashMap<StreamKey, Vec<Word>> = HashMap::new();
     let mut geometry: Vec<(FrameIdx, FrameIdx, f64, f64, StreamKey)> = Vec::new();
     for (clip, media) in &clips {
         let item = &project.media_pool[*media];
@@ -804,6 +855,9 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
         words_map.entry(key).or_insert_with(|| {
             transcript::cached(key.0, key.1, request.engine, request.language).words
         });
+        guesses_map
+            .entry(key)
+            .or_insert_with(|| transcript::guesses(key.0, key.1, request.engine, request.language));
         geometry.push((
             clip.timeline_start,
             clip.timeline_end(),
@@ -826,12 +880,13 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
             },
         )
         .collect();
-    let mut items = transcript::track_words(
+    let mut items = transcript::track_words_guessed(
         project,
         request.timeline,
         request.track,
         |key| words_map.get(&key).map(Vec::as_slice),
         |key| speech_map.get(&key).cloned(),
+        |key| guesses_map.get(&key).map(Vec::as_slice),
     );
     // `dropped` and `not_removed` name the items as `transcribe` spelt them.
     let spellings = plain_spellings(items.iter().map(|w| w.text.as_str()));
@@ -884,12 +939,13 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
             );
             value["timeline"] = crate::json::timeline_json(s, request.timeline);
             // The words left, read again: the cuts moved them.
-            let left = transcript::track_words(
+            let left = transcript::track_words_guessed(
                 &s.project,
                 request.timeline,
                 request.track,
                 |key| words_map.get(&key).map(Vec::as_slice),
                 |key| speech_map.get(&key).cloned(),
+                |key| guesses_map.get(&key).map(Vec::as_slice),
             );
             let spellings = plain_spellings(left.iter().map(|w| w.text.as_str()));
             add_repeats(
@@ -929,14 +985,15 @@ const SENTENCE_END: &[char] = &['.', '!', '?', '…'];
 /// The words as `transcribe` returns them, one per text, in order: without
 /// the guessed punctuation at their ends, and lowercase where the capital
 /// only followed a guessed sentence end (Titlecase words only, so acronyms
-/// and names like "OpenTofu" stay). Empty where nothing is left. "[?]" is
-/// ours, not the engine's: kept, and transparent to the sentence ends.
+/// and names like "OpenTofu" stay). Empty where nothing is left. Unheard
+/// speech (`[?]`, `[? guess]`) is ours, not the engine's: kept, and
+/// transparent to the sentence ends.
 fn plain_spellings<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut after_sentence_end = true;
     texts
         .into_iter()
         .map(|text| {
-            if text == "[?]" {
+            if transcript::is_unheard(text) {
                 return text.to_owned();
             }
             let word = text.trim_matches(GUESSED_PUNCTUATION);

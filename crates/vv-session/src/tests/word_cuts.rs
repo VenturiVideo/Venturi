@@ -41,6 +41,19 @@ fn a_dropped_phrase_is_cut_whole_with_half_a_max_pause_kept_on_each_side() {
     assert!(plan.not_removed.is_empty());
 }
 
+/// A guessed "[?]" is one item: a range over part of it drops it whole.
+#[test]
+fn a_guessed_unheard_item_is_dropped_whole() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(25.0, 30.0, "[? due tre]"),
+        item(35.0, 45.0, "tre"),
+    ];
+    let plan = plan_word_cuts(&items, &[[27, 28]], 0.4, FPS, 45, &[]);
+    assert_eq!(plan.cuts, [(15, 30)]);
+    assert_eq!(plan.dropped, ["[? due tre]"]);
+}
+
 #[test]
 fn a_long_pause_between_kept_words_shrinks_to_max_pause() {
     let items = [item(0.0, 10.0, "uno"), item(30.0, 40.0, "due")];

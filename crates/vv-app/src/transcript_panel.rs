@@ -117,6 +117,8 @@ pub(crate) struct TranscriptPanel {
     streams_engine: Engine,
     /// Each stream's cache in `streams_language`, as last read from disk.
     streams: HashMap<StreamKey, Cache>,
+    /// Each stream's guesses of its unheard speech, read with `streams`.
+    guesses: HashMap<StreamKey, Vec<transcript::Word>>,
     job: Option<Job>,
     error: Option<String>,
     /// `(project epoch, timeline, track)` the Transcribe button was pressed
@@ -213,7 +215,7 @@ impl VenturiApp {
     fn transcript_words(&self, timeline_id: TimelineId, track: usize) -> Vec<TimelineWord> {
         // Unheard speech shows only where the stream is analyzed already:
         // the panel never starts a decode itself.
-        transcript::track_words(
+        transcript::track_words_guessed(
             &self.session.project,
             timeline_id,
             track,
@@ -224,6 +226,7 @@ impl VenturiApp {
                     .map(|cache| cache.words.as_slice())
             },
             silence::cached_speech,
+            |key| self.transcript_panel.guesses.get(&key).map(Vec::as_slice),
         )
     }
 
@@ -250,6 +253,7 @@ impl VenturiApp {
             // A source that fails (offline, say) does not hold up the others.
             let mut first_error = None;
             let mut dropped = false;
+            let mut guesser = transcript::UnheardGuesser::default();
             'needs: for need in &needs {
                 for range in &need.ranges {
                     let result = transcript::media_transcript(
@@ -277,6 +281,22 @@ impl VenturiApp {
                     );
                     if let Err(e) = result {
                         first_error.get_or_insert(e);
+                    } else if let Some(speech) = silence::cached_speech(need.key) {
+                        // Only where the speech is analyzed already: the
+                        // panel never starts a decode for it.
+                        let words =
+                            transcript::cached(need.key.0, need.key.1, engine, language).words;
+                        if let Err(e) = guesser.guess(
+                            &need.path,
+                            need.key,
+                            engine,
+                            language,
+                            &words,
+                            &speech,
+                            range.clone(),
+                        ) {
+                            eprintln!("[transcribe] guessing unheard speech: {e}");
+                        }
                     }
                     if dropped {
                         break 'needs;
@@ -316,6 +336,8 @@ impl VenturiApp {
                 for &key in &job.keys {
                     let cache = transcript::cached(key.0, key.1, job.engine, job.language);
                     panel.streams.insert(key, cache);
+                    let guesses = transcript::guesses(key.0, key.1, job.engine, job.language);
+                    panel.guesses.insert(key, guesses);
                     panel.streams_revision += 1;
                 }
             }
@@ -462,6 +484,7 @@ impl VenturiApp {
             panel.streams_language = language.map(|l| l.code);
             panel.streams_engine = engine;
             panel.streams.clear();
+            panel.guesses.clear();
             panel.streams_revision += 1;
             panel.selection = None;
         }
@@ -480,6 +503,8 @@ impl VenturiApp {
             if let std::collections::hash_map::Entry::Vacant(entry) = panel.streams.entry(need.key)
             {
                 entry.insert(transcript::cached(need.key.0, need.key.1, engine, language));
+                let guesses = transcript::guesses(need.key.0, need.key.1, engine, language);
+                panel.guesses.insert(need.key, guesses);
                 panel.streams_revision += 1;
             }
         }

@@ -2,6 +2,8 @@
 //! takes for whoever cleans a recording. Hints only: some repetitions are
 //! meant.
 
+use crate::transcript::{is_unheard, unheard_guess};
+
 /// The same word said again right after itself, at most this many seconds
 /// later: a single word is often repeated on purpose ("lo stesso", "0 to"),
 /// but not back to back.
@@ -24,15 +26,30 @@ pub struct Repeat {
 
 /// The repetitions among `words` (`start`, `end` in frames at `fps`, text),
 /// in order: maximal runs of equal words, case and punctuation ignored,
-/// "[?]" never equal. Each later occurrence is reported once, with the
+/// "[?]" never equal. The words guessed in unheard speech (`[? …]`) take
+/// part, each with the frames of its whole item, but never match each other:
+/// a guess repeating the words after it is the false start to flag, two
+/// guesses alike are noise. Each later occurrence is reported once, with the
 /// longest earlier run it repeats, the nearest on a tie.
 pub fn find_repeats<'a>(
     words: impl IntoIterator<Item = (f64, f64, &'a str)>,
     fps: f64,
 ) -> Vec<Repeat> {
-    let words: Vec<(f64, f64, &str)> = words.into_iter().collect();
+    // `(start, end, text, guessed)`, a guess split into its words.
+    let words: Vec<(f64, f64, &str, bool)> = words
+        .into_iter()
+        .flat_map(|(start, end, text)| {
+            let guess = unheard_guess(text);
+            if guess.is_empty() {
+                vec![(start, end, text, false)]
+            } else {
+                guess.into_iter().map(|w| (start, end, w, true)).collect()
+            }
+        })
+        .collect();
     let keys: Vec<Option<String>> = words.iter().map(|w| key(w.2)).collect();
-    let same = |a: usize, b: usize| keys[a].is_some() && keys[a] == keys[b];
+    let same =
+        |a: usize, b: usize| keys[a].is_some() && keys[a] == keys[b] && !(words[a].3 && words[b].3);
     // Two listings of one sound (a word on both sides of a cut) overlap.
     let apart = |a: usize, b: usize| words[b].0 >= words[a].1 - 1.0;
     let mut best: Vec<Option<(usize, usize)>> = vec![None; words.len()];
@@ -97,9 +114,9 @@ pub fn find_repeats<'a>(
 }
 
 /// What two words must share to be the same: lowercase letters, digits and
-/// apostrophes. `None` for "[?]" and for punctuation alone.
+/// apostrophes. `None` for unheard speech and for punctuation alone.
 fn key(text: &str) -> Option<String> {
-    if text == "[?]" {
+    if is_unheard(text) {
         return None;
     }
     let key: String = text

@@ -606,6 +606,128 @@ fn track_words_widens_a_word_over_its_missed_end() {
     assert!((placed[0].end - 50.0).abs() < 1e-9, "{}", placed[0].end);
 }
 
+fn guess(start: f64, end: f64, text: &str, confidence: f32) -> Word {
+    Word {
+        confidence,
+        ..word(start, end, text)
+    }
+}
+
+#[test]
+fn an_unheard_item_carries_the_guess_read_in_it() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.9, "uno")];
+    let guesses = [guess(2.05, 2.25, "due", 0.9)];
+    let speech = speech_past_a_word_end();
+    let placed = track_words_guessed(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+        |key| (key == (8, 0)).then_some(&guesses[..]),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "[? due]"], "{placed:?}");
+    assert_eq!(placed[1].confidence, 0.0);
+}
+
+/// Guesses are keyed by media time: after a cut into the stretch, the
+/// cached ones still inside it stay and no guess is read again.
+#[test]
+fn a_cut_into_unheard_speech_keeps_the_guesses_still_inside() {
+    let (mut project, timeline) = clips_after_a_cut();
+    let clips = &mut project.timelines[timeline].tracks[0].clips;
+    let cut = Clip::from_source_range(
+        clips[1].id,
+        clips[1].source.clone(),
+        51,
+        100,
+        50,
+        Rational::one(),
+    );
+    clips[1] = cut;
+    let words = [word(0.2, 1.9, "uno")];
+    let guesses = [guess(1.98, 2.06, "ehm", 0.9), guess(2.1, 2.28, "tre", 0.9)];
+    let speech = speech_past_a_word_end();
+    let placed = track_words_guessed(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+        |key| (key == (8, 0)).then_some(&guesses[..]),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "[? tre]"], "{placed:?}");
+}
+
+#[test]
+fn a_guess_keeps_the_sure_words_whose_middle_is_inside() {
+    let guesses = [
+        guess(0.8, 1.1, "prima", 0.9),
+        guess(1.1, 1.4, "va", 0.9),
+        guess(1.4, 1.6, "h", 0.5),
+        guess(1.6, 2.2, "bene", 0.7),
+    ];
+    assert_eq!(unheard_text(&guesses, (1.0, 2.0)), "[? va bene]");
+    assert_eq!(unheard_text(&guesses[2..3], (1.0, 2.0)), "[?]");
+    assert_eq!(unheard_text(&[], (1.0, 2.0)), "[?]");
+}
+
+#[test]
+fn unheard_items_are_told_apart_from_words() {
+    assert!(is_unheard("[?]"));
+    assert!(is_unheard("[? va bene]"));
+    assert!(!is_unheard("[nota]"));
+    assert!(!is_unheard("va"));
+    assert_eq!(unheard_guess("[? va bene]"), ["va", "bene"]);
+    assert!(unheard_guess("[?]").is_empty());
+    assert!(unheard_guess("bene").is_empty());
+}
+
+/// Without the CTC weights on disk nothing is guessed, and nothing is
+/// downloaded: `read` is never called.
+#[test]
+fn nothing_is_guessed_without_the_weights() {
+    let italian = language("it");
+    assert!(pick_guess_language(italian, || None, |_| false).is_none());
+    assert!(pick_guess_language(None, || italian, |_| false).is_none());
+    assert_eq!(
+        pick_guess_language(None, || italian, |_| true).map(|l| l.code),
+        Some("it")
+    );
+    let speech = speech_past_a_word_end();
+    let mut read = 0;
+    read_unheard(None, &[], &speech, 0.0..5.0, |_| {
+        read += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, 0);
+}
+
+/// Only stretches that stay "[?]" are read, never a word's missed end.
+#[test]
+fn only_unheard_stretches_are_read() {
+    let speech = speech_past_a_word_end();
+    let mut read = Vec::new();
+    read_unheard(language("it"), &[], &speech, 0.0..5.0, |r| {
+        read.push(r);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read.len(), 1, "{read:?}");
+    read.clear();
+    let words = [word(0.0, 2.0, "uno")];
+    read_unheard(language("it"), &words, &speech, 0.0..5.0, |r| {
+        read.push(r);
+        Ok(())
+    })
+    .unwrap();
+    assert!(read.is_empty(), "{read:?}");
+}
+
 /// The whole session path on a real clip, through the engine the build
 /// picks (Parakeet on the GPU with the feature), twice in one process:
 /// the second call loads the model again.

@@ -374,9 +374,14 @@ const QUIET_MARGIN_DB: f32 = 8.0;
 /// as `find_silences` — that no word covers within `WORD_MARGIN_SECS` of its
 /// bounds: speech the engine did not transcribe, often a mumble or a false
 /// start. One pseudo-word per uncovered stretch, unless it is part of the
-/// word next to it, which then spans it (see `uncovered_speech`). Sorted by
-/// start.
-pub fn with_unheard_words(words: &[Word], analysis: &SpeechAnalysis) -> Vec<Word> {
+/// word next to it, which then spans it (see `uncovered_speech`); `[? …]`
+/// where `guesses` read words in it (see `transcript::UnheardGuesser`).
+/// Sorted by start.
+pub fn with_unheard_words(
+    words: &[Word],
+    analysis: &SpeechAnalysis,
+    guesses: &[Word],
+) -> Vec<Word> {
     let runs = speech_runs(analysis, SilenceParams::default().threshold);
     let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
     let mut out = words.to_vec();
@@ -395,7 +400,7 @@ pub fn with_unheard_words(words: &[Word], analysis: &SpeechAnalysis) -> Vec<Word
             None => out.push(Word {
                 start: stretch.start,
                 end: stretch.end,
-                text: "[?]".into(),
+                text: crate::transcript::unheard_text(guesses, (stretch.start, stretch.end)),
                 confidence: 0.0,
             }),
         }
