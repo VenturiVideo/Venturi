@@ -726,3 +726,20 @@ fn cut_words_refuses_bad_arguments() {
     );
     assert!(call(cut_words(&timeline)).mutates());
 }
+
+#[test]
+fn repeats_come_as_frame_pairs_and_text() {
+    let mut value = json!({});
+    let words = [
+        (0.4, 10.2, "then"),
+        (10.2, 20.6, "then"),
+        (30.0, 40.0, "go"),
+    ];
+    add_repeats(&mut value, words, 25.0);
+    assert_eq!(value["repeat_fields"], json!(["earlier", "later", "text"]));
+    assert_eq!(value["repeats"], json!([[[0, 11], [10, 21], "then"]]));
+
+    let mut none = json!({});
+    add_repeats(&mut none, [(0.0, 10.0, "go")], 25.0);
+    assert_eq!(none["repeats"], json!([]));
+}

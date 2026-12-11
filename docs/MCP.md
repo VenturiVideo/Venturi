@@ -132,7 +132,7 @@ Every call below is one undo step.
 | `split(timeline_id, frame, clip_ids?)` | Returns the left and right id of each cut clip |
 | `delete_clips(timeline_id, clip_ids, ripple?)` | With `ripple`, the gaps close and linked clips go too |
 | `delete_ranges(timeline_id, ranges, ripple?, tracks?, media_id?)` | Removes `[start, end)` ranges, cutting clips at the edges. With `ripple`, every unlocked track closes up, so audio and video stay in sync. With `media_id` the ranges are frames of that media: Venturi finds that material wherever it is on the timeline, after any earlier cut, and reports the timeline ranges it removed |
-| `cut_words(timeline_id, remove, track?, language?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge in quiet audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short, the margin being the transcript's timing tolerance on word bounds, less any silence at its ends — and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). Pauses are measured on the audio, not on the word bounds: only audio near the recording's noise floor and without speech is a pause, so a breath or a word's tail the transcript missed is never trimmed, and silence the word bounds stretch over is still shortened. Items listed in the result's `not_removed` stayed in the timeline (usually a word whose transcript bounds overlap a kept word with no audible gap between them). One undo step, rippling every unlocked track. The audio track must be transcribed already, in the language `language` names, as `transcribe` was called |
+| `cut_words(timeline_id, remove, track?, language?, max_pause?, if_revision?)` | The tool for cleaning a recording ([Cleaning a recording](#cleaning-a-recording)): drops every item of the transcript whose middle is inside a `remove` range (`[s, e]` frames as `transcribe` returned them), puts each cut edge in quiet audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s, or its middle third when very short, the margin being the transcript's timing tolerance on word bounds, less any silence at its ends — and shortens the pauses between the kept items to `max_pause` (seconds, default 0.3). Pauses are measured on the audio, not on the word bounds: only audio near the recording's noise floor and without speech is a pause, so a breath or a word's tail the transcript missed is never trimmed, and silence the word bounds stretch over is still shortened. Items listed in the result's `not_removed` stayed in the timeline (usually a word whose transcript bounds overlap a kept word with no audible gap between them). The result's `repeats` are those of the timeline after the cut, as `transcribe` lists them. One undo step, rippling every unlocked track. The audio track must be transcribed already, in the language `language` names, as `transcribe` was called |
 | `move_clips(timeline_id, moves)` | `moves`: `{clip_id, start, track?}`. Overwrites what is at the destination; linked clips must be listed too |
 | `trim_clip(timeline_id, clip_id, edge, frame)` | `edge` is `start` or `end`; the error names the allowed range |
 | `set_clip_properties(timeline_id, clip_ids, …)` | Static values: `opacity` (0-100), `position` and `scale` (`[x, y]`), `rotation` (degrees), `gain_db`, `disabled`, `fade_in`/`fade_out` (frames), `fill_color` (solid color clips), `matte` (`alpha`, `alpha_inverted`, `luma`, `luma_inverted` or `none`: the clip is hidden and cuts out the layer below it). Values with keyframes keep following them; a warning says so |
@@ -152,7 +152,7 @@ Every call below is one undo step.
 |---|---|
 | `render_frame(timeline_id, frame, max_width?)` | A PNG of one frame (default 960 px wide). The frame is decoded exactly as the export decodes it, never taken from the preview cache |
 | `get_audio_levels(media_id + stream? \| timeline_id, start, end, window?)` | RMS and peak in dBFS per window of `window` frames (default 1). Digital silence reads -120. Measures one audio stream of a media, or everything the timeline plays mixed together. At most 20 000 windows per call |
-| `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames: see [Transcribing](#transcribing) |
+| `transcribe(media_id + stream? \| timeline_id + track?, start?, end?, language?, detail?, pause?)` | The words spoken in a range of a media or of a timeline's audio track (default all of it), verbatim, grouped in phrases or one by one, with their frames; on a timeline also the `repeats`, words heard twice close together: see [Transcribing](#transcribing) |
 | `find_silences(timeline_id, track? \| clip_ids?, language?, threshold?, min_silence_secs?, head_secs?, tail_secs?, apply?, if_revision?)` | The pauses of the speech, as the editor's *Remove Silences* finds them: for pauses only, when there is no transcript — [Cleaning a recording](#cleaning-a-recording) cuts with words via `cut_words`. Words of an existing transcript are never cut: transcribe first to protect quiet words. `language`, as `transcribe` was called with, names the transcript whose words are protected |
 
 ### Export
@@ -230,23 +230,34 @@ To clean a recording (pauses, retakes, false starts):
    - **False starts**: words said, broken off and said AGAIN right after, with
      the same words or nearly ("let's open the let's open the file", "this
      command is this command lets us", "then then we go"): drop the broken
-     attempt, keep the restart. It is a false start only when the repetition
-     follows: a sentence said in pieces, with pauses between them and nothing
-     repeated, stays whole (`cut_words` shortens its pauses).
+     attempt, keep the restart. Also a false start: a few words broken off,
+     often on a cut-off or mangled word, and the sentence resumed with OTHER
+     words in their place ("we save it in the fol in a separate directory":
+     drop "in the fol"); the test is that the sentence reads whole without
+     the broken piece and the piece completes nothing. Otherwise it is a
+     false start only when the repetition follows: a sentence said in pieces,
+     with pauses between them and nothing repeated or replaced, stays whole
+     (`cut_words` shortens its pauses).
    - **Restatements**: the same idea said two or more times in a row, even in
      other words: keep ONE, the most complete and fluent (not necessarily the
-     last), and drop the others whole, never halfway.
+     last), and drop the others whole, never halfway. A sentence begun again
+     from its opening words right after it ended ("and a counter that is now
+     at eight and a counter that goes up at every change") is a second take
+     of that sentence even when both are complete: keep the more complete
+     one.
    - **Repeated takes**: a block of sentences said again from the start: keep
      the best version whole, drop the others whole.
    - **Fillers and asides**: "uh", "um", "okay", "so" where the sentence does
      not need them, and remarks the speaker makes to themselves, not to the
      audience.
-   - **`[?]`**: speech the engine did not transcribe, usually a stumble: drop
-     it between a sentence and its restart or next to a false start, keep it
-     inside a kept sentence.
+   - **`[?]`**: speech the engine could not transcribe, almost always a
+     stumble or a broken word, and the viewer hears it as one: drop it,
+     wherever it stands. Keep one only in the middle of a sentence that does
+     not read whole without it: a real word may hide there.
 
    Do not drop:
-   - a sentence that adds information, even when it opens like an earlier one.
+   - a sentence that adds information, even when it resembles an earlier one
+     (unless it is a second take, see above).
    - a piece that completes or continues the previous phrase, even after a
      long pause ("we install it with the" then "package manager of course" is
      one sentence).
@@ -256,8 +267,13 @@ To clean a recording (pauses, retakes, false starts):
 
    Then read the transcript once more looking ONLY for false starts and
    restatements (close repetitions, even of one to three words) and add the
-   missed ones. For each doubtful spot `transcribe` its range with `detail`
-   `words` to get the exact words to drop.
+   missed ones. On a timeline `transcribe` also lists `repeats`,
+   `[earlier, later, text]` with the `[s, e]` of each occurrence: words heard
+   twice close together. Each is a candidate false start or second take to
+   check (usually the EARLIER occurrence goes, with the broken words around
+   it), not an order to cut: some repetitions are wanted. For each doubtful
+   spot `transcribe` its range with `detail` `words` to get the exact words
+   to drop.
 3. One `cut_words` with all of them in `remove` (the `[s, e]` of the phrases
    or words as `transcribe` returned them) and their `revision` as
    `if_revision` (every read the ranges come from must have returned that
@@ -274,7 +290,8 @@ To clean a recording (pauses, retakes, false starts):
    overlap with `delete_ranges` at the price of the kept word's edge.
 4. `transcribe` again and read it as a viewer would hear it: every sentence
    reaches its end, no repetition and no false start is left, no word is cut
-   off or left alone. Fix what remains with one more `cut_words` (or `undo`).
+   off or left alone. `cut_words`' result already lists the `repeats` left.
+   Fix what remains with one more `cut_words` (or `undo`).
 
 The same recipe is in the server instructions sent to every client, and in
 the `clean_recording` [prompt](#prompts), which puts it in the user turn:
@@ -316,8 +333,19 @@ The text has no punctuation and no sentence capitals: a phrase ends at a
 pause or a cut, never at a sentence end.
 
 `[?]` marks speech the engine did not transcribe, often a mumble or a false
-start: listen to nothing, just treat it as a fragment to cut unless it sits
-inside a kept sentence.
+start: listen to nothing, just treat it as a fragment to cut, unless the
+sentence around it does not read whole without it.
+
+On a timeline the result also has `repeats`, tuples named by
+`repeat_fields`: `[earlier, later, text]`, `earlier` and `later` the `[s, e]`
+of two occurrences of the same words heard close together, `text` the
+words. Case and punctuation are ignored and `[?]` never matches. A single
+word counts only back to back within 2 s ("then then"), two words within
+3 s, three or more within 10 s ("let's open the let's open the file", "and
+a counter that is at eight and a counter that goes up"); each later
+occurrence is listed once, with its longest earlier match. They are
+candidates for a false start or a second take, not orders: some
+repetitions are wanted. `[]` when there are none.
 
 Phrases are the cheap way to read a whole timeline: repeated takes usually
 sit in phrases of their own, and the gap between two phrases is a gap

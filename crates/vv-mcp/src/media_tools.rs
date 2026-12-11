@@ -392,8 +392,29 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
             "end": end,
         });
         add_transcript(&mut value, &words, detail, pause);
+        add_repeats(
+            &mut value,
+            words.iter().map(|w| (w.start, w.end, w.text.as_str())),
+            fps.as_f64(),
+        );
         Ok(ToolOutput::json(value))
     })
+}
+
+/// `repeats`: the words heard twice close together, as `[earlier, later,
+/// text]` with `earlier` and `later` the `[s, e]` frames of each occurrence.
+fn add_repeats<'a>(
+    value: &mut serde_json::Value,
+    words: impl IntoIterator<Item = (f64, f64, &'a str)>,
+    fps: f64,
+) {
+    let frames = |(start, end): (f64, f64)| [start.floor() as i64, end.ceil() as i64];
+    let repeats: Vec<_> = vv_session::repeats::find_repeats(words, fps)
+        .into_iter()
+        .map(|r| json!([frames(r.earlier), frames(r.later), r.text]))
+        .collect();
+    value["repeat_fields"] = json!(["earlier", "later", "text"]);
+    value["repeats"] = repeats.into();
 }
 
 pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Dispatch {
@@ -841,6 +862,11 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
         value["not_removed"] = json!(plan.not_removed);
     }
     if plan.cuts.is_empty() {
+        add_repeats(
+            &mut value,
+            items.iter().map(|w| (w.start, w.end, w.text.as_str())),
+            fps,
+        );
         value["revision"] = json!(session.timeline_revision(request.timeline));
         return Ok(ToolOutput::json(value));
     }
@@ -857,6 +883,23 @@ fn cut_words_result(session: &mut Session, request: &CutWordsRequest) -> ToolRes
                 &vv_core::edit::RangeDelete::Ripple,
             );
             value["timeline"] = crate::json::timeline_json(s, request.timeline);
+            // The words left, read again: the cuts moved them.
+            let left = transcript::track_words(
+                &s.project,
+                request.timeline,
+                request.track,
+                |key| words_map.get(&key).map(Vec::as_slice),
+                |key| speech_map.get(&key).cloned(),
+            );
+            let spellings = plain_spellings(left.iter().map(|w| w.text.as_str()));
+            add_repeats(
+                &mut value,
+                left.iter()
+                    .zip(&spellings)
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(w, text)| (w.start, w.end, text.as_str())),
+                fps,
+            );
             Ok(value)
         },
     )

@@ -9,7 +9,7 @@ use vv_core::FrameIdx;
 use vv_vad::WINDOW_SECS;
 
 use crate::silence::WORD_MARGIN_SECS;
-use crate::transcript::TimelineWord;
+use crate::transcript::{MIN_PLAYED_SECS, TimelineWord};
 
 /// The default `max_pause`: a pause between two kept items longer than this
 /// shrinks to it.
@@ -41,6 +41,12 @@ const VAD_LAG_SECS: f64 = 0.3;
 const SPEECH_PROB: f32 = 0.5;
 /// The speech level without speech probabilities: the loud end of the clip.
 const SPEECH_LEVEL_PERCENTILE: f64 = 0.9;
+/// A sound alone in a pause, under no item, is a stray when it lasts at
+/// most this long: a longer one could be speech.
+const STRAY_MAX_SECS: f64 = 0.25;
+/// And when this much quiet surrounds it: a word's tail, or a consonant
+/// after a stop closure, is closer to its word.
+const STRAY_GAP_SECS: f64 = 0.2;
 /// A removed item's cut edge moves to quiet audio within this many seconds:
 /// about the error of the transcript's word bounds.
 const QUIET_EDGE_SECS: f64 = 0.25;
@@ -128,7 +134,7 @@ pub fn plan_word_cuts(
         };
     }
     let margin = WORD_MARGIN_SECS * fps;
-    let audio = AudioMap::new(clips);
+    let audio = AudioMap::new(clips, items);
     let mut holes: Vec<(f64, f64)> = kept
         .iter()
         .map(|k| audible_core(k, margin, &audio))
@@ -237,7 +243,16 @@ pub fn plan_word_cuts(
         }
     }
     let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new();
+    // Per placed cut, the span of the dropped items it must contain.
+    let mut needed: Vec<(f64, f64)> = Vec::new();
     for (planned_start, planned_end, dropped_in) in planned {
+        needed.push(
+            dropped_in
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(s, e), d| {
+                    (s.min(d.start), e.max(d.end))
+                }),
+        );
         // The dropped items bound each edge: placement may shave at most
         // their outer margins, never move into the words themselves.
         let start_bound = dropped_in
@@ -282,21 +297,61 @@ pub fn plan_word_cuts(
         };
         placed.push((planned_start, planned_end, start, end));
     }
-    let removals: Vec<(f64, f64)> = placed
+    let removals: Vec<Removal> = placed
         .iter()
-        .map(|&(_, _, start, end)| (start, end))
-        .chain(dips.iter().copied())
+        .zip(&needed)
+        .map(|(&(_, _, start, end), &needed)| ((start, end), needed))
+        .chain(dips.iter().map(|&dip| (dip, dip)))
         .collect();
-    let pauses = trim_pauses(&audio, &holes, &removals, half, min_cut, length as f64);
+    let Trimmed {
+        cuts: pauses,
+        listed,
+    } = trim_pauses(
+        &audio,
+        &holes,
+        &kept,
+        &removals,
+        half,
+        min_cut,
+        length as f64,
+    );
     // Snapping and merging never cross a kept core, nor sound outside the
     // dropped items: a pause trim must not take a breath or a word's tail.
     let dropped_spans: Vec<(f64, f64)> = dropped.iter().map(|d| (d.start, d.end)).collect();
     let mut guards = holes.clone();
+    guards.extend(listed);
     for &(start, end) in &audio.sound {
         guards.extend(subtract(start, end, &dropped_spans));
     }
+    let pause_cut = |(start, end): Span| {
+        let rounded = (start.round() as FrameIdx, end.round() as FrameIdx);
+        let snapped = (
+            snap(rounded.0, &guards, fps, clips),
+            snap(rounded.1, &guards, fps, clips),
+        );
+        [snapped, rounded]
+            .into_iter()
+            .find(|&(s, e)| s < e && !kept_protected_between(s as f64, e as f64, &holes))
+    };
     let mut cuts = Vec::new();
+    // Runs whose moved cut stands for their removals, less the quiet given
+    // back; only once it survives the check above.
+    let mut replaced: Vec<Span> = Vec::new();
+    for pause in pauses {
+        if let Some(cut) = pause_cut(pause.cut) {
+            cuts.push(cut);
+            replaced.extend(pause.replaces);
+        } else if let Some(cut) = pause.default.and_then(pause_cut) {
+            cuts.push(cut);
+        }
+    }
     for (planned_start, planned_end, start, end) in placed {
+        if replaced
+            .iter()
+            .any(|&(run_start, run_end)| run_start <= start && end <= run_end)
+        {
+            continue;
+        }
         let (start, end) = (
             snap(start.round() as FrameIdx, &guards, fps, clips),
             snap(end.round() as FrameIdx, &guards, fps, clips),
@@ -313,19 +368,6 @@ pub fn plan_word_cuts(
             (start, end)
         };
         if start < end {
-            cuts.push((start, end));
-        }
-    }
-    for (start, end) in pauses {
-        let rounded = (start.round() as FrameIdx, end.round() as FrameIdx);
-        let snapped = (
-            snap(rounded.0, &guards, fps, clips),
-            snap(rounded.1, &guards, fps, clips),
-        );
-        if let Some(&(start, end)) = [snapped, rounded]
-            .iter()
-            .find(|&&(s, e)| s < e && !kept_protected_between(s as f64, e as f64, &holes))
-        {
             cuts.push((start, end));
         }
     }
@@ -361,10 +403,12 @@ struct AudioMap {
     sound: Vec<(f64, f64)>,
     /// The spans of the clips with levels.
     spans: Vec<(f64, f64)>,
+    /// Each span's timeline frames per media second.
+    rates: Vec<f64>,
 }
 
 impl AudioMap {
-    fn new(clips: &[ClipAudio]) -> Self {
+    fn new(clips: &[ClipAudio], items: &[TimelineWord]) -> Self {
         let mut map = Self::default();
         for clip in clips {
             let Some((windows, threshold)) = quiet_threshold(clip) else {
@@ -372,15 +416,15 @@ impl AudioMap {
             };
             let (span_start, span_end) = (clip.span.0 as f64, clip.span.1 as f64);
             map.spans.push((span_start, span_end));
+            map.rates.push(clip.frames_per_media_sec);
             let lag = (VAD_LAG_SECS / WINDOW_SECS).round() as usize;
+            let mut played: Vec<Played> = Vec::new();
             for window in windows {
                 let from = timeline_frame(clip, window as f64 * WINDOW_SECS).max(span_start);
                 let mut to = timeline_frame(clip, (window + 1) as f64 * WINDOW_SECS).min(span_end);
-                // The stream's last partial window has no level: without
-                // this a pause running into the next clip is split there.
-                if window + 1 == clip.levels_db.len()
-                    && span_end - to < 2.0 * WINDOW_SECS * clip.frames_per_media_sec
-                {
+                // Past the stream's last window the clip plays no audio: the
+                // pause runs on into the next clip.
+                if window + 1 == clip.levels_db.len() {
                     to = span_end;
                 }
                 if from >= to {
@@ -392,6 +436,19 @@ impl AudioMap {
                     .unwrap_or(&[]);
                 let quiet = smoothed_level(clip.levels_db, window) <= threshold
                     && (probs.is_empty() || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB));
+                let prob = clip.speech_probs.get(window).copied().unwrap_or(1.0);
+                played.push(Played {
+                    from,
+                    to,
+                    quiet,
+                    prob,
+                });
+            }
+            absorb_strays(&mut played, items);
+            for Played {
+                from, to, quiet, ..
+            } in played
+            {
                 if quiet {
                     map.quiet.push((from, to));
                 } else {
@@ -410,10 +467,90 @@ impl AudioMap {
             .any(|&(start, end)| start <= frame && frame < end)
     }
 
+    /// The end of the quiet stretch `frame` is in, else `frame`.
+    fn quiet_end(&self, frame: f64) -> f64 {
+        self.quiet
+            .iter()
+            .find(|&&(start, end)| start <= frame + 1e-6 && frame < end)
+            .map_or(frame, |&(_, end)| end)
+    }
+
+    /// The start of the quiet stretch ending at or after `frame`, else
+    /// `frame`.
+    fn quiet_start(&self, frame: f64) -> f64 {
+        self.quiet
+            .iter()
+            .find(|&&(start, end)| start < frame && frame <= end + 1e-6)
+            .map_or(frame, |&(start, _)| start)
+    }
+
+    /// The timeline frames of `MIN_PLAYED_SECS` at `frame`.
+    fn min_played(&self, frame: f64) -> f64 {
+        let rate = self
+            .spans
+            .iter()
+            .position(|&(start, end)| start <= frame && frame < end)
+            .map_or(0.0, |i| self.rates[i]);
+        MIN_PLAYED_SECS * rate
+    }
+
     fn quiet_within(&self, from: f64, to: f64) -> &[(f64, f64)] {
         let first = self.quiet.partition_point(|&(_, end)| end <= from);
         let last = self.quiet.partition_point(|&(start, _)| start < to);
         &self.quiet[first..last.max(first)]
+    }
+}
+
+/// A window a clip plays, in timeline frames.
+struct Played {
+    from: f64,
+    to: f64,
+    quiet: bool,
+    prob: f32,
+}
+
+/// Marks quiet the stray sounds among a clip's `played` windows: short,
+/// with quiet on both sides, under no item and not speech to the VAD, however
+/// loud: key presses and clicks are as loud as speech. One alone in a pause
+/// would otherwise split it in two pauses, each keeping its quiet next to
+/// the click: a clip of nothing between two cuts.
+fn absorb_strays(played: &mut [Played], items: &[TimelineWord]) {
+    let gap = (STRAY_GAP_SECS / WINDOW_SECS).ceil() as usize;
+    let longest = (STRAY_MAX_SECS / WINDOW_SECS).floor() as usize;
+    let mut at = 0;
+    while at < played.len() {
+        if played[at].quiet {
+            at += 1;
+            continue;
+        }
+        let end = (at..played.len())
+            .find(|&i| played[i].quiet)
+            .unwrap_or(played.len());
+        // `take(gap)`: absorbed clicks turn quiet, and a pause full of them
+        // would be walked over again for each.
+        let quiet_before = played[..at]
+            .iter()
+            .rev()
+            .take(gap)
+            .take_while(|w| w.quiet)
+            .count();
+        let quiet_after = played[end..]
+            .iter()
+            .take(gap)
+            .take_while(|w| w.quiet)
+            .count();
+        let (from, to) = (played[at].from, played[end - 1].to);
+        let stray = end - at <= longest
+            && quiet_before >= gap
+            && quiet_after >= gap
+            && played[at..end].iter().all(|w| w.prob < SPEECH_PROB)
+            && !items.iter().any(|item| item.start < to && from < item.end);
+        if stray {
+            for window in &mut played[at..end] {
+                window.quiet = true;
+            }
+        }
+        at = end;
     }
 }
 
@@ -513,6 +650,25 @@ fn audible_core(item: &TimelineWord, margin: f64, audio: &AudioMap) -> (f64, f64
     }
 }
 
+type Span = (f64, f64);
+/// A removal's cut and the span of the dropped items it must contain.
+type Removal = (Span, Span);
+
+/// What `trim_pauses` gives.
+struct Trimmed {
+    cuts: Vec<PauseCut>,
+    /// The kept items shown by moving the quiet kept (`listing_keeps`).
+    listed: Vec<Span>,
+}
+
+struct PauseCut {
+    cut: Span,
+    /// When `cut` was moved to show kept items: the cut it was moved from.
+    default: Option<Span>,
+    /// When the moved run held removals: the run, whose cut replaces theirs.
+    replaces: Option<Span>,
+}
+
 /// The cuts shortening the pauses measured on the audio: every quiet
 /// stretch outside the kept cores, joined with the removals it touches,
 /// keeps half of `max_pause` next to the sound on each side (none at the
@@ -520,53 +676,203 @@ fn audible_core(item: &TimelineWord, margin: f64, audio: &AudioMap) -> (f64, f64
 fn trim_pauses(
     audio: &AudioMap,
     holes: &[(f64, f64)],
-    removals: &[(f64, f64)],
+    kept: &[&TimelineWord],
+    removals: &[Removal],
     half: f64,
     min_cut: f64,
     length: f64,
-) -> Vec<(f64, f64)> {
-    let mut pieces: Vec<(f64, f64, bool)> = audio
+) -> Trimmed {
+    let mut pieces: Vec<(f64, f64, Option<Span>)> = audio
         .quiet
         .iter()
         .flat_map(|&(start, end)| subtract(start, end, holes))
-        .map(|(start, end)| (start, end, false))
+        .map(|(start, end)| (start, end, None))
         .collect();
+    let mut trimmed = Trimmed {
+        cuts: Vec::new(),
+        listed: Vec::new(),
+    };
     if pieces.is_empty() {
-        return Vec::new();
+        return trimmed;
     }
-    pieces.extend(removals.iter().map(|&(start, end)| (start, end, true)));
+    pieces.extend(
+        removals
+            .iter()
+            .map(|&((start, end), needed)| (start, end, Some(needed))),
+    );
     pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut cuts = Vec::new();
     let mut next = 0;
     while next < pieces.len() {
         let run_start = pieces[next].0;
         let mut run_end = run_start;
         let mut removed: Option<(f64, f64)> = None;
+        let mut needed = (f64::INFINITY, f64::NEG_INFINITY);
         while let Some(&(start, end, removal)) = pieces.get(next) {
             if start > run_end + 1e-6 {
                 break;
             }
             run_end = run_end.max(end);
-            if removal {
+            if let Some((needed_start, needed_end)) = removal {
                 removed = Some(removed.map_or((start, end), |(s, e)| (s.min(start), e.max(end))));
+                needed = (needed.0.min(needed_start), needed.1.max(needed_end));
             }
             next += 1;
         }
-        let keep_start = if run_start <= 0.0 { 0.0 } else { half };
-        let keep_end = if run_end >= length { 0.0 } else { half };
-        let (from, to) = (run_start + keep_start, run_end - keep_end);
-        let cut = match removed {
-            None => (to - from >= min_cut).then_some((from, to)),
-            Some((first, last)) => Some((
-                if first - from >= min_cut { from } else { first },
-                if to - last >= min_cut { to } else { last },
-            )),
+        let run = (run_start, run_end);
+        let keeps = (
+            if run_start <= 0.0 { 0.0 } else { half },
+            if run_end >= length { 0.0 } else { half },
+        );
+        let cut_with = |(keep_start, keep_end): (f64, f64), give_back: bool| {
+            let (from, to) = (run_start + keep_start, run_end - keep_end);
+            let cut = match removed {
+                None => (to - from >= min_cut).then_some((from, to)),
+                // Giving back a removal's end: only quiet, never its items.
+                Some((first, last)) => Some((
+                    if first - from >= min_cut {
+                        from
+                    } else if give_back && from > first {
+                        from.min(needed.0).min(audio.quiet_end(first)).max(first)
+                    } else {
+                        first
+                    },
+                    if to - last >= min_cut {
+                        to
+                    } else if give_back && to < last {
+                        to.max(needed.1).max(audio.quiet_start(last)).min(last)
+                    } else {
+                        last
+                    },
+                )),
+            };
+            cut.filter(|&(start, end)| start < end)
         };
-        if let Some((start, end)) = cut.filter(|&(start, end)| start < end) {
-            cuts.push((start, end));
+        let Some(default) = cut_with(keeps, false) else {
+            continue;
+        };
+        let mut cut = PauseCut {
+            cut: default,
+            default: None,
+            replaces: None,
+        };
+        let hidden: Vec<&TimelineWord> = kept
+            .iter()
+            .copied()
+            .filter(|&item| hides(default, item, audio))
+            .collect();
+        if !hidden.is_empty()
+            && let Some(moved) = listing_keeps(&hidden, run, keeps, 2.0 * half, audio)
+            && let Some(moved_cut) = cut_with(moved, true)
+        {
+            let shown: Vec<(f64, f64)> = hidden
+                .iter()
+                .filter(|item| !hides(moved_cut, item, audio))
+                .map(|item| (item.start, item.end))
+                .collect();
+            // Against the cuts already placed too: two moves, each fine alone,
+            // could together hide a word.
+            let with = |cut: Span| {
+                let mut cuts: Vec<Span> = trimmed.cuts.iter().map(|placed| placed.cut).collect();
+                cuts.push(cut);
+                cuts
+            };
+            let (with_default, with_moved) = (with(default), with(moved_cut));
+            let trades = kept.iter().any(|item| {
+                !hidden_by(&with_default, item, audio) && hidden_by(&with_moved, item, audio)
+            });
+            if !shown.is_empty() && !trades {
+                cut = PauseCut {
+                    cut: moved_cut,
+                    default: Some(default),
+                    replaces: removed.map(|_| run),
+                };
+                trimmed.listed.extend(shown);
+            }
+        }
+        trimmed.cuts.push(cut);
+    }
+    trimmed
+}
+
+/// True when `cut` leaves `item` unlisted by `track_words`: its middle cut
+/// and less than `MIN_PLAYED_SECS` of it played on either side.
+fn hides(cut: (f64, f64), item: &TimelineWord, audio: &AudioMap) -> bool {
+    let need = audio.min_played(middle(item)) - 1e-6;
+    let (start, end) = (cut.0.round(), cut.1.round());
+    (start..end).contains(&middle(item))
+        && start.min(item.end) - item.start < need
+        && item.end - end.max(item.start) < need
+}
+
+/// `hides` for several cuts: every piece of `item` they leave plays too
+/// little of it.
+fn hidden_by(cuts: &[Span], item: &TimelineWord, audio: &AudioMap) -> bool {
+    let need = audio.min_played(middle(item)) - 1e-6;
+    let mut rounded: Vec<Span> = cuts
+        .iter()
+        .map(|&(start, end)| (start.round(), end.round()))
+        .collect();
+    rounded.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !rounded
+        .iter()
+        .any(|&(start, end)| (start..end).contains(&middle(item)))
+    {
+        return false;
+    }
+    let mut at = item.start;
+    for (start, end) in rounded {
+        if start.min(item.end) - at >= need {
+            return false;
+        }
+        at = at.max(end);
+    }
+    item.end - at < need
+}
+
+/// The quiet to keep at each end of `run` so `track_words` still lists the
+/// `hidden` items, each from its nearer end, the other end keeping less to
+/// stay within `budget`; `None` when not one of them fits. When not all fit,
+/// the cheapest are listed: the costlier lie further into the quiet, where
+/// Parakeet misplaced them. Parakeet often puts a short word in the quiet
+/// next to its sound, which the default `keeps` would cut away.
+fn listing_keeps(
+    hidden: &[&TimelineWord],
+    run: (f64, f64),
+    keeps: (f64, f64),
+    budget: f64,
+    audio: &AudioMap,
+) -> Option<(f64, f64)> {
+    // `(keep from the start, keep from the end)`, one of them 0.
+    let mut needs: Vec<(f64, f64)> = hidden
+        .iter()
+        .map(|item| {
+            let need = audio.min_played(middle(item));
+            // Whole frames: the cut edges are rounded. Only the middle has
+            // to lie strictly before the cut.
+            let from_start =
+                (middle(item).floor() + 1.0).min((item.start + need - 1e-6).ceil()) - run.0;
+            let from_end = run.1 - middle(item).max(item.end - need).floor();
+            if from_start <= from_end {
+                (from_start, 0.0)
+            } else {
+                (0.0, from_end)
+            }
+        })
+        .collect();
+    needs.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+    let (mut need_start, mut need_end) = (0.0_f64, 0.0_f64);
+    for (start, end) in needs {
+        let (with_start, with_end) = (need_start.max(start), need_end.max(end));
+        if with_start + with_end <= budget {
+            (need_start, need_end) = (with_start, with_end);
         }
     }
-    cuts
+    if need_start == 0.0 && need_end == 0.0 {
+        return None;
+    }
+    let start = need_start.max(keeps.0.min(budget - need_end));
+    let end = need_end.max(keeps.1.min(budget - need_start));
+    Some((start.max(0.0), end.max(0.0)))
 }
 
 /// A removal's edge: the nearest quiet audio within `QUIET_EDGE_SECS`, else
