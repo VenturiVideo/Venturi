@@ -424,9 +424,27 @@ impl AudioMap {
                 .clone()
                 .map(|w| smoothed_level(clip.levels_db, w) > threshold)
                 .collect();
+            let audible: Vec<bool> = windows
+                .clone()
+                .map(|w| {
+                    smoothed_level(clip.levels_db, w)
+                        > threshold - crate::breaths::AUDIBLE_UNDER_QUIET_DB
+                })
+                .collect();
+            let under_item: Vec<bool> = windows
+                .clone()
+                .map(|w| {
+                    let middle = timeline_frame(clip, (w as f64 + 0.5) * WINDOW_SECS);
+                    items
+                        .iter()
+                        .any(|item| item.start <= middle && middle < item.end)
+                })
+                .collect();
             let breaths = crate::breaths::breaths(
                 windows.clone(),
                 &loud,
+                &audible,
+                &under_item,
                 clip.levels_db,
                 clip.crossing_rates,
                 speech_level,

@@ -1124,10 +1124,45 @@ fn a_weak_syllable_after_a_stop_closure_stays() {
 #[test]
 fn an_unvoiced_fricative_at_a_word_edge_stays() {
     let items = [item(0.0, 20.0, "test"), item(75.0, 100.0, "due")];
-    let (levels_db, speech_probs, rates) = pause_with(1.088, 1.408, -40.0, 0.4);
+    let (levels_db, speech_probs, rates) = pause_with(1.088, 1.248, -40.0, 0.4);
     let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
-    assert_untouched(&plan, 27.2, 35.2, "the fricative");
+    assert_untouched(&plan, 27.2, 31.2, "the fricative");
+}
+
+/// A breath taken right after a word, longer than any fricative, under no
+/// word, goes with the pause even though the VAD hears speech in it.
+#[test]
+fn a_breath_right_after_a_word_is_trimmed_with_the_pause() {
+    let items = [item(0.0, 25.0, "stato"), item(75.0, 100.0, "poi")];
+    let (levels_db, speech_probs, rates) = attached_breath();
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// The same stretch under a word's transcript bounds may be part of it.
+#[test]
+fn a_long_noisy_stretch_under_a_word_stays() {
+    let items = [item(0.0, 36.0, "stato"), item(75.0, 100.0, "poi")];
+    let (levels_db, speech_probs, rates) = attached_breath();
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.5, 35.5, "the stretch");
+}
+
+/// 0.32 s of soft noise 0.1 s after the speech, where the VAD still hears
+/// speech, as after "stato" on the reference recording.
+fn attached_breath() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.1, 1.42, -40.0, 0.95),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    (levels_db, speech_probs, crossing(4.0, &[(1.1, 1.42, 0.3)]))
 }
 
 /// A noisy click alone in a pause goes with it: with that much quiet on
