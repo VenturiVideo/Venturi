@@ -1435,18 +1435,12 @@ fn nvidia_sample() -> Option<(Option<f64>, f64)> {
     Some((vram, util))
 }
 
-/// One scene at one precision and resolution, in this process: decode and
-/// compose `VV_BENCH_FRAMES` frames as the export does, then print a
-/// `RESULT` line for `bench_processing_precision`.
-fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, height: u32) {
-    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120);
+/// `VV_BENCH_CLIPS` (a PATH-style list), or a synthetic 1080p clip.
+fn bench_clips() -> Vec<std::path::PathBuf> {
     let clips: Vec<std::path::PathBuf> = std::env::var("VV_BENCH_CLIPS")
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default();
-    let clips = if clips.is_empty() {
+    if clips.is_empty() {
         let path = std::env::temp_dir().join("vv-precision-bench-1080p.mkv");
         if !path.exists() {
             vv_media::test_support::ffmpeg(
@@ -1466,7 +1460,18 @@ fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, hei
         vec![path]
     } else {
         clips
-    };
+    }
+}
+
+/// One scene at one precision and resolution, in this process: decode and
+/// compose `VV_BENCH_FRAMES` frames as the export does, then print a
+/// `RESULT` line for `bench_processing_precision`.
+fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, height: u32) {
+    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let clips = bench_clips();
     let resolution = (height * 16 / 9, height);
     let (project, timeline_id) = precision_bench_project(scene, &clips, resolution, frames);
     let timeline = &project.timelines[timeline_id];
@@ -1580,6 +1585,79 @@ fn bench_processing_precision() {
                     ),
                 }
             }
+        }
+    }
+}
+
+/// Export of the first `VV_BENCH_CLIPS` clip (`VV_BENCH_FRAMES` frames) for
+/// each available decoder and encoder: per stage, its fps and the share of
+/// it spent copying frames between system and GPU memory (issue #124).
+/// Encoders with wrong colors are measured too (ANV's experimental encode
+/// on Gen9): only their speed matters here.
+/// `cargo test --release -p vv-session bench_export_copies -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual measurement, not a correctness assertion"]
+fn bench_export_copies() {
+    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let clips = &bench_clips()[..1];
+    let meta = vv_media::probe::probe_media(&clips[0]).expect("probe failed");
+    let resolution = (meta.width, meta.height);
+    let frames = frames.min(meta.duration_frames);
+    let (project, timeline_id) = precision_bench_project("plain", clips, resolution, frames);
+    let dir = TempDir::new("vv-bench-export-copies");
+
+    let decoders = [
+        None,
+        Some(vv_media::HwDevice::Cuda),
+        Some(vv_media::HwDevice::Vulkan(None)),
+        Some(vv_media::HwDevice::VideoToolbox),
+    ];
+    let decoders = decoders
+        .into_iter()
+        .filter(|d| d.as_ref().is_none_or(vv_media::hw::available));
+    for decoder in decoders {
+        for &codec in vv_media::VideoCodec::choices() {
+            let mut settings = ExportSettings::new(dir.join("out.mp4"));
+            settings.audio = None;
+            settings.video = vv_media::VideoSettings::for_codec(codec);
+            settings.hw_decode = decoder.clone().into_iter().collect();
+            let progress = Mutex::new(ExportProgress::default());
+            let exported = export_timeline(
+                &project,
+                timeline_id,
+                &settings,
+                0..frames,
+                &progress,
+                &AtomicBool::new(false),
+            );
+            if let Err(e) = exported {
+                println!("SKIP decode {decoder:?} encode {codec:?}: {e}");
+                continue;
+            }
+            let p = progress.into_inner().unwrap();
+            let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.0}"));
+            let stage = |stats: &StageStats| {
+                let copy_ms = stats.copy.as_secs_f64() * 1000.0 / stats.frames.max(1) as f64;
+                format!(
+                    "{} fps, copy {}% ({copy_ms:.2} ms/frame)",
+                    fmt(stats.fps()),
+                    fmt(stats.copy_share().map(|s| s * 100.0)),
+                )
+            };
+            println!(
+                "RESULT {}x{} on {} | decode {:?} encode {codec:?} | out {} fps | decode {} | compose {} | encode {}",
+                resolution.0,
+                resolution.1,
+                p.compositor.as_deref().unwrap_or("-"),
+                p.decoders,
+                fmt(p.fps()),
+                stage(&p.decode),
+                stage(&p.compose),
+                stage(&p.encode),
+            );
         }
     }
 }

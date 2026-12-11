@@ -7,7 +7,9 @@
 //!   registers the texture in egui-wgpu. Requires `Compositor::new` on the
 //!   same device as egui.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vv_core::{BlendMode, ColorMatrix, ProcessingPrecision, Transform};
 use wgpu::util::DeviceExt;
 
@@ -857,6 +859,21 @@ impl GradeUniform {
     }
 }
 
+thread_local! {
+    static COPY_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Time this thread spent moving frames between system and GPU memory
+/// since the last call: the CPU side of the uploads (their DMA runs with
+/// the composition) and the I420 readbacks.
+pub fn take_copy_time() -> Duration {
+    COPY_TIME.take()
+}
+
+fn add_copy_time(start: Instant) {
+    COPY_TIME.set(COPY_TIME.get() + start.elapsed());
+}
+
 pub struct Compositor {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -1315,11 +1332,24 @@ impl Compositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
-        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, buffer_size);
         self.queue.submit(Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [work]);
 
-        self.map_read(readback, |data| data[..len].to_vec())
+        // Waits for the composition first, so the readback time is the copy alone.
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wgpu device poll failed");
+        let start = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vv-render i420 readback encoder"),
+            });
+        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, buffer_size);
+        self.queue.submit(Some(encoder.finish()));
+        let frame = self.map_read(readback, |data| data[..len].to_vec());
+        add_copy_time(start);
+        frame
     }
 
     /// Like `render_layers_i420`, but RGBA8 with a transparent background
@@ -2636,6 +2666,7 @@ impl Compositor {
                 view_formats: &[],
             })
         });
+        let start = Instant::now();
         self.queue.write_texture(
             texture.as_image_copy(),
             data,
@@ -2646,6 +2677,7 @@ impl Compositor {
             },
             texture.size(),
         );
+        add_copy_time(start);
         texture
     }
 
