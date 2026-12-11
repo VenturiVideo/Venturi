@@ -108,10 +108,6 @@ project.export_time:
   en: "%{elapsed} elapsed · about %{remaining} left"
   it: "%{elapsed} trascorsi · circa %{remaining} rimanenti"
 
-project.export_stages:
-  en: "Pipeline speed"
-  it: "Velocità della pipeline"
-
 project.export_stage_decode:
   en: "Decode"
   it: "Decodifica"
@@ -136,13 +132,41 @@ project.export_finalize:
   en: "Finalize"
   it: "Chiusura"
 
-project.export_copy:
-  en: "copy"
-  it: "copie"
+project.export_details:
+  en: "Details"
+  it: "Dettagli"
 
-project.export_stage_hint:
-  en: "Each stage: its speed on its own and the share of time it spent working, the rest waiting for the others. The slowest one (highlighted) limits the export. Output: frames actually written per second. Copy: share of a stage's work spent moving frames between system and GPU memory (not measurable inside NVENC). Startup and finalize: time before the first frame and after the last one, counted in the final total."
-  it: "Per ogni fase: la velocità da sola e la quota di tempo passata a lavorare, il resto in attesa delle altre. La più lenta (evidenziata) limita l'export. Uscita: frame scritti davvero al secondo. Copie: quota del lavoro di una fase passata a spostare i frame tra memoria di sistema e GPU (non misurabile dentro NVENC). Avvio e chiusura: tempo prima del primo frame e dopo l'ultimo, conteggiati nel totale finale."
+project.export_col_stage:
+  en: "Stage"
+  it: "Fase"
+
+project.export_col_device:
+  en: "Runs on"
+  it: "Eseguita su"
+
+project.export_col_speed:
+  en: "Speed alone"
+  it: "Velocità da sola"
+
+project.export_col_speed_hint:
+  en: "How fast the stage would go without waiting for the others. The slowest one (highlighted) limits the export; Output is the frames actually written per second."
+  it: "Quanto andrebbe veloce la fase senza aspettare le altre. La più lenta (evidenziata) limita l'export; Uscita sono i frame scritti davvero al secondo."
+
+project.export_col_busy:
+  en: "Time working"
+  it: "Tempo al lavoro"
+
+project.export_col_busy_hint:
+  en: "Share of the export the stage spent working; the rest it waited for the other stages."
+  it: "Quota dell'export in cui la fase ha lavorato; nel resto ha aspettato le altre."
+
+project.export_col_copy:
+  en: "Of which copying"
+  it: "Di cui copie"
+
+project.export_col_copy_hint:
+  en: "Share of the stage's work spent moving frames between system and GPU memory. Not measurable inside NVENC."
+  it: "Quota del lavoro della fase passata a spostare i frame tra memoria di sistema e GPU. Non misurabile dentro NVENC."
 
 project.relink_none:
   en: "No media relinked: no matching file found in the chosen folder."

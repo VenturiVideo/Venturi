@@ -1004,7 +1004,9 @@ impl VenturiApp {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen_center)
             .show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
+                let details_id = egui::Id::new("export_details_open");
+                let mut details = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
+                ui.set_width(if details { 520.0 } else { 360.0 });
                 if let Some(name) = &file_name {
                     ui.label(egui::RichText::new(name).strong());
                     ui.add_space(4.0);
@@ -1036,12 +1038,10 @@ impl VenturiApp {
                     });
                 }
 
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new(t!("project.export_stages").into_owned())
-                    .id_salt("export_stages")
-                    .show(ui, |ui| pipeline.show(ui))
-                    .header_response
-                    .on_hover_text(t!("project.export_stage_hint"));
+                if details {
+                    ui.add_space(8.0);
+                    pipeline.show(ui);
+                }
 
                 ui.add_space(6.0);
                 if let Some(err) = &error {
@@ -1062,6 +1062,13 @@ impl VenturiApp {
                 // `horizontal` first: a bare right-to-left layout takes all the
                 // height left and stretches the window.
                 ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(details, t!("project.export_details"))
+                        .clicked()
+                    {
+                        details = !details;
+                        ui.data_mut(|d| d.insert_temp(details_id, details));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !done && ui.button(t!("common.cancel")).clicked() {
                             self.session.cancel_export(state.job);
@@ -1328,65 +1335,78 @@ impl PipelineRows {
         let fps_text = |fps: Option<f64>| {
             fps.map_or_else(|| "—".to_owned(), |fps| format!("{} fps", format_fps(fps)))
         };
+        let percent = |share: Option<f64>| {
+            share.map_or_else(|| "—".to_owned(), |share| format!("{:.0}%", share * 100.0))
+        };
         let right = |ui: &mut egui::Ui, text: egui::RichText| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(text.monospace())
-            });
+                ui.label(text)
+            })
+            .inner
         };
 
-        ui.set_width(ui.available_width());
         egui::Grid::new("export_stages")
-            .num_columns(2)
-            .spacing([16.0, 4.0])
+            .num_columns(5)
+            .spacing([18.0, 5.0])
+            .striped(true)
             .show(ui, |ui| {
+                ui.weak(t!("project.export_col_stage"));
+                ui.weak(t!("project.export_col_device"));
+                for (title, hint) in [
+                    (
+                        t!("project.export_col_speed"),
+                        t!("project.export_col_speed_hint"),
+                    ),
+                    (
+                        t!("project.export_col_busy"),
+                        t!("project.export_col_busy_hint"),
+                    ),
+                    (
+                        t!("project.export_col_copy"),
+                        t!("project.export_col_copy_hint"),
+                    ),
+                ] {
+                    right(ui, egui::RichText::new(title).weak()).on_hover_text(hint);
+                }
+                ui.end_row();
+
                 for (i, stage) in self.stages.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(stage.name.as_ref());
-                        if let Some(accelerator) = &stage.accelerator {
-                            ui.weak(format!("({accelerator})"));
-                        }
-                    });
-                    // One monospace label, so the figures line up in columns.
-                    let percent = |share: Option<f64>| {
-                        share.map_or_else(String::new, |share| format!("{:.0}%", share * 100.0))
+                    let warn = (bottleneck == Some(i)).then(|| ui.visuals().warn_fg_color);
+                    let tint = |text: egui::RichText| match warn {
+                        Some(color) => text.color(color),
+                        None => text,
                     };
-                    let share = percent(stage.busy_share);
-                    let copy = percent(stage.copy_share);
-                    let mut text = egui::RichText::new(format!(
-                        "{}  {share:>4}  {} {copy:>4}",
+                    ui.label(tint(egui::RichText::new(stage.name.as_ref())));
+                    ui.label(stage.accelerator.as_deref().unwrap_or("—"));
+                    for figure in [
                         fps_text(stage.fps),
-                        t!("project.export_copy"),
-                    ));
-                    if bottleneck == Some(i) {
-                        text = text.color(ui.visuals().warn_fg_color);
+                        percent(stage.busy_share),
+                        percent(stage.copy_share),
+                    ] {
+                        right(ui, tint(egui::RichText::new(figure).monospace()));
                     }
-                    right(ui, text);
                     ui.end_row();
                 }
 
                 ui.strong(t!("project.export_stage_output"));
+                ui.label("");
                 right(
                     ui,
-                    egui::RichText::new(format!("{}      ", fps_text(self.output_fps))).strong(),
+                    egui::RichText::new(fps_text(self.output_fps))
+                        .monospace()
+                        .strong(),
                 );
                 ui.end_row();
-
-                for (label, duration) in [
-                    (t!("project.export_startup"), self.startup),
-                    (t!("project.export_finalize"), self.finalize),
-                ] {
-                    if let Some(duration) = duration {
-                        ui.weak(label);
-                        right(
-                            ui,
-                            egui::RichText::new(format!("{}      ", format_elapsed(duration)))
-                                .weak(),
-                        );
-                        ui.end_row();
-                    }
-                }
             });
+
+        for (label, duration) in [
+            (t!("project.export_startup"), self.startup),
+            (t!("project.export_finalize"), self.finalize),
+        ] {
+            if let Some(duration) = duration {
+                ui.weak(format!("{label}: {}", format_elapsed(duration)));
+            }
+        }
     }
 }
 
