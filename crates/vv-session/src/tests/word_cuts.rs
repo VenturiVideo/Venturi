@@ -1048,3 +1048,112 @@ fn a_rejected_listing_move_still_removes_the_dropped_item() {
     assert_eq!(plan.dropped, ["brutto"], "{:?}", plan.cuts);
     assert!(plan.not_removed.is_empty());
 }
+
+/// The first clip's stream ends a little before the clip does: the frames
+/// past its audio play nothing, and the pause running into the next clip is
+/// still trimmed as one.
+#[test]
+fn a_pause_past_the_end_of_a_streams_audio_is_one_pause() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (mut first_levels, mut first_probs) = audio(2.0, &[(0.0, 1.0, -20.0, 0.9)]);
+    // 0.18 s of the clip has no audio.
+    first_levels.truncate(57);
+    first_probs.truncate(57);
+    let (second_levels, second_probs) = audio(2.0, &[(1.0, 2.0, -20.0, 0.9)]);
+    let clips = [
+        ClipAudio {
+            span: (0, 50),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &first_levels,
+            speech_probs: &first_probs,
+        },
+        ClipAudio {
+            span: (50, 100),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &second_levels,
+            speech_probs: &second_probs,
+        },
+    ];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A click alone in a pause, under no item and not speech to the VAD, does
+/// not split the pause into two that each keep quiet beside it.
+#[test]
+fn a_click_alone_in_a_pause_does_not_split_it() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -30.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// The same sound is kept when an item lies on it, when the VAD hears
+/// speech in it, or when it is close to a word's sound (a tail after a stop
+/// closure).
+#[test]
+fn a_sound_in_a_pause_that_may_be_speech_is_kept() {
+    let item_on_it = [
+        item(0.0, 25.0, "uno"),
+        item(49.0, 52.0, "[?]"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -20.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&item_on_it, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 49.6, 51.2, "the sound under an item");
+
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -20.0, 0.6),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 49.6, 51.2, "the sound the VAD hears");
+
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -19.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 49.6, 51.2, "the sound as loud as speech");
+
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.088, 1.216, -30.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.2, 30.4, "the tail after a stop closure");
+}

@@ -41,6 +41,15 @@ const VAD_LAG_SECS: f64 = 0.3;
 const SPEECH_PROB: f32 = 0.5;
 /// The speech level without speech probabilities: the loud end of the clip.
 const SPEECH_LEVEL_PERCENTILE: f64 = 0.9;
+/// A sound alone in a pause, under no item, is a stray when it lasts at
+/// most this long: a longer one could be speech.
+const STRAY_MAX_SECS: f64 = 0.25;
+/// And when this much quiet surrounds it: a word's tail, or a consonant
+/// after a stop closure, is closer to its word.
+const STRAY_GAP_SECS: f64 = 0.2;
+/// And when it stays this far under the clip's speech level: one as loud as
+/// speech may be a syllable the transcript missed.
+const STRAY_UNDER_SPEECH_DB: f32 = 3.0;
 /// A removed item's cut edge moves to quiet audio within this many seconds:
 /// about the error of the transcript's word bounds.
 const QUIET_EDGE_SECS: f64 = 0.25;
@@ -128,7 +137,7 @@ pub fn plan_word_cuts(
         };
     }
     let margin = WORD_MARGIN_SECS * fps;
-    let audio = AudioMap::new(clips);
+    let audio = AudioMap::new(clips, items);
     let mut holes: Vec<(f64, f64)> = kept
         .iter()
         .map(|k| audible_core(k, margin, &audio))
@@ -402,24 +411,23 @@ struct AudioMap {
 }
 
 impl AudioMap {
-    fn new(clips: &[ClipAudio]) -> Self {
+    fn new(clips: &[ClipAudio], items: &[TimelineWord]) -> Self {
         let mut map = Self::default();
         for clip in clips {
-            let Some((windows, threshold)) = quiet_threshold(clip) else {
+            let Some((windows, threshold, speech_level)) = quiet_threshold(clip) else {
                 continue;
             };
             let (span_start, span_end) = (clip.span.0 as f64, clip.span.1 as f64);
             map.spans.push((span_start, span_end));
             map.rates.push(clip.frames_per_media_sec);
             let lag = (VAD_LAG_SECS / WINDOW_SECS).round() as usize;
+            let mut played: Vec<Played> = Vec::new();
             for window in windows {
                 let from = timeline_frame(clip, window as f64 * WINDOW_SECS).max(span_start);
                 let mut to = timeline_frame(clip, (window + 1) as f64 * WINDOW_SECS).min(span_end);
-                // The stream's last partial window has no level: without
-                // this a pause running into the next clip is split there.
-                if window + 1 == clip.levels_db.len()
-                    && span_end - to < 2.0 * WINDOW_SECS * clip.frames_per_media_sec
-                {
+                // Past the stream's last window the clip plays no audio: the
+                // pause runs on into the next clip.
+                if window + 1 == clip.levels_db.len() {
                     to = span_end;
                 }
                 if from >= to {
@@ -429,8 +437,23 @@ impl AudioMap {
                     .speech_probs
                     .get(window..(window + lag + 1).min(clip.speech_probs.len()))
                     .unwrap_or(&[]);
-                let quiet = smoothed_level(clip.levels_db, window) <= threshold
+                let level = smoothed_level(clip.levels_db, window);
+                let quiet = level <= threshold
                     && (probs.is_empty() || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB));
+                let prob = clip.speech_probs.get(window).copied().unwrap_or(1.0);
+                played.push(Played {
+                    from,
+                    to,
+                    quiet,
+                    prob,
+                    level,
+                });
+            }
+            absorb_strays(&mut played, items, speech_level);
+            for Played {
+                from, to, quiet, ..
+            } in played
+            {
                 if quiet {
                     map.quiet.push((from, to));
                 } else {
@@ -483,9 +506,54 @@ impl AudioMap {
     }
 }
 
-/// The windows a clip plays and the level at or under which they are
-/// quiet; `None` without levels.
-fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
+/// A window a clip plays, in timeline frames.
+struct Played {
+    from: f64,
+    to: f64,
+    quiet: bool,
+    prob: f32,
+    level: f32,
+}
+
+/// Marks quiet the stray sounds among a clip's `played` windows: short,
+/// with quiet on both sides, under no item, softer than speech and not
+/// speech to the VAD. A click alone in a pause would otherwise split it in
+/// two pauses, each keeping its quiet next to the click: a clip of nothing
+/// between two cuts.
+fn absorb_strays(played: &mut [Played], items: &[TimelineWord], speech_level: f32) {
+    let gap = (STRAY_GAP_SECS / WINDOW_SECS).ceil() as usize;
+    let longest = (STRAY_MAX_SECS / WINDOW_SECS).floor() as usize;
+    let mut at = 0;
+    while at < played.len() {
+        if played[at].quiet {
+            at += 1;
+            continue;
+        }
+        let end = (at..played.len())
+            .find(|&i| played[i].quiet)
+            .unwrap_or(played.len());
+        let quiet_before = played[..at].iter().rev().take_while(|w| w.quiet).count();
+        let quiet_after = played[end..].iter().take_while(|w| w.quiet).count();
+        let (from, to) = (played[at].from, played[end - 1].to);
+        let stray = end - at <= longest
+            && quiet_before >= gap
+            && quiet_after >= gap
+            && played[at..end]
+                .iter()
+                .all(|w| w.prob < SPEECH_PROB && w.level <= speech_level - STRAY_UNDER_SPEECH_DB)
+            && !items.iter().any(|item| item.start < to && from < item.end);
+        if stray {
+            for window in &mut played[at..end] {
+                window.quiet = true;
+            }
+        }
+        at = end;
+    }
+}
+
+/// The windows a clip plays, the level at or under which they are quiet
+/// and the speech level; `None` without levels.
+fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32, f32)> {
     let to_window = |frame: FrameIdx| media_secs(clip, frame as f64) / WINDOW_SECS;
     let first = to_window(clip.span.0).floor().max(0.0) as usize;
     let end = (to_window(clip.span.1).ceil().max(0.0) as usize).min(clip.levels_db.len());
@@ -517,7 +585,7 @@ fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
     } else {
         f32::NEG_INFINITY
     };
-    Some((first..end, threshold))
+    Some((first..end, threshold, speech_level))
 }
 
 /// The median of the window and its neighbours: room tone has one-window
