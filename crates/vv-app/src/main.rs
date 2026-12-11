@@ -351,6 +351,7 @@ struct VenturiApp {
     /// The export paused the proxies and must resume them; `false` if the
     /// pause was the user's.
     proxy_paused_for_export: bool,
+    preview_paused_for_export: bool,
     /// Generates in the background the waveforms of the media with audio. Created on the first
     /// import.
     waveform_worker: Option<waveform_worker::WaveformWorker>,
@@ -555,6 +556,7 @@ impl Default for VenturiApp {
             slip_viewer: None,
             proxy_worker: None,
             proxy_paused_for_export: false,
+            preview_paused_for_export: false,
             waveform_worker: None,
             thumbnail_worker: None,
             thumbnails: HashMap::new(),
@@ -809,6 +811,7 @@ impl VenturiApp {
             behind_secs,
         );
         render_ahead.set_preview_divisor(self.settings.preview_resolution.divisor());
+        render_ahead.set_paused(self.preview_paused_for_export);
         (render_ahead, preview_media)
     }
 
@@ -1601,6 +1604,7 @@ impl VenturiApp {
                 self.zero_copy.clone(),
             ));
             self.apply_preview_resolution();
+            self.pause_preview_while_exporting();
             self.render_ahead_generation = self.session.history.generation();
         }
     }
@@ -1706,6 +1710,19 @@ impl VenturiApp {
             .find(|m| m.compound == Some(id))
             .map(|m| file_label(&m.path))
             .unwrap_or_else(|| self.session.project.timelines[id].name.clone())
+    }
+
+    /// The buffers decode nothing while the session exports (from the MCP
+    /// server too): on NVIDIA, decoding on the UI's device next to a
+    /// composition while the export's GPU context works draws wrong frames.
+    fn pause_preview_while_exporting(&mut self) {
+        self.preview_paused_for_export = self.session.is_exporting();
+        for render_ahead in self.render_aheads() {
+            render_ahead.set_paused(self.preview_paused_for_export);
+        }
+        if let Some(slip) = &self.slip_viewer {
+            slip.set_paused(self.preview_paused_for_export);
+        }
     }
 
     /// Sends `render_ahead` a copy of the project only when the history has
@@ -1899,9 +1916,11 @@ impl VenturiApp {
     }
 
     /// Whether the auto balance can measure `targets`: a single clip, under
-    /// the playhead, since it is composed there.
+    /// the playhead, since it is composed there. Not during an export: its
+    /// render would land in the texture the frozen viewer is showing.
     fn can_auto_balance(&self, targets: &[PanelTarget]) -> bool {
-        matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
+        !self.preview_paused_for_export
+            && matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
     }
 
     /// The isolation composing `target` by itself, if the playhead is on it.
@@ -2092,6 +2111,11 @@ impl VenturiApp {
         output: vv_render::OutputFrame,
     ) {
         self.sync_compositor_precision();
+        // The viewer stays on its last frame for the whole export.
+        if self.preview_paused_for_export && self.video_texture_id.is_some() {
+            self.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+            return;
+        }
         let unchanged = self.video_texture_id.is_some()
             && self
                 .viewer_content
@@ -2110,15 +2134,9 @@ impl VenturiApp {
             .iter()
             .map(frame_provider::OwnedLayer::as_render)
             .collect();
-        let exclusion = self
-            .zero_copy
-            .as_ref()
-            .and_then(|z| z.importer.decode_exclusion.as_ref())
-            .map(|l| l.lock().unwrap());
         let texture = self
             .compositor
             .render_layers_to_texture(&render_layers, output);
-        drop(exclusion);
         drop(render_layers);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut renderer = render_state.renderer.write();
@@ -4622,11 +4640,7 @@ impl VenturiApp {
                     let proxy_ranges = self.proxy_timeline_ranges();
                     // The buffer advances on another thread: without a repaint the
                     // "buffered" strip would not update.
-                    if self
-                        .render_ahead
-                        .as_ref()
-                        .is_some_and(|r| !r.is_caught_up())
-                    {
+                    if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
                         ui.ctx().request_repaint();
                     }
                     // Audio peaks already in memory (loaded from the cache file
@@ -4711,13 +4725,10 @@ impl VenturiApp {
         self.drive_take();
         // The timeline buffer stays warm during the pool preview too.
         self.sync_render_ahead();
+        self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self
-            .render_ahead
-            .as_ref()
-            .is_some_and(|r| !r.is_caught_up())
-        {
+        if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();
@@ -5239,13 +5250,8 @@ fn main() -> eframe::Result<()> {
         }
         .into(),
     };
-    let zero_copy = zero_copy.map(|mut device| {
+    let zero_copy = zero_copy.map(|device| {
         let gpu = device.adapter.get_info();
-        // Not known to be needed here: kept from before the export limited
-        // its own to NVENC (#133), until the preview is checked without it.
-        if gpu.vendor == hw_decode::NVIDIA_VENDOR_ID {
-            device.importer.decode_exclusion = Some(Default::default());
-        }
         render_ahead::ZeroCopy {
             at_full_size: gpu.device_type != wgpu::DeviceType::IntegratedGpu,
             importer: std::sync::Arc::new(device.importer),

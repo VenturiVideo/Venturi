@@ -150,6 +150,8 @@ struct LiveTarget {
     speed: AtomicU64,
     /// See `RenderAhead::set_keyframes_when_behind`.
     keyframes_when_behind: AtomicBool,
+    /// See `RenderAhead::set_paused`.
+    paused: AtomicBool,
 }
 
 impl LiveTarget {
@@ -161,7 +163,12 @@ impl LiveTarget {
             frame_stride: AtomicI64::new(1),
             speed: AtomicU64::new(0),
             keyframes_when_behind: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
         }
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     fn speed(&self) -> f64 {
@@ -189,7 +196,7 @@ impl LiveTarget {
     }
 
     fn interrupted_since(&self, jumps: u64) -> bool {
-        self.stopped() || self.jumps() != jumps
+        self.stopped() || self.paused() || self.jumps() != jumps
     }
 }
 
@@ -295,6 +302,15 @@ impl RenderAhead {
     pub fn set_target(&self, frame: FrameIdx) {
         let previous = self.shared.target.frame.swap(frame, Ordering::Relaxed);
         if previous != frame {
+            self.shared.caught_up.store(false, Ordering::Relaxed);
+            let _ = self.tx.send(Command::Wake);
+        }
+    }
+
+    /// While paused nothing is decoded and the cycle in progress ends at its
+    /// next frame; the frames already buffered stay.
+    pub fn set_paused(&self, paused: bool) {
+        if self.shared.target.paused.swap(paused, Ordering::Relaxed) && !paused {
             self.shared.caught_up.store(false, Ordering::Relaxed);
             let _ = self.tx.send(Command::Wake);
         }
@@ -425,10 +441,15 @@ impl RenderAhead {
         self.shared.caches.any_keyframes_only()
     }
 
-    /// `false` while work remains for the current window: the UI keeps
-    /// asking for repaints to advance the "buffered" strip.
+    /// `false` while work remains for the current window.
     pub fn is_caught_up(&self) -> bool {
         self.shared.caught_up.load(Ordering::Relaxed)
+    }
+
+    /// Frames are on their way: the UI keeps asking for repaints to advance
+    /// the "buffered" strip. Not while paused, whatever is missing.
+    pub fn is_filling(&self) -> bool {
+        !self.is_caught_up() && !self.shared.target.paused()
     }
 
     /// Stretches of a media whose frames keyframes stand in for, in source
@@ -673,6 +694,10 @@ fn worker_loop(
                 }
                 Command::Wake => {}
             }
+        }
+        if shared.target.paused() {
+            retry_immediately = false;
+            continue;
         }
 
         let shown = shown_sizes(&project, timeline_id, load_secs(&shared.viewer_scale));
@@ -1178,18 +1203,12 @@ fn cached(
     }
 }
 
-/// `decode` (an FFmpeg decode call) under the NVIDIA exclusion
-/// (`FrameImporter::decode_exclusion`), its frame as cached.
+/// The frame of `decode` (an FFmpeg decode call) as cached.
 fn decode_cached(
     zero_copy: Option<&ZeroCopy>,
     decode: impl FnOnce() -> Result<Option<(FrameIdx, vv_media::DecodedFrame)>, vv_media::MediaError>,
 ) -> Result<Option<(FrameIdx, vv_media::CachedFrame)>, String> {
-    let exclusion = zero_copy
-        .and_then(|z| z.importer.decode_exclusion.as_ref())
-        .map(|l| l.lock().unwrap());
-    let decoded = decode().map_err(|e| e.to_string());
-    drop(exclusion);
-    match decoded? {
+    match decode().map_err(|e| e.to_string())? {
         Some((idx, frame)) => Ok(Some((idx, cached(frame, zero_copy)?))),
         None => Ok(None),
     }

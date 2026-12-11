@@ -376,8 +376,8 @@ pub struct ExternalImage<'a> {
 /// `VideoDevice`.
 pub struct FrameImporter {
     pub queue_locks: Arc<QueueLocks>,
-    /// When set, held around the decoder calls (FFmpeg's decode submits)
-    /// and around each composition, which then never overlap.
+    /// When set, the export holds it around the decoder calls (FFmpeg's
+    /// decode submits) and around each composition, which then never overlap.
     pub decode_exclusion: Option<Arc<Mutex<()>>>,
     device: wgpu::Device,
     queue: wgpu::Queue,

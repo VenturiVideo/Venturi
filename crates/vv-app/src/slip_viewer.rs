@@ -35,6 +35,12 @@ impl SlipViewer {
         self.media_id
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        for (render_ahead, _) in &self.ends {
+            render_ahead.set_paused(paused);
+        }
+    }
+
     /// Both frames, once each side has shown at least one.
     pub fn frames(&mut self, preview: SlipPreview) -> Option<[Arc<FrameYuv420>; 2]> {
         for (side, frame) in [preview.first_frame, preview.last_frame]
