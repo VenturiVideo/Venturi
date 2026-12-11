@@ -545,6 +545,7 @@ fn speech_past_a_word_end() -> SpeechAnalysis {
         levels_db: std::iter::repeat_n(-20.0, 72)
             .chain(std::iter::repeat_n(-60.0, 53))
             .collect(),
+        crossing_rates: Vec::new(),
     }
 }
 
