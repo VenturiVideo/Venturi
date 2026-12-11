@@ -93,9 +93,6 @@ toolbar.color:
 viewer.keyframes_badge:
   en: KEYFRAMES
   it: KEYFRAME
-viewer.export_badge:
-  en: PREVIEW PAUSED WHILE EXPORTING
-  it: ANTEPRIMA IN PAUSA DURANTE L'ESPORTAZIONE
 viewer.zoom_hint:
   en: "Player zoom · mouse wheel on the player zooms, middle button drags"
   it: "Zoom del player · la rotella sul player fa zoom, il tasto centrale trascina"

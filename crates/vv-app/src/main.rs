@@ -821,16 +821,6 @@ impl VenturiApp {
         }
     }
 
-    fn viewer_badge(&self) -> Option<String> {
-        if self.preview_paused_for_export {
-            Some(t!("viewer.export_badge").into_owned())
-        } else if self.viewer_keyframe {
-            Some(t!("viewer.keyframes_badge").into_owned())
-        } else {
-            None
-        }
-    }
-
     /// The timeline buffer and the preview one, if they exist.
     fn render_aheads(&self) -> impl Iterator<Item = &render_ahead::RenderAhead> {
         self.render_ahead
@@ -2114,6 +2104,11 @@ impl VenturiApp {
         output: vv_render::OutputFrame,
     ) {
         self.sync_compositor_precision();
+        // The viewer stays on its last frame for the whole export.
+        if self.preview_paused_for_export && self.video_texture_id.is_some() {
+            self.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+            return;
+        }
         let unchanged = self.video_texture_id.is_some()
             && self
                 .viewer_content
@@ -2712,8 +2707,8 @@ impl VenturiApp {
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
-                    if let Some(badge) = self.viewer_badge() {
-                        paint_viewer_badge(ui.painter(), rect, badge);
+                    if self.viewer_keyframe {
+                        paint_keyframes_badge(ui.painter(), rect);
                     }
                 } else if self.last_viewer_frame_kind == Some(ViewerFrameKind::Offline) {
                     ui.painter().text(
@@ -4205,11 +4200,14 @@ fn fix_iso_key(raw_input: &mut egui::RawInput, iso_key_down: &mut bool) {
     }
 }
 
-/// In the top left corner of the frame: what is shown is not the frame at
-/// the playhead as it will be exported.
-fn paint_viewer_badge(painter: &egui::Painter, frame: egui::Rect, text: String) {
-    let galley =
-        painter.layout_no_wrap(text, egui::FontId::proportional(11.0), egui::Color32::WHITE);
+/// In the top left corner of the frame: a keyframe stands in for a media the
+/// decoder cannot keep up with.
+fn paint_keyframes_badge(painter: &egui::Painter, frame: egui::Rect) {
+    let galley = painter.layout_no_wrap(
+        t!("viewer.keyframes_badge").into_owned(),
+        egui::FontId::proportional(11.0),
+        egui::Color32::WHITE,
+    );
     let badge = egui::Rect::from_min_size(
         frame.left_top() + egui::vec2(8.0, 8.0),
         galley.size() + egui::vec2(10.0, 4.0),
@@ -5004,8 +5002,8 @@ impl VenturiApp {
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-                        if let Some(badge) = self.viewer_badge() {
-                            paint_viewer_badge(ui.painter(), rect.intersect(area), badge);
+                        if self.viewer_keyframe {
+                            paint_keyframes_badge(ui.painter(), rect.intersect(area));
                         }
                         self.viewer_geometry = Some((area, tex_size));
                         let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
