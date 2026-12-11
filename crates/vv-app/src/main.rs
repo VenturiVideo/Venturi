@@ -1916,9 +1916,11 @@ impl VenturiApp {
     }
 
     /// Whether the auto balance can measure `targets`: a single clip, under
-    /// the playhead, since it is composed there.
+    /// the playhead, since it is composed there. Not during an export: its
+    /// render would land in the texture the frozen viewer is showing.
     fn can_auto_balance(&self, targets: &[PanelTarget]) -> bool {
-        matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
+        !self.preview_paused_for_export
+            && matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
     }
 
     /// The isolation composing `target` by itself, if the playhead is on it.
