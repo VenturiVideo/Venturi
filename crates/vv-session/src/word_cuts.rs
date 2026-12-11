@@ -47,9 +47,6 @@ const STRAY_MAX_SECS: f64 = 0.25;
 /// And when this much quiet surrounds it: a word's tail, or a consonant
 /// after a stop closure, is closer to its word.
 const STRAY_GAP_SECS: f64 = 0.2;
-/// And when it stays this far under the clip's speech level: one as loud as
-/// speech may be a syllable the transcript missed.
-const STRAY_UNDER_SPEECH_DB: f32 = 3.0;
 /// A removed item's cut edge moves to quiet audio within this many seconds:
 /// about the error of the transcript's word bounds.
 const QUIET_EDGE_SECS: f64 = 0.25;
@@ -469,8 +466,7 @@ impl AudioMap {
                     .speech_probs
                     .get(window..(window + lag + 1).min(clip.speech_probs.len()))
                     .unwrap_or(&[]);
-                let level = smoothed_level(clip.levels_db, window);
-                let quiet = (level <= threshold
+                let quiet = (smoothed_level(clip.levels_db, window) <= threshold
                     && (probs.is_empty()
                         || probs.iter().any(|&prob| prob < QUIET_MAX_SPEECH_PROB)))
                     || breaths.iter().any(|breath| breath.contains(&window));
@@ -480,12 +476,11 @@ impl AudioMap {
                     to,
                     quiet,
                     prob,
-                    level,
                 });
             }
             // After the breaths: a stray is judged by the quiet around it as
             // the pause trim will see it, breaths included.
-            absorb_strays(&mut played, items, speech_level);
+            absorb_strays(&mut played, items);
             for Played {
                 from, to, quiet, ..
             } in played
@@ -548,15 +543,14 @@ struct Played {
     to: f64,
     quiet: bool,
     prob: f32,
-    level: f32,
 }
 
 /// Marks quiet the stray sounds among a clip's `played` windows: short,
-/// with quiet on both sides, under no item, softer than speech and not
-/// speech to the VAD. A click alone in a pause would otherwise split it in
-/// two pauses, each keeping its quiet next to the click: a clip of nothing
-/// between two cuts.
-fn absorb_strays(played: &mut [Played], items: &[TimelineWord], speech_level: f32) {
+/// with quiet on both sides, under no item and not speech to the VAD, however
+/// loud: key presses and clicks are as loud as speech. One alone in a pause
+/// would otherwise split it in two pauses, each keeping its quiet next to
+/// the click: a clip of nothing between two cuts.
+fn absorb_strays(played: &mut [Played], items: &[TimelineWord]) {
     let gap = (STRAY_GAP_SECS / WINDOW_SECS).ceil() as usize;
     let longest = (STRAY_MAX_SECS / WINDOW_SECS).floor() as usize;
     let mut at = 0;
@@ -574,9 +568,7 @@ fn absorb_strays(played: &mut [Played], items: &[TimelineWord], speech_level: f3
         let stray = end - at <= longest
             && quiet_before >= gap
             && quiet_after >= gap
-            && played[at..end]
-                .iter()
-                .all(|w| w.prob < SPEECH_PROB && w.level <= speech_level - STRAY_UNDER_SPEECH_DB)
+            && played[at..end].iter().all(|w| w.prob < SPEECH_PROB)
             && !items.iter().any(|item| item.start < to && from < item.end);
         if stray {
             for window in &mut played[at..end] {

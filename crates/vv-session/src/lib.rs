@@ -11,6 +11,7 @@ pub mod import_worker;
 mod jobs;
 mod media_tree;
 pub mod relink_job;
+pub mod repeats;
 mod session;
 pub mod silence;
 pub mod transcript;

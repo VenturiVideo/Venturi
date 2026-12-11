@@ -1238,17 +1238,20 @@ fn a_pause_past_the_end_of_a_streams_audio_is_one_pause() {
 #[test]
 fn a_click_alone_in_a_pause_does_not_split_it() {
     let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
-    let (levels_db, speech_probs) = audio(
-        4.0,
-        &[
-            (0.0, 1.0, -20.0, 0.9),
-            (1.984, 2.048, -30.0, 0.02),
-            (3.0, 4.0, -20.0, 0.9),
-        ],
-    );
-    let clips = [whole_clip(100, &levels_db, &speech_probs)];
-    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
-    assert_eq!(plan.cuts, [(29, 71)]);
+    // A key press is as loud as speech.
+    for level in [-30.0, -19.0] {
+        let (levels_db, speech_probs) = audio(
+            4.0,
+            &[
+                (0.0, 1.0, -20.0, 0.9),
+                (1.984, 2.048, level, 0.02),
+                (3.0, 4.0, -20.0, 0.9),
+            ],
+        );
+        let clips = [whole_clip(100, &levels_db, &speech_probs)];
+        let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+        assert_eq!(plan.cuts, [(29, 71)], "at {level} dB");
+    }
 }
 
 /// The same sound is kept when an item lies on it, when the VAD hears
@@ -1285,18 +1288,6 @@ fn a_sound_in_a_pause_that_may_be_speech_is_kept() {
     let clips = [whole_clip(100, &levels_db, &speech_probs)];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     assert_untouched(&plan, 49.6, 51.2, "the sound the VAD hears");
-
-    let (levels_db, speech_probs) = audio(
-        4.0,
-        &[
-            (0.0, 1.0, -20.0, 0.9),
-            (1.984, 2.048, -19.0, 0.02),
-            (3.0, 4.0, -20.0, 0.9),
-        ],
-    );
-    let clips = [whole_clip(100, &levels_db, &speech_probs)];
-    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
-    assert_untouched(&plan, 49.6, 51.2, "the sound as loud as speech");
 
     let (levels_db, speech_probs) = audio(
         4.0,
