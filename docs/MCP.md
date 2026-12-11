@@ -230,9 +230,14 @@ To clean a recording (pauses, retakes, false starts):
    - **False starts**: words said, broken off and said AGAIN right after, with
      the same words or nearly ("let's open the let's open the file", "this
      command is this command lets us", "then then we go"): drop the broken
-     attempt, keep the restart. It is a false start only when the repetition
-     follows: a sentence said in pieces, with pauses between them and nothing
-     repeated, stays whole (`cut_words` shortens its pauses).
+     attempt, keep the restart. Also a false start: a few words broken off,
+     often on a cut-off or mangled word, and the sentence resumed with OTHER
+     words in their place ("we save it in the fol in a separate directory":
+     drop "in the fol"); the test is that the sentence reads whole without
+     the broken piece and the piece completes nothing. Otherwise it is a
+     false start only when the repetition follows: a sentence said in pieces,
+     with pauses between them and nothing repeated or replaced, stays whole
+     (`cut_words` shortens its pauses).
    - **Restatements**: the same idea said two or more times in a row, even in
      other words: keep ONE, the most complete and fluent (not necessarily the
      last), and drop the others whole, never halfway.
