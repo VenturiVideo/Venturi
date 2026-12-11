@@ -766,9 +766,17 @@ fn trim_pauses(
                 .filter(|item| !hides(moved_cut, item, audio))
                 .map(|item| (item.start, item.end))
                 .collect();
-            let trades = kept
-                .iter()
-                .any(|item| !hides(default, item, audio) && hides(moved_cut, item, audio));
+            // Against the cuts already placed too: two moves, each fine alone,
+            // could together hide a word.
+            let with = |cut: Span| {
+                let mut cuts: Vec<Span> = trimmed.cuts.iter().map(|placed| placed.cut).collect();
+                cuts.push(cut);
+                cuts
+            };
+            let (with_default, with_moved) = (with(default), with(moved_cut));
+            let trades = kept.iter().any(|item| {
+                !hidden_by(&with_default, item, audio) && hidden_by(&with_moved, item, audio)
+            });
             if !shown.is_empty() && !trades {
                 cut = PauseCut {
                     cut: moved_cut,
@@ -791,6 +799,31 @@ fn hides(cut: (f64, f64), item: &TimelineWord, audio: &AudioMap) -> bool {
     (start..end).contains(&middle(item))
         && start.min(item.end) - item.start < need
         && item.end - end.max(item.start) < need
+}
+
+/// `hides` for several cuts: every piece of `item` they leave plays too
+/// little of it.
+fn hidden_by(cuts: &[Span], item: &TimelineWord, audio: &AudioMap) -> bool {
+    let need = audio.min_played(middle(item)) - 1e-6;
+    let mut rounded: Vec<Span> = cuts
+        .iter()
+        .map(|&(start, end)| (start.round(), end.round()))
+        .collect();
+    rounded.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !rounded
+        .iter()
+        .any(|&(start, end)| (start..end).contains(&middle(item)))
+    {
+        return false;
+    }
+    let mut at = item.start;
+    for (start, end) in rounded {
+        if start.min(item.end) - at >= need {
+            return false;
+        }
+        at = at.max(end);
+    }
+    item.end - at < need
 }
 
 /// The quiet to keep at each end of `run` so `track_words` still lists the

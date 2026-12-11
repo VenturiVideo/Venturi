@@ -1157,3 +1157,37 @@ fn a_sound_in_a_pause_that_may_be_speech_is_kept() {
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     assert_untouched(&plan, 27.2, 30.4, "the tail after a stop closure");
 }
+
+/// Two listing moves, each fine alone, must not together hide a word both
+/// default cuts list ("due"); the first move still lists "e". "o" is
+/// hidden by its default cut already.
+#[test]
+fn two_listing_moves_never_hide_a_listed_word_together() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(15.5, 16.5, "e"),
+        item(31.0, 41.0, "due"),
+        item(62.5, 63.5, "o"),
+        item(70.4, 100.0, "tre"),
+    ];
+    let mut levels_db = levels(125, 13..48, -60.0);
+    for level in &mut levels_db[50..88] {
+        *level = -60.0;
+    }
+    let clips = [ClipAudio {
+        span: (0, 100),
+        media_at_start: 0.0,
+        frames_per_media_sec: FPS,
+        levels_db: &levels_db,
+        speech_probs: &[],
+    }];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    for word in [&items[0], &items[1], &items[2], &items[4]] {
+        assert!(
+            listed(&plan, word, 100),
+            "{} hidden: {:?}",
+            word.text,
+            plan.cuts
+        );
+    }
+}
