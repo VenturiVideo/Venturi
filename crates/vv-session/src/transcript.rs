@@ -13,11 +13,8 @@ use vv_core::{
 };
 use vv_transcribe::SAMPLE_RATE;
 pub use vv_transcribe::{LANGUAGES, Language, NOTICE, Word, language};
-use vv_vad::WINDOW_SECS as VAD_WINDOW_SECS;
 
-use crate::silence::{
-    MIN_UNHEARD_SECS, SilenceParams, SpeechAnalysis, WORD_MARGIN_SECS, speech_runs,
-};
+use crate::silence::{SilenceParams, SpeechAnalysis, quiet_level, speech_runs, uncovered_speech};
 
 /// Audio transcribed beyond each side of a range, so the words at its
 /// edges are heard whole; only the words inside are kept.
@@ -731,8 +728,9 @@ struct PreviousClip<'a> {
 /// The words `track` plays, in timeline order, from the transcripts
 /// `words_of` has: a word the clips of a plain split both play is listed
 /// once, spanning both. `speech_of` gives each stream's speech analysis, if
-/// any: the speech of a clip that no word of that clip covers, at least
-/// `MIN_UNHEARD_SECS` long, is marked "[?]". The check is per clip, so a
+/// any: the speech of a clip that no word of that clip covers is marked
+/// "[?]", or widens the word it is part of (see `uncovered_speech`). The
+/// check is per clip, so a
 /// word covers speech only inside the clips that list it and its widening
 /// never crosses a clip edge: a cut right after a word's end cannot hide
 /// the speech it left.
@@ -751,7 +749,7 @@ pub fn track_words<'a>(
     let mut unheard: Vec<TimelineWord> = Vec::new();
     // Each stream's speech runs, found once: the clips of a plain split
     // share one stream and would run the detection again per clip.
-    let mut runs: HashMap<StreamKey, Vec<(usize, usize)>> = HashMap::new();
+    let mut runs: HashMap<StreamKey, (Vec<(usize, usize)>, f32)> = HashMap::new();
     // A plain split lists the word across its edge twice: the second
     // listing extends the first instead of repeating it.
     let mut last: Option<PreviousClip> = None;
@@ -805,10 +803,28 @@ pub fn track_words<'a>(
             && !clip.disabled
             && let Some(analysis) = speech_of(key)
         {
-            let runs = runs
-                .entry(key)
-                .or_insert_with(|| speech_runs(&analysis, SilenceParams::default().threshold));
-            unheard.extend(unheard_words(clip, fps, runs, &listed));
+            let runs = runs.entry(key).or_insert_with(|| {
+                (
+                    speech_runs(&analysis, SilenceParams::default().threshold),
+                    quiet_level(&analysis.levels_db),
+                )
+            });
+            for (start, end, owner) in unheard_words(clip, fps, runs, &analysis.levels_db, &listed)
+            {
+                match owner.and_then(|index| slots.get(index)) {
+                    Some(&(_, slot)) => {
+                        placed[slot].start = placed[slot].start.min(start);
+                        placed[slot].end = placed[slot].end.max(end);
+                    }
+                    None => unheard.push(TimelineWord {
+                        start,
+                        end,
+                        text: "[?]".into(),
+                        confidence: 0.0,
+                        clip: clip.id,
+                    }),
+                }
+            }
         }
         last = Some(PreviousClip { clip, key, slots });
     }
@@ -819,57 +835,31 @@ pub fn track_words<'a>(
     placed
 }
 
-/// The "[?]" words for the speech `clip` plays that no word of `listed`
-/// covers, in timeline frames. `runs` are the stream's speech runs, as
-/// `speech_runs` finds them.
+/// The speech `clip` plays that no word of `listed` covers, in timeline
+/// frames, each with the index in `listed` of the word it is part of, if
+/// any. `runs` and `quiet_level` are the stream's.
 fn unheard_words(
     clip: &Clip,
     timeline_fps: f64,
-    runs: &[(usize, usize)],
+    (runs, quiet_level): &(Vec<(usize, usize)>, f32),
+    levels_db: &[f32],
     listed: &[&Word],
-) -> Vec<TimelineWord> {
-    let (media_from, media_to) = (
+) -> Vec<(f64, f64, Option<usize>)> {
+    let bounds = (
         clip.media_secs_at(clip.timeline_start, timeline_fps),
         clip.media_secs_at(clip.timeline_end(), timeline_fps),
     );
     let frames_per_media_sec = timeline_fps / clip.speed().as_f64();
     let origin = (clip.timeline_start - clip.source_offset) as f64;
-    let mut stretches: Vec<(f64, f64)> = Vec::new();
-    for &(first, last) in runs {
-        let (run_start, run_end) = (
-            (first as f64 * VAD_WINDOW_SECS).max(media_from),
-            (last as f64 * VAD_WINDOW_SECS).min(media_to),
-        );
-        if run_end <= run_start {
-            continue;
-        }
-        let mut covered = run_start;
-        for word in listed {
-            let (from, to) = (
-                (word.start - WORD_MARGIN_SECS).max(media_from),
-                (word.end + WORD_MARGIN_SECS).min(media_to),
-            );
-            if to <= covered || from >= run_end {
-                continue;
-            }
-            if from > covered {
-                stretches.push((covered, from));
-            }
-            covered = covered.max(to);
-        }
-        if covered < run_end {
-            stretches.push((covered, run_end));
-        }
-    }
-    stretches
+    let spans: Vec<(f64, f64)> = listed.iter().map(|w| (w.start, w.end)).collect();
+    uncovered_speech(runs, bounds, &spans, levels_db, *quiet_level)
         .into_iter()
-        .filter(|&(start, end)| end - start >= MIN_UNHEARD_SECS)
-        .map(|(start, end)| TimelineWord {
-            start: origin + start * frames_per_media_sec,
-            end: origin + end * frames_per_media_sec,
-            text: "[?]".into(),
-            confidence: 0.0,
-            clip: clip.id,
+        .map(|stretch| {
+            (
+                origin + stretch.start * frames_per_media_sec,
+                origin + stretch.end * frames_per_media_sec,
+                stretch.owner,
+            )
         })
         .collect()
 }

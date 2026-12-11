@@ -360,44 +360,134 @@ pub const MIN_UNHEARD_SECS: f64 = 0.25;
 /// Word bounds are that loose: a word is marked late at its start and early
 /// at its end.
 pub(crate) const WORD_MARGIN_SECS: f64 = 0.1;
+/// Uncovered speech this long or longer is never part of a word: on the
+/// reference recording a word's missed end lasted 0.30–0.32 s, a stumble
+/// next to a word 0.62 s or more.
+const MAX_WORD_PART_SECS: f64 = 0.45;
+/// The noise floor is this percentile of a stream's levels.
+const NOISE_FLOOR_PERCENTILE: f64 = 0.1;
+/// Up to this much over the noise floor a window is quiet.
+const QUIET_MARGIN_DB: f32 = 8.0;
 
 /// `words`, plus a pseudo-word (text `[?]`, confidence 0) over each stretch
 /// of at least `MIN_UNHEARD_SECS` of speech — found at the default threshold,
 /// as `find_silences` — that no word covers within `WORD_MARGIN_SECS` of its
 /// bounds: speech the engine did not transcribe, often a mumble or a false
-/// start. One pseudo-word per uncovered stretch. Sorted by start.
+/// start. One pseudo-word per uncovered stretch, unless it is part of the
+/// word next to it, which then spans it (see `uncovered_speech`). Sorted by
+/// start.
 pub fn with_unheard_words(words: &[Word], analysis: &SpeechAnalysis) -> Vec<Word> {
-    let mut unheard = Vec::new();
-    for (first, last) in speech_runs(analysis, SilenceParams::default().threshold) {
-        let (run_start, run_end) = (first as f64 * WINDOW_SECS, last as f64 * WINDOW_SECS);
+    let runs = speech_runs(analysis, SilenceParams::default().threshold);
+    let spans: Vec<(f64, f64)> = words.iter().map(|w| (w.start, w.end)).collect();
+    let mut out = words.to_vec();
+    for stretch in uncovered_speech(
+        &runs,
+        (f64::NEG_INFINITY, f64::INFINITY),
+        &spans,
+        &analysis.levels_db,
+        quiet_level(&analysis.levels_db),
+    ) {
+        match stretch.owner {
+            Some(index) => {
+                out[index].start = out[index].start.min(stretch.start);
+                out[index].end = out[index].end.max(stretch.end);
+            }
+            None => out.push(Word {
+                start: stretch.start,
+                end: stretch.end,
+                text: "[?]".into(),
+                confidence: 0.0,
+            }),
+        }
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// A stretch of speech no word covers, in media seconds; `owner` is the
+/// index of the word it is part of, if any.
+pub(crate) struct Uncovered {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    pub(crate) owner: Option<usize>,
+}
+
+/// The stretches of at least `MIN_UNHEARD_SECS` of the speech `runs` within
+/// `bounds` (media seconds) that no word of `words` (spans sorted by start)
+/// covers within `WORD_MARGIN_SECS`. A short one sounding on from an
+/// adjacent word, with no window at or under `quiet_level` between them, is
+/// that word's: Parakeet's bounds can miss a word's end ("yes" as "Yeah"
+/// plus an uncovered "-ss").
+pub(crate) fn uncovered_speech(
+    runs: &[(usize, usize)],
+    bounds: (f64, f64),
+    words: &[(f64, f64)],
+    levels_db: &[f32],
+    quiet_level: f32,
+) -> Vec<Uncovered> {
+    // `(start, end, word before, word after)`.
+    let mut stretches: Vec<(f64, f64, Option<usize>, Option<usize>)> = Vec::new();
+    for &(first, last) in runs {
+        let (run_start, run_end) = (
+            (first as f64 * WINDOW_SECS).max(bounds.0),
+            (last as f64 * WINDOW_SECS).min(bounds.1),
+        );
+        if run_end <= run_start {
+            continue;
+        }
         let mut covered = run_start;
-        for word in words {
-            let (from, to) = (word.start - WORD_MARGIN_SECS, word.end + WORD_MARGIN_SECS);
+        let mut before = None;
+        for (index, &(start, end)) in words.iter().enumerate() {
+            let (from, to) = (
+                (start - WORD_MARGIN_SECS).max(bounds.0),
+                (end + WORD_MARGIN_SECS).min(bounds.1),
+            );
             if to <= covered || from >= run_end {
                 continue;
             }
             if from > covered {
-                unheard.push((covered, from));
+                stretches.push((covered, from, before, Some(index)));
             }
-            covered = covered.max(to);
+            covered = to;
+            before = Some(index);
         }
         if covered < run_end {
-            unheard.push((covered, run_end));
+            stretches.push((covered, run_end, before, None));
         }
     }
-    let mut out: Vec<Word> = unheard
+    let sounds_on = |from: f64, to: f64| {
+        let windows =
+            (from / WINDOW_SECS).floor().max(0.0) as usize..(to / WINDOW_SECS).ceil() as usize;
+        windows
+            .clone()
+            .all(|w| levels_db.get(w).is_some_and(|&db| db > quiet_level))
+    };
+    stretches
         .into_iter()
-        .filter(|&(start, end)| end - start >= MIN_UNHEARD_SECS)
-        .map(|(start, end)| Word {
-            start,
-            end,
-            text: "[?]".into(),
-            confidence: 0.0,
+        .filter(|&(start, end, ..)| end - start >= MIN_UNHEARD_SECS)
+        .map(|(start, end, before, after)| {
+            let owner = (end - start <= MAX_WORD_PART_SECS)
+                .then(|| {
+                    before
+                        .filter(|&b| sounds_on(words[b].1, start))
+                        .or(after.filter(|&a| sounds_on(end, words[a].0)))
+                })
+                .flatten();
+            Uncovered { start, end, owner }
         })
-        .chain(words.iter().cloned())
-        .collect();
-    out.sort_by(|a, b| a.start.total_cmp(&b.start));
-    out
+        .collect()
+}
+
+/// The level at or under which a window of a stream with `levels_db` is
+/// quiet: its noise floor plus a margin, as `word_cuts` finds pauses.
+pub(crate) fn quiet_level(levels_db: &[f32]) -> f32 {
+    let mut sorted = levels_db.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let floor = sorted
+        .get((sorted.len() as f64 * NOISE_FLOOR_PERCENTILE) as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    floor + QUIET_MARGIN_DB
 }
 
 /// The timeline frames of `clip` that play `spans`, rounded inwards: a

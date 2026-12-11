@@ -587,6 +587,25 @@ fn track_words_marks_nothing_when_a_word_of_the_clip_covers_it() {
     assert_eq!(texts, ["uno", "dopo"], "{placed:?}");
 }
 
+/// The missed end of a word widens it, up to its clip's edge: past it the
+/// next clip lists no word, so its part stays "[?]".
+#[test]
+fn track_words_widens_a_word_over_its_missed_end() {
+    let (project, timeline) = clips_after_a_cut();
+    let words = [word(0.2, 1.5, "uno")];
+    let speech = speech_past_a_word_end();
+    let placed = track_words(
+        &project,
+        timeline,
+        0,
+        |key| (key == (8, 0)).then_some(&words[..]),
+        |key| (key == (8, 0)).then_some(Arc::new(speech.clone())),
+    );
+    let texts: Vec<_> = placed.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(texts, ["uno", "[?]"], "{placed:?}");
+    assert!((placed[0].end - 50.0).abs() < 1e-9, "{}", placed[0].end);
+}
+
 /// The whole session path on a real clip, through the engine the build
 /// picks (Parakeet on the GPU with the feature), twice in one process:
 /// the second call loads the model again.
