@@ -441,10 +441,15 @@ impl RenderAhead {
         self.shared.caches.any_keyframes_only()
     }
 
-    /// `false` while work remains for the current window: the UI keeps
-    /// asking for repaints to advance the "buffered" strip.
+    /// `false` while work remains for the current window.
     pub fn is_caught_up(&self) -> bool {
         self.shared.caught_up.load(Ordering::Relaxed)
+    }
+
+    /// Frames are on their way: the UI keeps asking for repaints to advance
+    /// the "buffered" strip. Not while paused, whatever is missing.
+    pub fn is_filling(&self) -> bool {
+        !self.is_caught_up() && !self.shared.target.paused()
     }
 
     /// Stretches of a media whose frames keyframes stand in for, in source
@@ -692,8 +697,6 @@ fn worker_loop(
         }
         if shared.target.paused() {
             retry_immediately = false;
-            // Nothing more is coming: the UI must not keep repainting for it.
-            shared.caught_up.store(true, Ordering::Relaxed);
             continue;
         }
 

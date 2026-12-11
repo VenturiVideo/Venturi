@@ -841,10 +841,13 @@ fn a_paused_render_ahead_decodes_nothing_until_resumed() {
         DEFAULT_BEHIND_SECS,
     );
     render_ahead.set_paused(true);
+    // Whatever the worker decoded before it saw the pause goes with the
+    // caches the new size empties.
+    render_ahead.set_preview_divisor(2);
     render_ahead.set_target(10);
     std::thread::sleep(Duration::from_millis(300));
     assert!(render_ahead.cached_ranges_for(media).is_empty());
-    assert!(render_ahead.is_caught_up());
+    assert!(!render_ahead.is_filling());
 
     render_ahead.set_paused(false);
     let start = std::time::Instant::now();

@@ -811,6 +811,7 @@ impl VenturiApp {
             behind_secs,
         );
         render_ahead.set_preview_divisor(self.settings.preview_resolution.divisor());
+        render_ahead.set_paused(self.preview_paused_for_export);
         (render_ahead, preview_media)
     }
 
@@ -1603,6 +1604,7 @@ impl VenturiApp {
                 self.zero_copy.clone(),
             ));
             self.apply_preview_resolution();
+            self.pause_preview_while_exporting();
             self.render_ahead_generation = self.session.history.generation();
         }
     }
@@ -1717,6 +1719,9 @@ impl VenturiApp {
         self.preview_paused_for_export = self.session.is_exporting();
         for render_ahead in self.render_aheads() {
             render_ahead.set_paused(self.preview_paused_for_export);
+        }
+        if let Some(slip) = &self.slip_viewer {
+            slip.set_paused(self.preview_paused_for_export);
         }
     }
 
@@ -4633,11 +4638,7 @@ impl VenturiApp {
                     let proxy_ranges = self.proxy_timeline_ranges();
                     // The buffer advances on another thread: without a repaint the
                     // "buffered" strip would not update.
-                    if self
-                        .render_ahead
-                        .as_ref()
-                        .is_some_and(|r| !r.is_caught_up())
-                    {
+                    if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
                         ui.ctx().request_repaint();
                     }
                     // Audio peaks already in memory (loaded from the cache file
@@ -4725,11 +4726,7 @@ impl VenturiApp {
         self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self
-            .render_ahead
-            .as_ref()
-            .is_some_and(|r| !r.is_caught_up())
-        {
+        if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();
