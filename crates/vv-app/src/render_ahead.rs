@@ -1675,9 +1675,9 @@ impl DecodeSizes {
 }
 
 /// The largest size each video of `timeline_id` shows at: fitted into the
-/// timeline, times the largest zoom of its clips and `viewer_scale` (at
-/// least 1), in steps of √2 so that small changes keep the cache, never
-/// above its own size. Inside a compound clip, at the resolution of its
+/// timeline, times the largest zoom of its clips (and of adjustments above
+/// them) and `viewer_scale` (at least 1), in steps of √2 so that small
+/// changes keep the cache, never above its own size. Inside a compound clip, at the resolution of its
 /// timeline: that is what it is composed at.
 pub fn shown_sizes(
     project: &Project,
@@ -1715,7 +1715,11 @@ fn shown_sizes_within(
         timeline.resolution.0.max(1) as f64,
         timeline.resolution.1.max(1) as f64,
     );
-    for (_, clip) in timeline.visible_video_clips() {
+    let adjustments: Vec<(usize, &vv_core::Clip)> = timeline
+        .visible_video_clips()
+        .filter(|(_, c)| matches!(c.source, ClipSource::Adjustment))
+        .collect();
+    for (track_index, clip) in timeline.visible_video_clips() {
         let ClipSource::Media(media_id) = clip.source else {
             continue;
         };
@@ -1733,7 +1737,20 @@ fn shown_sizes_within(
         }
         let (sw, sh) = (item.meta.width.max(1), item.meta.height.max(1));
         let fit = (tw / sw as f64).min(th / sh as f64);
-        let factor = fit * max_zoom(&clip.effects.transform) * scale;
+        // Adjustments above zoom into the composite: per track the largest
+        // over the clip's span, nested ones multiply.
+        let mut above: HashMap<usize, f64> = HashMap::new();
+        for (adj_track, adj) in &adjustments {
+            if *adj_track > track_index
+                && adj.timeline_start < clip.timeline_end()
+                && clip.timeline_start < adj.timeline_end()
+            {
+                let zoom = above.entry(*adj_track).or_insert(f64::MIN_POSITIVE);
+                *zoom = zoom.max(max_zoom(&adj.effects.transform));
+            }
+        }
+        let adjustment_zoom: f64 = above.values().product();
+        let factor = fit * max_zoom(&clip.effects.transform) * adjustment_zoom * scale;
         let stepped = 2f64.powf((factor.log2() * 2.0).ceil() / 2.0);
         let size = if stepped >= 1.0 {
             (sw, sh)
