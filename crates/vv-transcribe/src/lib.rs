@@ -3,6 +3,7 @@
 //! cut-off words included, and places each word within a frame (20 ms). Run
 //! by tract, like the VAD.
 
+pub mod align;
 mod chunks;
 mod ctc;
 pub mod download;

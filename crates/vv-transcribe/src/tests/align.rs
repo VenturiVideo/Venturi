@@ -1,0 +1,78 @@
+use super::*;
+use crate::languages::language;
+
+/// One frame per character: `_` blank, `|` delimiter.
+fn frames(text: &str, vocab: &Vocab) -> Vec<Frame> {
+    text.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let id = match c {
+                '_' => vocab.blank,
+                c => vocab.tokens.iter().position(|t| t.chars().eq([c])).unwrap(),
+            };
+            let mut logits = vec![0.0; vocab.tokens.len()];
+            logits[id] = 10.0;
+            frame(i as f64 * SECS_PER_FRAME, &logits, vocab)
+        })
+        .collect()
+}
+
+fn word(start: f64, end: f64, text: &str) -> Word {
+    Word {
+        start,
+        end,
+        text: text.into(),
+        confidence: 1.0,
+    }
+}
+
+/// `[first, last]` frames of each word.
+fn spans(audio: &str, words: &[Word]) -> Vec<(usize, usize)> {
+    let vocab = language("it").unwrap().vocab().unwrap();
+    place(&frames(audio, &vocab), words, &vocab)
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let at = |secs: f64| (secs / SECS_PER_FRAME).round() as usize;
+            (at(p.start), at(p.end) - 1)
+        })
+        .collect()
+}
+
+#[test]
+fn a_word_placed_in_the_silence_moves_to_its_sound() {
+    let words = [word(0.0, 0.1, "Ora,"), word(0.1, 0.2, "per")];
+    assert_eq!(spans("__________o_ra|pe_r__", &words), [(10, 13), (15, 18)]);
+}
+
+#[test]
+fn of_two_takes_each_word_gets_its_own() {
+    let words = [word(0.0, 0.1, "per"), word(0.3, 0.4, "per")];
+    assert_eq!(spans("per__|_____per", &words), [(0, 2), (11, 13)]);
+}
+
+#[test]
+fn a_doubled_letter_needs_its_blank() {
+    let words = [word(0.0, 0.2, "bello")];
+    assert_eq!(spans("_bel_lo__", &words), [(1, 6)]);
+}
+
+#[test]
+fn a_number_takes_the_sound_between_its_neighbours() {
+    let words = [
+        word(0.0, 0.1, "la"),
+        word(0.1, 0.2, "2048"),
+        word(0.2, 0.3, "e"),
+    ];
+    assert_eq!(
+        spans("la|_duemila_|_e", &words),
+        [(0, 1), (4, 10), (14, 14)]
+    );
+}
+
+#[test]
+fn a_word_out_of_reach_of_the_audio_is_an_error() {
+    let vocab = language("it").unwrap().vocab().unwrap();
+    let words = [word(9.0, 9.1, "la")];
+    assert!(place(&frames("la___", &vocab), &words, &vocab).is_err());
+}
