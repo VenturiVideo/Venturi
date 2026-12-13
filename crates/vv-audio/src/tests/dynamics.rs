@@ -99,3 +99,51 @@ fn the_drawn_response_is_flat_at_unity_and_follows_each_band() {
     assert!(response.gain_db(mid_down, 30.0).abs() < 0.5);
     assert!(response.gain_db(mid_down, 15_000.0).abs() < 0.5);
 }
+
+#[test]
+fn the_overall_threshold_moves_every_band_and_the_output_scales_the_sum() {
+    let input = || sine(700.0, 0.5, 0.5);
+    let mut lowered = MultibandCompressor::DEFAULT;
+    for band in &mut lowered.bands {
+        band.threshold_db -= 12.0;
+    }
+    let offset = MultibandCompressor {
+        threshold_offset_db: -12.0,
+        ..MultibandCompressor::DEFAULT
+    };
+    assert_eq!(
+        settled_peak(&run(&offset, input())),
+        settled_peak(&run(&lowered, input()))
+    );
+
+    let louder = MultibandCompressor {
+        output_db: 20.0 * 2f32.log10(),
+        ..off()
+    };
+    let peak = settled_peak(&run(&louder, input()));
+    assert!((peak - 1.0).abs() < 0.02, "{peak}");
+}
+
+#[test]
+fn the_global_threshold_moves_every_band_and_the_output_scales_the_sum() {
+    let input = || sine(700.0, 0.5, 0.5);
+    let mut lowered = MultibandCompressor::DEFAULT;
+    for band in &mut lowered.bands {
+        band.threshold_db -= 12.0;
+    }
+    let offset = MultibandCompressor {
+        threshold_offset_db: -12.0,
+        ..MultibandCompressor::DEFAULT
+    };
+    assert_eq!(
+        settled_peak(&run(&offset, input())),
+        settled_peak(&run(&lowered, input()))
+    );
+
+    let louder = MultibandCompressor {
+        output_db: 20.0 * 2f32.log10(),
+        ..off()
+    };
+    let peak = settled_peak(&run(&louder, input()));
+    assert!((peak - 1.0).abs() < 0.02, "{peak}");
+}

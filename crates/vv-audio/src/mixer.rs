@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vv_core::{
     AudioEffectKind, ChannelStrip, ClipId, ClipSource, EffectId, Equalizer, FrameIdx, Keyframed,
-    MediaId, MixerChannel, MultibandCompressor, NormalizeMode, Project, SetLevel, Timeline,
-    TimelineId, Vst3Effect,
+    Limiter, MediaId, MixerChannel, MultibandCompressor, NormalizeMode, Project, SetLevel,
+    Timeline, TimelineId, Vst3Effect,
 };
 
 use crate::blocks::{Run, SampleBlocks};
@@ -24,6 +24,7 @@ use crate::levels::{
     hash_channel, hash_inserts, input_clips, inputs_have_state, level_segments, stable_hash,
     timeline_key,
 };
+use crate::limiter::LimiterProcessor;
 use crate::spectrum::SpectrumTap;
 use crate::stretched::{StretchInput, StretchRequest};
 
@@ -268,6 +269,7 @@ pub enum Insert {
     /// of the track, held until the next one (the first also before it).
     ClipGains(Vec<(u64, f32)>),
     Compressor(MultibandCompressor),
+    Limiter(Limiter),
     Mono,
     Eq(Equalizer),
     Plugin(PluginInsert),
@@ -325,6 +327,9 @@ pub struct MixSnapshot {
     pub channels: u16,
     /// Sorted by track.
     pub clips: Vec<MixClip>,
+    /// Where a pitch-corrected clip is left out while its stretch is still
+    /// coming: silent, and not in `clips` for `is_ready` to see.
+    pending: Vec<std::ops::Range<u64>>,
     /// Track and range of `clips` of each track with clips.
     groups: Vec<(usize, std::ops::Range<usize>)>,
     /// Indexed by timeline track index; a clip whose track is missing plays
@@ -365,6 +370,7 @@ impl MixSnapshot {
             sample_rate,
             channels,
             clips,
+            pending: Vec::new(),
             groups,
             tracks,
             master,
@@ -528,6 +534,13 @@ impl MixSnapshot {
     /// hands in a clip still decoding as `ClipAudio::Partial`, even with no
     /// block yet, for it to be seen here.
     pub fn is_ready(&self, range: std::ops::Range<u64>) -> bool {
+        if self
+            .pending
+            .iter()
+            .any(|p| p.start < range.end && p.end > range.start)
+        {
+            return false;
+        }
         self.clips
             .iter()
             .filter(|clip| clip.start < range.end && clip.start + clip.len > range.start)
@@ -607,6 +620,11 @@ impl Insert {
                 channels,
             ))),
             Insert::Eq(params) => Some(Box::new(EqProcessor::new(params, sample_rate, channels))),
+            Insert::Limiter(params) => Some(Box::new(LimiterProcessor::new(
+                params,
+                sample_rate,
+                channels,
+            ))),
             Insert::Plugin(plugin) => plugin.handle.clone().filter(|_| plugins).map(|handle| {
                 Box::new(PluginEffect {
                     handle,
@@ -895,12 +913,18 @@ impl Frames for Rendered<'_> {
 /// same slot keeps playing with its last one. The channel, the position of
 /// the normalization in its chain and the clip of the track (0 for the
 /// whole master).
-pub type AnalysisSlot = (TimelineId, MixerChannel, usize, usize);
+pub type AnalysisSlot = (TimelineId, MixerChannel, usize, usize, NormalizeMode);
 
 pub(crate) fn hash_insert(insert: &Insert, h: &mut impl Hasher) {
     match insert {
         Insert::Off => 2u8.hash(h),
         Insert::Mono => 3u8.hash(h),
+        Insert::Limiter(params) => (
+            7u8,
+            params.ceiling_db.to_bits(),
+            params.release_ms.to_bits(),
+        )
+            .hash(h),
         Insert::Gain(gain) => (0u8, gain.to_bits()).hash(h),
         Insert::ClipGains(gains) => {
             5u8.hash(h);
@@ -919,6 +943,11 @@ pub(crate) fn hash_insert(insert: &Insert, h: &mut impl Hasher) {
                     band.makeup_db,
                 ];
                 fields.map(f32::to_bits).hash(h);
+            }
+            // Left out at 0 so the keys on disk of older projects hold.
+            let overall = [params.threshold_offset_db, params.output_db];
+            if overall != [0.0; 2] {
+                overall.map(f32::to_bits).hash(h);
             }
         }
         Insert::Plugin(plugin) => (6u8, plugin.content, plugin.handle.is_some()).hash(h),
@@ -1044,6 +1073,7 @@ fn collect_clips(
     let fps = timeline.fps.as_f64().max(1e-9);
     let mut clips = Vec::new();
     let mut cyclic = false;
+    let mut pending = Vec::new();
     for (track_index, track) in timeline.audible_tracks() {
         for clip in track
             .clips
@@ -1118,6 +1148,8 @@ fn collect_clips(
                     span.step.to_bits(),
                     (sample_rate, channels),
                 ));
+                // A truncated request yields no audio past its stretched length.
+                let reach = ((frames.end - frames.start) as f64 / span.step).ceil() as u64 + 1;
                 let request = StretchRequest {
                     project,
                     input,
@@ -1129,7 +1161,11 @@ fn collect_clips(
                 };
                 match source.stretched(request) {
                     ClipAudio::Ready(stretched) => ClipInput::Blocks(stretched),
-                    ClipAudio::Pending | ClipAudio::Partial(_) | ClipAudio::Missing => continue,
+                    ClipAudio::Pending | ClipAudio::Partial(_) => {
+                        pending.push(span.start..span.start + span.len.min(reach));
+                        continue;
+                    }
+                    ClipAudio::Missing => continue,
                 }
             } else if item.compound.is_some() {
                 let Some((mix, nested_cyclic)) = nested_mix(
@@ -1194,7 +1230,8 @@ fn collect_clips(
         .iter()
         .find(|(_, t)| std::ptr::eq(*t, timeline))
         .map(|(id, _)| id);
-    let slot = |channel, insert, clip| timeline_id.map(|id| (id, channel, insert, clip));
+    let slot =
+        |channel, insert, clip, mode| timeline_id.map(|id| (id, channel, insert, clip, mode));
     let inputs = input_clips(project, timeline, sample_rate, &mut |effect| {
         source.plugin_build(effect)
     });
@@ -1209,6 +1246,12 @@ fn collect_clips(
             fps,
             sample_rate,
         ));
+    let mut inputs_by_track: Vec<Vec<&InputClip>> = vec![Vec::new(); timeline.tracks.len()];
+    for clip in &inputs {
+        if let Some(bucket) = inputs_by_track.get_mut(clip.track) {
+            bucket.push(clip);
+        }
+    }
     let measured_channel = measuring.map(|m| m.channel);
     let format = (sample_rate, channels);
     let mut tracks: Vec<Channel> = Vec::with_capacity(timeline.tracks.len());
@@ -1222,7 +1265,7 @@ fn collect_clips(
             continue;
         }
         let stop = measuring.filter(|m| m.channel == channel).map(|m| m.insert);
-        let track_inputs: Vec<&InputClip> = inputs.iter().filter(|c| c.track == index).collect();
+        let track_inputs = &inputs_by_track[index];
         let mut track_clips: Vec<(ClipId, u64)> =
             track_inputs.iter().map(|c| (c.id, c.start)).collect();
         track_clips.sort_by_key(|&(_, start)| start);
@@ -1248,7 +1291,7 @@ fn collect_clips(
                 mix_end,
             );
             source.level(LevelAnalysis {
-                slot: slot(channel, inserts.len(), clip.map_or(0, |(i, _)| i)),
+                slot: slot(channel, inserts.len(), clip.map_or(0, |(i, _)| i), mode),
                 project,
                 timeline,
                 measured: Measured {
@@ -1327,7 +1370,7 @@ fn collect_clips(
                 mix_end,
             );
             source.level(LevelAnalysis {
-                slot: slot(MixerChannel::Master, inserts.len(), 0),
+                slot: slot(MixerChannel::Master, inserts.len(), 0, mode),
                 project,
                 timeline,
                 measured: Measured {
@@ -1363,6 +1406,7 @@ fn collect_clips(
     };
     let mut snapshot = MixSnapshot::new(sample_rate, channels, clips, tracks, master);
     snapshot.keep_running(&running);
+    snapshot.pending = pending;
     (snapshot, cyclic)
 }
 
@@ -1406,10 +1450,23 @@ fn resolve_chain(
                 target_db,
                 mode,
                 set_level,
+                peak_ceiling_db,
             } => {
+                let ceiling = peak_ceiling_db.filter(|_| mode.is_loudness());
                 let mut gain = |clip: Option<(usize, ClipId)>| {
                     let reading = analyze(&inserts, clip, mode);
-                    normalize_gain(target_db, reading)
+                    let gain = normalize_gain(target_db, reading);
+                    let Some(ceiling) = ceiling else {
+                        return gain;
+                    };
+                    let reading = analyze(&inserts, clip, NormalizeMode::TruePeak);
+                    // No boost until the peak is known: never past the ceiling
+                    // meanwhile, alone or as the shared gain of a track.
+                    if matches!(reading, LevelReading::Pending(None)) {
+                        return Some(gain.unwrap_or(1.0).min(1.0));
+                    }
+                    let limit = normalize_gain(ceiling, reading);
+                    gain.map(|gain| limit.map_or(gain, |limit| gain.min(limit)))
                 };
                 // The loudest peak of the clips is the peak of the track:
                 // measured in one go.
@@ -1439,6 +1496,7 @@ fn resolve_chain(
             }
             AudioEffectKind::MultibandCompressor(params) => Insert::Compressor(params.clone()),
             AudioEffectKind::Mono => Insert::Mono,
+            &AudioEffectKind::Limiter(params) => Insert::Limiter(params),
             AudioEffectKind::Equalizer(params) => Insert::Eq(params.clone()),
             AudioEffectKind::Vst3(_) => plugins
                 .get_mut(i)
@@ -2004,7 +2062,7 @@ fn apply_inserts(
                     frame.fill(average);
                 }
             }
-            Insert::Compressor(_) | Insert::Eq(_) | Insert::Plugin(_) => {
+            Insert::Compressor(_) | Insert::Eq(_) | Insert::Limiter(_) | Insert::Plugin(_) => {
                 let Some(Some(processor)) = processors.get_mut(index) else {
                     continue;
                 };
@@ -2164,6 +2222,10 @@ fn mono_as_stereo(peak: [f32; 2], channels: usize) -> [f32; 2] {
 /// interpolation slowing down; speeding up, the average of the `step`
 /// frames skipped over, a crude low-pass against aliasing.
 fn add_resampled(buffer: &impl Frames, pos: f64, step: f64, gain: f32, out: &mut [f32]) {
+    let ch = out.len();
+    if ch == 0 {
+        return;
+    }
     let last = buffer.end().saturating_sub(1);
     let at = |frame: u64, c: usize| {
         buffer
@@ -2174,14 +2236,28 @@ fn add_resampled(buffer: &impl Frames, pos: f64, step: f64, gain: f32, out: &mut
     let i = pos as u64;
     if step < 1.0 {
         let t = (pos - i as f64) as f32;
+        let s0 = buffer.frame(i.min(last));
+        let s1 = buffer.frame((i + 1).min(last));
         for (c, o) in out.iter_mut().enumerate() {
-            *o += (at(i, c) + (at(i + 1, c) - at(i, c)) * t) * gain;
+            let v0 = s0.map_or(0.0, |s| s[c]);
+            let v1 = s1.map_or(0.0, |s| s[c]);
+            *o += (v0 + (v1 - v0) * t) * gain;
         }
     } else {
         let n = (step as usize).max(1);
-        for (c, o) in out.iter_mut().enumerate() {
-            let sum: f32 = (i..i + n as u64).map(|frame| at(frame, c)).sum();
-            *o += sum / n as f32 * gain;
+        if let Run::Samples(samples) = buffer.run(i)
+            && samples.len() / ch >= n
+        {
+            for (c, o) in out.iter_mut().enumerate() {
+                let sum: f32 = samples[c..n * ch].iter().step_by(ch).copied().sum();
+                *o += sum / n as f32 * gain;
+            }
+        } else {
+            // Keep clamping and summation order across gaps and the buffer end.
+            for (c, o) in out.iter_mut().enumerate() {
+                let sum: f32 = (i..i + n as u64).map(|frame| at(frame, c)).sum();
+                *o += sum / n as f32 * gain;
+            }
         }
     }
 }

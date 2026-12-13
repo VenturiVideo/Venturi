@@ -569,6 +569,19 @@ impl Keymap {
 
 const MAX_RECENT_PROJECTS: usize = 10;
 
+/// How the transcript shows where playback is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptProgress {
+    /// Only the word playing is underlined.
+    Word,
+    /// What was played is underlined too, fainter.
+    UnderlinePlayed,
+    /// What is still to play is dimmed.
+    #[default]
+    DimUpcoming,
+}
+
 /// State of the UI panels (size, open/closed): saved to find the interface
 /// as it was left on reopening.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -579,6 +592,9 @@ pub struct PanelLayout {
     pub keyframe_editor_open: bool,
     pub mixer_open: bool,
     pub color_window_open: bool,
+    pub transcript_font_size: f32,
+    /// `None` until the user picks one: the default may still change.
+    pub transcript_progress: Option<TranscriptProgress>,
     /// What the Color window's two scope slots show.
     pub color_scopes: [vv_render::ScopeKind; 2],
     pub left_column_width: f32,
@@ -600,6 +616,8 @@ impl Default for PanelLayout {
             keyframe_editor_open: false,
             mixer_open: false,
             color_window_open: false,
+            transcript_font_size: 15.0,
+            transcript_progress: None,
             color_scopes: [
                 vv_render::ScopeKind::Waveform,
                 vv_render::ScopeKind::Vectorscope,
@@ -653,6 +671,10 @@ pub struct Settings {
     /// Saved by the user, in the order they were first saved.
     pub compressor_presets: Vec<Preset<vv_core::MultibandCompressor>>,
     pub eq_presets: Vec<Preset<vv_core::Equalizer>>,
+    /// Whole effect chains of a mixer strip.
+    pub chain_presets: Vec<Preset<Vec<vv_core::AudioEffect>>>,
+    /// Of `chain_presets`, by name: the master chain of every new timeline.
+    pub default_master_chain: Option<String>,
     /// The last VST3 scan; `None` until one has run, `Some` empty when it
     /// found none.
     pub vst3_plugins: Option<Vec<vv_plugin::PluginInfo>>,
@@ -733,6 +755,8 @@ impl Default for Settings {
             panels: PanelLayout::default(),
             compressor_presets: Vec::new(),
             eq_presets: Vec::new(),
+            chain_presets: Vec::new(),
+            default_master_chain: None,
             vst3_plugins: None,
             vst3_blocklist: Vec::new(),
             input_device: None,
@@ -808,6 +832,10 @@ struct SettingsFile {
     #[serde(default)]
     eq_presets: Vec<serde_json::Value>,
     #[serde(default)]
+    chain_presets: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_master_chain: Option<String>,
+    #[serde(default)]
     vst3_plugins: Vec<serde_json::Value>,
     #[serde(default)]
     vst3_scanned: Option<bool>,
@@ -837,6 +865,12 @@ struct PanelLayoutFile {
     mixer_open: Option<bool>,
     #[serde(default)]
     color_window_open: Option<bool>,
+    #[serde(default)]
+    transcript_font_size: Option<f32>,
+    // Not `transcript_progress`: development builds saved the old default
+    // under that key without the user picking it.
+    #[serde(default)]
+    transcript_style: Option<TranscriptProgress>,
     #[serde(default)]
     color_scopes: Option<[vv_render::ScopeKind; 2]>,
     #[serde(default)]
@@ -1008,6 +1042,10 @@ impl Settings {
         settings.recording_dir = file.recording_dir;
         settings.compressor_presets = readable_entries(file.compressor_presets);
         settings.eq_presets = readable_entries(file.eq_presets);
+        settings.chain_presets = readable_entries(file.chain_presets);
+        settings.default_master_chain = file
+            .default_master_chain
+            .filter(|name| settings.chain_presets.iter().any(|p| &p.name == name));
         let scanned = file.vst3_scanned.unwrap_or(!file.vst3_plugins.is_empty());
         let plugins = readable_entries(file.vst3_plugins);
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
@@ -1033,6 +1071,11 @@ impl Settings {
                 .panels
                 .color_window_open
                 .unwrap_or(defaults.color_window_open),
+            transcript_font_size: file
+                .panels
+                .transcript_font_size
+                .unwrap_or(defaults.transcript_font_size),
+            transcript_progress: file.panels.transcript_style,
             color_scopes: file.panels.color_scopes.unwrap_or(defaults.color_scopes),
             left_column_width: file
                 .panels
@@ -1119,6 +1162,8 @@ impl Settings {
                 keyframe_editor_open: Some(self.panels.keyframe_editor_open),
                 mixer_open: Some(self.panels.mixer_open),
                 color_window_open: Some(self.panels.color_window_open),
+                transcript_font_size: Some(self.panels.transcript_font_size),
+                transcript_style: self.panels.transcript_progress,
                 color_scopes: Some(self.panels.color_scopes),
                 left_column_width: Some(self.panels.left_column_width),
                 media_pool_fraction: Some(self.panels.media_pool_fraction),
@@ -1129,6 +1174,8 @@ impl Settings {
             },
             compressor_presets: entry_values(&self.compressor_presets),
             eq_presets: entry_values(&self.eq_presets),
+            chain_presets: entry_values(&self.chain_presets),
+            default_master_chain: self.default_master_chain.clone(),
             vst3_plugins: entry_values(self.vst3_plugins.as_deref().unwrap_or_default()),
             vst3_scanned: Some(self.vst3_plugins.is_some()),
             vst3_blocklist: entry_values(&self.vst3_blocklist),

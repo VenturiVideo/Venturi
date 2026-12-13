@@ -26,7 +26,7 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
 /// `apply` runs as one undo step, named `label` (or after its first
 /// command). It should not fail once it started changing things; if it
 /// does, what it applied is undone.
-fn one_step(
+pub(crate) fn one_step(
     session: &mut Session,
     timeline: TimelineId,
     label: Option<CommandLabel>,
@@ -219,19 +219,13 @@ pub(crate) fn insert_clip(session: &mut Session, args: InsertClipArgs) -> ToolRe
             )),
         };
         // `insert_media` drops a video's audio without audio tracks.
-        let has_audio_track = s.project.timelines[timeline]
-            .first_unlocked_track_index(TrackKind::Audio)
-            .is_some();
-        let extra_audio = match (audio, audio_track, has_audio_track) {
-            (true, Some(index), _) => Some(index),
-            (true, None, false) => Some(edit::add_track(
-                &mut s.project,
-                &mut s.history,
-                timeline,
-                TrackKind::Audio,
-            )),
-            _ => None,
-        };
+        if audio
+            && s.project.timelines[timeline]
+                .first_track_index(TrackKind::Audio)
+                .is_none()
+        {
+            edit::add_track(&mut s.project, &mut s.history, timeline, TrackKind::Audio);
+        }
         let refs = edit::insert_media(
             &mut s.project,
             &mut s.history,
@@ -246,7 +240,7 @@ pub(crate) fn insert_clip(session: &mut Session, args: InsertClipArgs) -> ToolRe
             args.at,
             TargetTracks {
                 video: video_track,
-                extra_audio,
+                audio: audio_track,
             },
         )
         .unwrap_or_default();

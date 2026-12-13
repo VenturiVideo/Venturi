@@ -10,8 +10,11 @@ pub mod import_worker;
 mod jobs;
 mod media_tree;
 pub mod relink_job;
+pub mod repeats;
 mod session;
 pub mod silence;
+pub mod transcript;
+pub mod word_cuts;
 pub mod worker;
 
 pub use jobs::{JobId, OtioMerged, RelinkEnd, SessionEvent, Waker, file_label};

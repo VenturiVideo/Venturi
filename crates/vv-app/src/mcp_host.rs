@@ -189,7 +189,6 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
             return;
         }
         expire_screenshots(shared);
-        pending.poll();
         let events = std::mem::take(&mut shared.ui().events_for_host);
         if requests.is_empty() && held.is_empty() && pending.is_empty() && events.is_empty() {
             continue;
@@ -199,6 +198,11 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
                 return;
             };
             let session = &mut slot.session;
+            let can_edit = {
+                let ui = shared.ui();
+                !ui.mid_gesture && !ui.modal_open
+            };
+            pending.poll(session, can_edit);
             for event in &events {
                 pending.resolve(session, event);
             }

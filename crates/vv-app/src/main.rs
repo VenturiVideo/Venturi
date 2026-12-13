@@ -11,14 +11,17 @@ mod color_window;
 mod compressor_panel;
 mod eq_panel;
 mod export_dialog;
+mod eyedropper;
 mod forced_relink_dialog;
 mod grade_panel;
 mod hw_decode;
 mod i18n;
 mod keyframe_editor;
+mod langpacks;
 mod library;
 mod library_copy;
 mod library_ui;
+mod limiter_panel;
 mod mask_overlay;
 mod mask_panel;
 mod mcp_host;
@@ -46,6 +49,7 @@ mod theme;
 mod thumbnail_worker;
 mod timeline_audio;
 mod timeline_ui;
+mod transcript_panel;
 mod transport;
 mod ui_scale;
 mod viewer_overlay;
@@ -160,11 +164,13 @@ struct PanelTarget {
 }
 
 /// Tab of the properties panel: the parameters of a video clip, those
-/// of its audio part, or the list of everything that is selected.
+/// of its audio part, the transcript of an audio track, or the list of
+/// everything that is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PropertiesTab {
     Video,
     Audio,
+    Transcript,
     Selection,
 }
 
@@ -372,6 +378,8 @@ struct VenturiApp {
     /// transform's.
     mask_focus: Option<(ClipId, usize)>,
     mask_overlay: mask_overlay::MaskOverlayState,
+    /// The clip whose chroma key color the next click on the viewer picks.
+    eyedropper: Option<ClipId>,
 
     /// Last handled playhead: it tells the one moved by the clock (no seek)
     /// from the one moved by the user.
@@ -448,9 +456,8 @@ struct VenturiApp {
     silence_dialog: Option<silence_dialog::SilenceDialog>,
     /// Proposed again at the next silence removal of the session.
     silence_params: vv_session::silence::SilenceParams,
-    /// Speech detected in the streams already analyzed, per
-    /// `(content_hash, stream)`.
-    silence_speech: HashMap<(u64, usize), vv_session::silence::SpeechAnalysis>,
+    transcript_panel: transcript_panel::TranscriptPanel,
+    langpacks: langpacks::Langpacks,
     /// Attributes ticked in the last "paste attributes": proposed again the
     /// next time, as in the other NLEs.
     paste_attributes_selection: std::collections::HashSet<paste_attributes::Attribute>,
@@ -556,6 +563,7 @@ impl Default for VenturiApp {
             edit_drag_group: None,
             mask_focus: None,
             mask_overlay: Default::default(),
+            eyedropper: None,
             last_synced_playhead: 0,
             browsing: None,
             browse_playhead: 0,
@@ -597,7 +605,8 @@ impl Default for VenturiApp {
             speed_dialog: None,
             silence_dialog: None,
             silence_params: Default::default(),
-            silence_speech: HashMap::new(),
+            transcript_panel: Default::default(),
+            langpacks: Default::default(),
             paste_attributes_selection: Default::default(),
             paste_attributes_keyframe_mode: paste_attributes::KeyframeMode::MaintainTiming,
             last_export_settings: None,
@@ -1475,7 +1484,7 @@ impl VenturiApp {
             resolution,
             tracks,
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         };
         let mut add = vv_core::AddEntities::new(vv_core::CommandLabel::NewTimeline);
         let (id, _) = add.timeline(&mut self.session.project, timeline, None);
@@ -1502,8 +1511,30 @@ impl VenturiApp {
             resolution,
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         })
+    }
+
+    /// The master of a new timeline: the default chain preset, if any.
+    fn default_master_strip(&self) -> vv_core::ChannelStrip {
+        let effects = self
+            .settings
+            .default_master_chain
+            .as_deref()
+            .and_then(|name| self.settings.chain_presets.iter().find(|p| p.name == name))
+            .map(|preset| {
+                preset
+                    .params
+                    .iter()
+                    .cloned()
+                    .map(vv_core::AudioEffect::with_fresh_ids)
+                    .collect()
+            })
+            .unwrap_or_default();
+        vv_core::ChannelStrip {
+            effects,
+            ..Default::default()
+        }
     }
 
     /// Opens a timeline as the top level one: the breadcrumb of the compound
@@ -2269,7 +2300,7 @@ impl VenturiApp {
             video_start,
             TargetTracks {
                 video: Some(video_track),
-                extra_audio: None,
+                audio: None,
             },
         );
     }
@@ -2362,47 +2393,59 @@ impl VenturiApp {
         any_video: bool,
         any_audio: bool,
     ) -> Option<TargetTracks> {
-        let video = if !any_video {
-            None
-        } else {
-            Some(match target {
-                timeline_ui::MediaDropTarget::NewVideoTrack => timeline_ui::add_track(
-                    &mut self.session.project,
-                    &mut self.session.history,
-                    timeline_id,
-                    TrackKind::Video,
-                ),
-                timeline_ui::MediaDropTarget::Track(track) => {
-                    if self.session.project.timelines[timeline_id].is_locked(track) {
-                        return None;
-                    }
-                    track
-                }
-                _ => match self.session.project.timelines[timeline_id]
-                    .first_unlocked_track_index(TrackKind::Video)
-                {
-                    Some(track) => track,
-                    // No free video track: one is created.
-                    None => timeline_ui::add_track(
-                        &mut self.session.project,
-                        &mut self.session.history,
-                        timeline_id,
-                        TrackKind::Video,
-                    ),
-                },
-            })
-        };
-        let extra_audio = if target == timeline_ui::MediaDropTarget::NewAudioTrack && any_audio {
-            Some(timeline_ui::add_track(
+        if let timeline_ui::MediaDropTarget::Track(track) = target
+            && self.session.project.timelines[timeline_id].is_locked(track)
+        {
+            return None;
+        }
+        let audio = match target {
+            _ if !any_audio => None,
+            timeline_ui::MediaDropTarget::NewAudioTrack => Some(timeline_ui::add_track(
                 &mut self.session.project,
                 &mut self.session.history,
                 timeline_id,
                 TrackKind::Audio,
-            ))
-        } else {
-            None
+            )),
+            timeline_ui::MediaDropTarget::Track(track)
+                if self.session.project.timelines[timeline_id].tracks[track].kind
+                    == TrackKind::Audio =>
+            {
+                Some(track)
+            }
+            _ => None,
         };
-        Some(TargetTracks { video, extra_audio })
+        let video = match target {
+            _ if !any_video => None,
+            timeline_ui::MediaDropTarget::NewVideoTrack => Some(timeline_ui::add_track(
+                &mut self.session.project,
+                &mut self.session.history,
+                timeline_id,
+                TrackKind::Video,
+            )),
+            timeline_ui::MediaDropTarget::Track(track) => Some(track),
+            _ => {
+                // The video follows a new audio track: A3 → V3.
+                let rank = audio
+                    .filter(|_| target == timeline_ui::MediaDropTarget::NewAudioTrack)
+                    .and_then(|a| {
+                        self.session.project.timelines[timeline_id]
+                            .tracks_of_kind(TrackKind::Audio)
+                            .position(|(i, _)| i == a)
+                    })
+                    .unwrap_or(0);
+                Some(
+                    vv_core::edit::unlocked_track_from_rank(
+                        &mut self.session.project,
+                        &mut self.session.history,
+                        timeline_id,
+                        TrackKind::Video,
+                        rank,
+                    )
+                    .0,
+                )
+            }
+        };
+        Some(TargetTracks { video, audio })
     }
 
     fn insert_media_clip(
@@ -2442,7 +2485,7 @@ impl VenturiApp {
             return;
         };
         let before = self.settings.clone();
-        let response = dialog.show(ctx, &mut self.settings);
+        let response = dialog.show(ctx, &mut self.settings, &mut self.langpacks);
         if self.settings.mcp_enabled != before.mcp_enabled {
             self.apply_mcp_setting(ctx);
         }
@@ -2743,6 +2786,10 @@ impl VenturiApp {
         video_targets: &[PanelTarget],
         pending: &mut Vec<BoxedCommand>,
     ) {
+        if self.show_eyedropper(ui, rect, area, video_targets, pending) {
+            self.overlay_drag = None;
+            return;
+        }
         let visible = self.show_transform_overlay
             && self.browsing.is_none()
             && !self.is_timeline_playing()
@@ -2811,6 +2858,76 @@ impl VenturiApp {
             &new,
             &info.transform,
         );
+    }
+
+    /// The chroma key eyedropper, while active: `true` if it takes the
+    /// viewer over from the other overlays.
+    fn show_eyedropper(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        area: egui::Rect,
+        video_targets: &[PanelTarget],
+        pending: &mut Vec<BoxedCommand>,
+    ) -> bool {
+        let Some(clip_id) = self.eyedropper else {
+            return false;
+        };
+        let target = video_targets
+            .first()
+            .copied()
+            .filter(|t| t.clip_id == clip_id && self.browsing.is_none());
+        let Some((timeline_id, info)) = self
+            .timeline_id
+            .zip(target)
+            .and_then(|(id, t)| Some((id, self.clip_panel_info(t)?)))
+        else {
+            self.eyedropper = None;
+            return false;
+        };
+        let target = video_targets[0];
+        let playhead = self.timeline_state.playhead;
+        let project = &self.session.project;
+        let frame = project.timelines[timeline_id]
+            .clip(target.track_index, target.clip_id)
+            .filter(|c| c.contains(playhead))
+            .zip(self.render_ahead.as_mut())
+            .and_then(|(clip, render_ahead)| {
+                frame_provider::FrameProvider::frame_for(render_ahead, project, clip, playhead)
+                    .ok()
+                    .flatten()
+            });
+        match eyedropper::show(
+            ui,
+            rect,
+            area,
+            info.timeline_size,
+            info.source_size,
+            &info.transform,
+            frame.as_deref(),
+        ) {
+            Some(eyedropper::Outcome::Picked(color)) => {
+                let tl = &self.session.project.timelines[timeline_id];
+                for t in video_targets {
+                    let Some(effects) = target_effects(Some(tl), t) else {
+                        continue;
+                    };
+                    let mut filters = effects.filters.clone();
+                    let Some(key) = filters
+                        .iter_mut()
+                        .find(|f| f.kind == vv_core::FilterKind::ChromaKey)
+                    else {
+                        continue;
+                    };
+                    key.color = color;
+                    pending.push(set_filters((t.timeline, t.track_index, t.clip_id), filters));
+                }
+                self.eyedropper = None;
+            }
+            Some(eyedropper::Outcome::Cancelled) => self.eyedropper = None,
+            None => {}
+        }
+        true
     }
 
     /// D: disables the selected clips, or re-enables them if they are all already disabled.
@@ -3591,6 +3708,7 @@ enum ToolbarIcon {
     Mixer,
     Color,
     Properties,
+    Eyedropper,
 }
 
 /// Panel toggle of the toolbar: hand-drawn icon and label, filled with the
@@ -3726,6 +3844,17 @@ fn paint_toolbar_icon(
                 painter.line_segment([egui::pos2(c.x - 6.0, y), egui::pos2(c.x + 6.0, y)], stroke);
                 painter.circle_filled(egui::pos2(c.x + knob, y), 1.8, color);
             }
+        }
+        // A pipette: bulb at the top right, tip at the bottom left.
+        ToolbarIcon::Eyedropper => {
+            let tip = c + egui::vec2(-6.0, 6.0);
+            let neck = c + egui::vec2(2.0, -2.0);
+            painter.line_segment([tip, neck], egui::Stroke::new(2.2, color));
+            painter.line_segment(
+                [c + egui::vec2(0.0, -4.5), c + egui::vec2(4.5, 0.0)],
+                stroke,
+            );
+            painter.circle_filled(c + egui::vec2(3.8, -3.8), 2.6, color);
         }
     }
 }
@@ -4157,6 +4286,9 @@ impl VenturiApp {
         self.poll_dropped_files(&ui.ctx().clone());
         self.poll_clipboard_image();
         self.poll_plugin_scan();
+        self.langpacks.poll();
+        self.poll_transcription();
+        self.langpacks.in_use = self.transcript_panel.job_language();
         self.follow_hw_decode_fallback();
         // What the session applies would land inside the open group.
         if self.edit_drag_group.is_none() && !self.timeline_state.holds_undo_group() {
@@ -4592,6 +4724,8 @@ impl VenturiApp {
             let presets_before = (
                 self.settings.compressor_presets.clone(),
                 self.settings.eq_presets.clone(),
+                self.settings.chain_presets.clone(),
+                self.settings.default_master_chain.clone(),
             );
             let installed = vv_plugin::installed();
             pending_effects.extend(mixer_panel::show_mixer(
@@ -4604,6 +4738,8 @@ impl VenturiApp {
                 mixer_panel::EffectPresets {
                     compressor: &mut self.settings.compressor_presets,
                     eq: &mut self.settings.eq_presets,
+                    chain: &mut self.settings.chain_presets,
+                    default_master_chain: &mut self.settings.default_master_chain,
                 },
                 &mixer_panel::ChainView {
                     installed: &installed,
@@ -4637,8 +4773,19 @@ impl VenturiApp {
                 self.start_plugin_scan(ui.ctx(), true);
             }
             // Saved at once: a preset must not wait for the periodic save.
-            if (&self.settings.compressor_presets, &self.settings.eq_presets)
-                != (&presets_before.0, &presets_before.1)
+            let presets_after = (
+                &self.settings.compressor_presets,
+                &self.settings.eq_presets,
+                &self.settings.chain_presets,
+                &self.settings.default_master_chain,
+            );
+            if presets_after
+                != (
+                    &presets_before.0,
+                    &presets_before.1,
+                    &presets_before.2,
+                    &presets_before.3,
+                )
             {
                 self.persist_settings();
             }

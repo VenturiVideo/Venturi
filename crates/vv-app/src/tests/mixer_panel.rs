@@ -183,6 +183,10 @@ fn draw_effects(timeline: &Timeline, view: &ChainView) {
                 &strip.effects,
                 0,
                 view,
+                ChainMenu {
+                    presets: &[],
+                    default_master: None,
+                },
                 &mut StripEdit::default(),
             );
         }
@@ -198,6 +202,7 @@ fn an_enabled_normalization_asks_why_its_level_failed_at_its_place() {
             target_db: 0.0,
             mode: NormalizeMode::SamplePeak,
             set_level: vv_core::SetLevel::Relative,
+            peak_ceiling_db: None,
         })
     };
     let mut timeline = plugin_timeline();
@@ -266,4 +271,76 @@ fn the_rows_ask_the_host_with_the_keys_of_plugin_key_in() {
 fn the_not_installed_badge_follows_the_pools_known() {
     let timeline = plugin_timeline();
     assert!(keys_asked(&timeline, false).is_empty());
+}
+
+#[test]
+fn chain_presets_are_saved_from_a_strip_and_applied_in_one_step() {
+    let mut project = vv_core::Project::default();
+    let mut timeline = plugin_timeline();
+    timeline.master.effects = vec![AudioEffect::new(AudioEffectKind::Mono)];
+    let id = project.timelines.insert(timeline);
+    let timeline = &project.timelines[id];
+    let mut chain = Vec::new();
+    let mut default = None;
+    let mut commands = Vec::new();
+    let mut presets = |edit: StripEdit, commands: &mut Vec<_>| {
+        let mut compressor = Vec::new();
+        let mut eq = Vec::new();
+        let mut presets = EffectPresets {
+            compressor: &mut compressor,
+            eq: &mut eq,
+            chain: &mut chain,
+            default_master_chain: &mut default,
+        };
+        apply_chain_edit(
+            &edit,
+            id,
+            timeline,
+            MixerChannel::Master,
+            &mut presets,
+            commands,
+        );
+    };
+
+    presets(
+        StripEdit {
+            save_chain: Some("Voice".into()),
+            default_master_chain: Some(Some("Voice".into())),
+            ..StripEdit::default()
+        },
+        &mut commands,
+    );
+    presets(
+        StripEdit {
+            apply_chain: Some(0),
+            ..StripEdit::default()
+        },
+        &mut commands,
+    );
+    assert_eq!(commands.len(), 1);
+    presets(
+        StripEdit {
+            delete_chain: Some(0),
+            ..StripEdit::default()
+        },
+        &mut commands,
+    );
+    drop(presets);
+    assert!(chain.is_empty());
+    assert_eq!(default, None, "deleting the default preset forgets it");
+}
+
+#[test]
+fn applying_a_chain_closes_the_settings_of_that_strip() {
+    let timeline = <vv_core::TimelineId as vv_core::Id>::from_raw(1);
+    let mut state = MixerPanelState::default();
+    state.open_effect = Some((timeline, MixerChannel::Master, 0));
+    let apply = StripEdit {
+        apply_chain: Some(0),
+        ..StripEdit::default()
+    };
+    state.follow_edit(&apply, timeline, MixerChannel::Track(0));
+    assert!(state.open_effect.is_some());
+    state.follow_edit(&apply, timeline, MixerChannel::Master);
+    assert_eq!(state.open_effect, None);
 }

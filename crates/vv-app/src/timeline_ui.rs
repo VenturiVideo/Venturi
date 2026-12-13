@@ -950,8 +950,8 @@ fn track_drag_target(
     }
 }
 
-/// Drop on an existing track: if video is dragged onto a video
-/// track it lands there, otherwise on the usual track. `None` if it is
+/// Drop on an existing track: video onto a video track and audio-only onto
+/// an audio track land there, otherwise on the usual track. `None` if it is
 /// locked.
 fn media_pool_drop_target(
     track: usize,
@@ -961,7 +961,7 @@ fn media_pool_drop_target(
 ) -> Option<MediaDropTarget> {
     if locked {
         None
-    } else if has_video && track_kind == TrackKind::Video {
+    } else if has_video == (track_kind == TrackKind::Video) {
         Some(MediaDropTarget::Track(track))
     } else {
         Some(MediaDropTarget::Default)
@@ -1765,7 +1765,7 @@ impl TimelineDrag {
 /// (no ghost on the empty zones, no new tracks). The type shared
 /// with `EffectStack::filters` (`vv_core::FilterKind`) remains the single source
 /// of truth on "which filters exist": here their entries and labels.
-pub const FILTER_ENTRIES: [FilterEntry; 6] = [
+pub const FILTER_ENTRIES: [FilterEntry; 7] = [
     FilterEntry::plain(vv_core::FilterKind::ColorCorrection),
     FilterEntry {
         kind: vv_core::FilterKind::ColorCorrection,
@@ -1775,6 +1775,7 @@ pub const FILTER_ENTRIES: [FilterEntry; 6] = [
     FilterEntry::plain(vv_core::FilterKind::BoxBlur),
     FilterEntry::plain(vv_core::FilterKind::GaussianBlur),
     FilterEntry::plain(vv_core::FilterKind::DropShadow),
+    FilterEntry::plain(vv_core::FilterKind::ChromaKey),
 ];
 
 /// A library preset dragged from the Effects panel: like a filter, it lands
@@ -1810,6 +1811,7 @@ pub fn filter_label(kind: vv_core::FilterKind) -> std::borrow::Cow<'static, str>
         vv_core::FilterKind::GaussianBlur => t!("filter.gaussian_blur"),
         vv_core::FilterKind::Exposure => t!("filter.exposure"),
         vv_core::FilterKind::DropShadow => t!("filter.drop_shadow"),
+        vv_core::FilterKind::ChromaKey => t!("filter.chroma_key"),
     }
 }
 
@@ -1895,9 +1897,8 @@ pub enum MediaDropTarget {
     Default,
     NewVideoTrack,
     NewAudioTrack,
-    /// Existing video track under the pointer (drop of an effect or of
-    /// a media with video, when the pointer is on a video track already
-    /// present).
+    /// Existing track under the pointer: a video one for an effect or a
+    /// media with video, an audio one for an audio-only media.
     Track(usize),
 }
 
@@ -2364,21 +2365,41 @@ pub fn show_timeline(
                 {
                     let frame = drop_frame(&drag, pos);
                     // The tracks where `vv_core::edit::insert_media` puts video and audio.
-                    let first_row = |kind| {
-                        (0..track_count)
-                            .find(|&t| track_kinds[t] == kind && !track_locked(t))
+                    let kinds = &track_kinds;
+                    let of_kind = |kind| (0..track_count).filter(move |&t| kinds[t] == kind);
+                    let rank = |t: usize| of_kind(kinds[t]).position(|i| i == t);
+                    let video_track = match target {
+                        MediaDropTarget::Track(track) if track_kinds[track] == TrackKind::Video => {
+                            Some(track)
+                        }
+                        _ => of_kind(TrackKind::Video).find(|&t| !track_locked(t)),
+                    };
+                    // The audio follows the video only for a media that has some.
+                    let audio_y = |with_video: bool| {
+                        let audio_rank = match target {
+                            MediaDropTarget::Track(track)
+                                if track_kinds[track] == TrackKind::Audio =>
+                            {
+                                rank(track)
+                            }
+                            // Every video track locked: the drop creates the next one.
+                            _ if with_video => video_track
+                                .and_then(rank)
+                                .or(Some(of_kind(TrackKind::Video).count())),
+                            _ => None,
+                        }
+                        .unwrap_or(0);
+                        of_kind(TrackKind::Audio)
+                            .skip(audio_rank)
+                            .find(|&t| !track_locked(t))
                             .map(|t| origin.y + row_y[t])
                     };
-                    let video_y = match target {
-                        MediaDropTarget::Track(track) => Some(origin.y + row_y[track]),
-                        _ => first_row(TrackKind::Video),
-                    };
-                    let audio_y = first_row(TrackKind::Audio);
+                    let video_y = video_track.map(|t| origin.y + row_y[t]);
                     for seg in drag_set_segments(project, timeline_fps, &drag) {
                         let x = origin.x + (frame + seg.offset) as f32 * px_per_frame;
                         let rows = [
                             (seg.has_video, video_y, layout.video_pane),
-                            (seg.has_audio, audio_y, layout.audio_pane),
+                            (seg.has_audio, audio_y(seg.has_video), layout.audio_pane),
                         ];
                         for (_, y, pane) in rows.into_iter().filter(|(present, _, _)| *present) {
                             let Some(y) = y else { continue };
@@ -6305,6 +6326,9 @@ pub(crate) fn draw_clip_waveform(
         egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 90, 90, 200));
 
     let width = clip_rect.width();
+    let constant_gain = gain_db
+        .is_constant()
+        .then(|| vv_audio::mixer::db_to_linear(gain_db.default));
     let mut x = vis.min.x;
     while x < vis.max.x {
         let frac = ((x - clip_rect.min.x) / width) as f64;
@@ -6317,9 +6341,12 @@ pub(crate) fn draw_clip_waveform(
         );
         // The gain lives in *source* frames, as in the mixer: the shape
         // drawn is the one that will really be heard, clipping included.
-        let secs = clip_start_secs + frac * (clip_end_secs - clip_start_secs);
-        let source_frame = (secs * media_fps).floor() as FrameIdx;
-        let amplified = peaks[bin] * vv_audio::mixer::db_to_linear(gain_db.value_at(source_frame));
+        let gain = constant_gain.unwrap_or_else(|| {
+            let secs = clip_start_secs + frac * (clip_end_secs - clip_start_secs);
+            let source_frame = (secs * media_fps).floor() as FrameIdx;
+            vv_audio::mixer::db_to_linear(gain_db.value_at(source_frame))
+        });
+        let amplified = peaks[bin] * gain;
         let h = (half_height * amplified.min(1.0)).max(0.5);
         painter.line_segment(
             [egui::pos2(x, center_y - h), egui::pos2(x, center_y + h)],
