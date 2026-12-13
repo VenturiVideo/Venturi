@@ -37,7 +37,7 @@ fn main() -> Result<(), String> {
             .ok_or("unknown VV_LANGUAGE")?;
     let model = vv_transcribe::Model::load(&dir.join(language.weights_file_name()), language)?;
     let started = Instant::now();
-    let placed = vv_transcribe::align::align(&model, &samples, &transcript.words)?;
+    let placed = vv_transcribe::align::align(&model, &samples, &transcript.words, language.code)?;
     eprintln!(
         "{} words, {:.0}s of audio in {:.1}s",
         placed.len(),

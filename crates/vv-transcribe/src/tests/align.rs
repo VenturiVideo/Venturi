@@ -29,7 +29,7 @@ fn word(start: f64, end: f64, text: &str) -> Word {
 /// `[first, last]` frames of each word.
 fn spans(audio: &str, words: &[Word]) -> Vec<(usize, usize)> {
     let vocab = language("it").unwrap().vocab().unwrap();
-    place(&frames(audio, &vocab), words, &vocab)
+    place(&frames(audio, &vocab), words, &vocab, None)
         .unwrap()
         .iter()
         .map(|p| {
@@ -74,5 +74,36 @@ fn a_number_takes_the_sound_between_its_neighbours() {
 fn a_word_out_of_reach_of_the_audio_is_an_error() {
     let vocab = language("it").unwrap().vocab().unwrap();
     let words = [word(9.0, 9.1, "la")];
-    assert!(place(&frames("la___", &vocab), &words, &vocab).is_err());
+    assert!(place(&frames("la___", &vocab), &words, &vocab, None).is_err());
+}
+
+#[test]
+fn the_letters_of_a_word_with_digits_are_placed_as_letters() {
+    let vocab = language("it").unwrap().vocab().unwrap();
+    let words = [word(0.0, 0.4, "Debian03.")];
+    let placed = place(
+        &frames("___debian__zerotre__", &vocab),
+        &words,
+        &vocab,
+        Some(italian),
+    )
+    .unwrap();
+    assert!((placed[0].start - 3.0 * SECS_PER_FRAME).abs() < 1e-6);
+    assert!((placed[0].end - 18.0 * SECS_PER_FRAME).abs() < 1e-6);
+    assert!(!placed[0].wild);
+}
+
+#[test]
+fn italian_numbers() {
+    for (digits, said) in [
+        ("0", "zero"),
+        ("03", "zerotre"),
+        ("21", "ventuno"),
+        ("28", "ventotto"),
+        ("2048", "duemilaquarantotto"),
+        ("4096", "quattromilanovantasei"),
+        ("1100", "millecento"),
+    ] {
+        assert_eq!(italian(digits), said);
+    }
 }

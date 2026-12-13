@@ -16,8 +16,8 @@ pub struct Placed {
     pub end: f64,
     /// Mean probability of its letters where they were placed.
     pub score: f32,
-    /// No letter of the word is in the vocab (digits): placed on whatever
-    /// sound lies between its neighbours.
+    /// Some of the word could not be spelled (digits, in most languages):
+    /// that part is on whatever sound lies there.
     pub wild: bool,
 }
 
@@ -31,6 +31,9 @@ enum State {
     Wild,
 }
 
+/// How a language says a run of digits.
+type Spell = fn(&str) -> String;
+
 /// Log probabilities of one frame.
 struct Frame {
     secs: f64,
@@ -39,7 +42,12 @@ struct Frame {
 }
 
 /// One entry per word, in order.
-pub fn align(model: &Model, samples: &[f32], words: &[Word]) -> Result<Vec<Placed>, String> {
+pub fn align(
+    model: &Model,
+    samples: &[f32],
+    words: &[Word],
+    language: &str,
+) -> Result<Vec<Placed>, String> {
     let mut frames = Vec::new();
     for (from, to) in chunks::split(samples) {
         let offset = from as f64 / SAMPLE_RATE as f64;
@@ -51,7 +59,8 @@ pub fn align(model: &Model, samples: &[f32], words: &[Word]) -> Result<Vec<Place
             frames.push(frame(offset + i as f64 * SECS_PER_FRAME, row, &model.vocab));
         }
     }
-    place(&frames, words, &model.vocab)
+    let spell = (language == "it").then_some(italian as Spell);
+    place(&frames, words, &model.vocab, spell)
 }
 
 fn frame(secs: f64, logits: &[f32], vocab: &Vocab) -> Frame {
@@ -75,38 +84,76 @@ fn frame(secs: f64, logits: &[f32], vocab: &Vocab) -> Frame {
 }
 
 fn letters(text: &str, vocab: &Vocab) -> Vec<usize> {
-    text.to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphabetic())
+    text.chars()
         .filter_map(|c| vocab.tokens.iter().position(|t| t.chars().eq([c])))
         .collect()
 }
 
 /// The states in speaking order, each with the word it belongs to.
-fn states(words: &[Word], vocab: &Vocab) -> Vec<(State, Option<usize>)> {
+fn states(words: &[Word], vocab: &Vocab, spell: Option<Spell>) -> Vec<(State, Option<usize>)> {
     let mut states = vec![(State::Gap, None)];
     for (w, word) in words.iter().enumerate() {
-        let letters = letters(&word.text, vocab);
-        if letters.is_empty() || word.text.chars().any(|c| c.is_ascii_digit()) {
-            states.push((State::Wild, Some(w)));
-        } else {
-            for (i, &letter) in letters.iter().enumerate() {
+        let before = states.len();
+        for part in parts(&word.text) {
+            let spelled = match (part.starts_with(|c: char| c.is_ascii_digit()), spell) {
+                (false, _) => letters(&part, vocab),
+                (true, Some(spell)) => letters(&spell(&part), vocab),
+                (true, None) => Vec::new(),
+            };
+            if states.len() > before {
+                states.push((State::Blank, Some(w)));
+            }
+            if spelled.is_empty() {
+                states.push((State::Wild, Some(w)));
+                continue;
+            }
+            for (i, &letter) in spelled.iter().enumerate() {
                 if i > 0 {
                     states.push((State::Blank, Some(w)));
                 }
                 states.push((State::Letter(letter), Some(w)));
             }
         }
+        if states.len() == before {
+            states.push((State::Wild, Some(w)));
+        }
         states.push((State::Gap, None));
     }
     states
 }
 
-fn place(frames: &[Frame], words: &[Word], vocab: &Vocab) -> Result<Vec<Placed>, String> {
+/// A word's runs of letters and of digits, the rest left out.
+fn parts(text: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut last = None;
+    for c in text.to_lowercase().chars() {
+        let kind = match c {
+            c if c.is_ascii_digit() => Some(true),
+            c if c.is_alphabetic() => Some(false),
+            _ => None,
+        };
+        match (kind, parts.last_mut()) {
+            (None, _) => {}
+            (kind, Some(part)) if kind == last => part.push(c),
+            _ => parts.push(c.into()),
+        }
+        if kind.is_some() || c != '\'' {
+            last = kind;
+        }
+    }
+    parts
+}
+
+fn place(
+    frames: &[Frame],
+    words: &[Word],
+    vocab: &Vocab,
+    spell: Option<Spell>,
+) -> Result<Vec<Placed>, String> {
     if words.is_empty() {
         return Ok(Vec::new());
     }
-    let states = states(words, vocab);
+    let states = states(words, vocab, spell);
     let emission = |frame: &Frame, (state, word): (State, Option<usize>)| {
         if let Some(word) = word.map(|w| &words[w])
             && !(word.start - REACH_SECS..word.end + REACH_SECS).contains(&frame.secs)
@@ -195,6 +242,74 @@ fn states_wild(states: &[(State, Option<usize>)], words: usize) -> Vec<bool> {
         }
     }
     wild
+}
+
+fn italian(digits: &str) -> String {
+    let units = [
+        "zero",
+        "uno",
+        "due",
+        "tre",
+        "quattro",
+        "cinque",
+        "sei",
+        "sette",
+        "otto",
+        "nove",
+        "dieci",
+        "undici",
+        "dodici",
+        "tredici",
+        "quattordici",
+        "quindici",
+        "sedici",
+        "diciassette",
+        "diciotto",
+        "diciannove",
+    ];
+    let tens = [
+        "venti",
+        "trenta",
+        "quaranta",
+        "cinquanta",
+        "sessanta",
+        "settanta",
+        "ottanta",
+        "novanta",
+    ];
+    fn say(n: usize, units: &[&str], tens: &[&str]) -> String {
+        let rest = |n: usize| match n {
+            0 => String::new(),
+            n => say(n, units, tens),
+        };
+        match n {
+            0..20 => units[n].into(),
+            20..100 => {
+                let ten = tens[n / 10 - 2];
+                // ventuno, ventotto
+                let ten = if matches!(n % 10, 1 | 8) {
+                    &ten[..ten.len() - 1]
+                } else {
+                    ten
+                };
+                format!("{ten}{}", rest(n % 10))
+            }
+            100..200 => format!("cento{}", rest(n % 100)),
+            200..1000 => format!("{}cento{}", units[n / 100], rest(n % 100)),
+            1000..2000 => format!("mille{}", rest(n % 1000)),
+            _ => format!("{}mila{}", say(n / 1000, units, tens), rest(n % 1000)),
+        }
+    }
+    match digits.parse::<usize>() {
+        Ok(n) if n < 1_000_000 && (digits == "0" || !digits.starts_with('0')) => {
+            say(n, &units, &tens)
+        }
+        _ => digits
+            .chars()
+            .filter_map(|c| c.to_digit(10))
+            .map(|d| units[d as usize])
+            .collect(),
+    }
 }
 
 #[cfg(test)]
