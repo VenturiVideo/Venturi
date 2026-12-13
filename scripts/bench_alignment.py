@@ -27,6 +27,8 @@ REACH = 0.8
 CLIP = 2.0
 SLOT = 4.0
 LOW_SCORE = 0.3
+HELD_START = 0.25
+HELD_END = 0.45
 VAD_MODEL = Path(__file__).parent.parent / "crates/vv-vad/model/silero_vad_16k.onnx"
 
 
@@ -68,7 +70,7 @@ def speech(samples):
         [np.median(levels[max(0, i - 1) : i + 2]) for i in range(len(levels))]
     )
     near = np.array([probs[max(0, i - 3) : i + 4].max() for i in range(len(probs))])
-    return (smooth > np.percentile(levels, 10) + 8) & (near > 0.35), levels
+    return (smooth > np.percentile(levels, 10) + 8) & (near > 0.35)
 
 
 def runs(sound):
@@ -96,30 +98,25 @@ def snapped(bounds, stretches):
     return out
 
 
-def refined(placed, stretches, levels):
-    """CTC marks letters with short peaks: widen each word to the sound it is
-    in, up to the quietest point before its neighbour."""
+def combined(placed, engine, stretches):
+    """Starts from the alignment. CTC marks a letter when it recognizes it,
+    short of a held vowel or of a final stop's release, so a word ends with
+    its sound before a pause, else where the engine ended it, between its
+    last letter and the next word."""
     out = [list(p[:2]) for p in placed]
-
-    def quietest(a, b):
-        first, last = int(a / SECS), max(int(a / SECS) + 1, int(np.ceil(b / SECS)))
-        return (first + int(np.argmin(levels[first:last])) + 0.5) * SECS
-
-    for i, (start, end) in enumerate(out):
+    for i, (start, end) in enumerate(p[:2] for p in placed):
         run = next(((a, b) for a, b in stretches if a <= end and start <= b), None)
         if not run:
             continue
-        if i == 0 or placed[i - 1][1] < run[0]:
-            if start - run[0] < 0.25:
-                out[i][0] = min(start, run[0])
-        if i + 1 == len(out) or placed[i + 1][0] > run[1]:
-            last = [r for r in stretches if r[0] <= end][-1]
-            if last[1] - end < 0.45:
-                out[i][1] = max(end, last[1])
-        elif placed[i + 1][0] > end:
-            out[i][1] = out[i + 1][0] = min(
-                max(quietest(end, placed[i + 1][0]), end), placed[i + 1][0]
-            )
+        first = i == 0 or placed[i - 1][1] < run[0]
+        if first and run[0] < start < run[0] + HELD_START:
+            out[i][0] = run[0]
+        following = placed[i + 1][0] if i + 1 < len(placed) else np.inf
+        sound_end = max(b for a, b in stretches if a <= end)
+        if end < sound_end < min(following, end + HELD_END):
+            out[i][1] = sound_end
+        else:
+            out[i][1] = max(end, min(engine[i][1], following))
     return out
 
 
@@ -130,7 +127,7 @@ def load(folder):
         samples = read_wav(folder / f"{name}.wav")
         words = json.loads((folder / f"{name}.parakeet.json").read_text())["words"]
         placed = json.loads(path.read_text())
-        sound, levels = speech(samples)
+        sound = speech(samples)
         stretches = runs(sound)
         engine = [(w["start"], w["end"]) for w in words]
         recordings.append(
@@ -144,7 +141,7 @@ def load(folder):
                     "parakeet": engine,
                     "vad": snapped(engine, stretches),
                     "align": [p[:2] for p in placed],
-                    "align-vad": refined(placed, stretches, levels),
+                    "combined": combined(placed, engine, stretches),
                 },
             }
         )
@@ -183,7 +180,7 @@ def boundaries(recordings, variant):
     """The points between two words, with the words on each side."""
     for r in recordings:
         bounds, texts = r["bounds"][variant], r["texts"]
-        engine = r["bounds"]["align-vad"]
+        engine = r["bounds"]["combined"]
         for i in range(len(texts) - 1):
             cut = (bounds[i][1] + bounds[i + 1][0]) / 2
             paused = engine[i + 1][0] - engine[i][1] >= PAUSE
