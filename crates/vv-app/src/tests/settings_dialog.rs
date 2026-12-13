@@ -8,6 +8,7 @@ fn appearance_dialog() -> SettingsDialog {
         notice: None,
         input_devices: Vec::new(),
         recording_formats: Vec::new(),
+        confirm_remove: None,
     }
 }
 
@@ -21,9 +22,10 @@ fn appearance_uses_egui_scale_without_changing_other_preferences() {
     settings.lookahead_secs = 7.5;
     let before = settings.clone();
     let mut dialog = appearance_dialog();
+    let mut langpacks = Langpacks::with(Vec::new());
     for _ in 0..3 {
         ctx.run_ui(egui::RawInput::default(), |_| {
-            let response = dialog.show(&ctx, &mut settings);
+            let response = dialog.show(&ctx, &mut settings, &mut langpacks);
             assert!(response.open);
             assert!(!response.changed);
         })
@@ -41,6 +43,7 @@ fn appearance_help_can_be_scrolled_into_a_small_window_at_double_scale() {
     ctx.set_zoom_factor(2.0);
     let mut settings = Settings::default();
     let mut dialog = appearance_dialog();
+    let mut langpacks = Langpacks::with(Vec::new());
     let mut hint = None;
     for frame in 0..12 {
         let mut input = egui::RawInput {
@@ -63,7 +66,7 @@ fn appearance_help_can_be_scrolled_into_a_small_window_at_double_scale() {
             });
         }
         let mut output = ctx.run_ui(input, |_| {
-            dialog.show(&ctx, &mut settings);
+            dialog.show(&ctx, &mut settings, &mut langpacks);
         });
         hint = output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text == t!("settings.ui_scale_hint") => {
