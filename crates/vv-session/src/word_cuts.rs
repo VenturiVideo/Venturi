@@ -593,7 +593,7 @@ fn quiet_threshold(clip: &ClipAudio) -> Option<(Range<usize>, f32)> {
 
 /// The median of the window and its neighbours: room tone has one-window
 /// spikes that would split a pause.
-fn smoothed_level(levels_db: &[f32], window: usize) -> f32 {
+pub(crate) fn smoothed_level(levels_db: &[f32], window: usize) -> f32 {
     let mut near = [
         levels_db[window.saturating_sub(1)],
         levels_db[window],

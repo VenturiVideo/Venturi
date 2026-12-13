@@ -1,6 +1,7 @@
 //! Transcripts of media streams, word by word with their times. Cached per
-//! file, stream and language — or engine, since Parakeet detects the
-//! language itself: a request transcribes only what no earlier one did.
+//! file, stream and language — for Parakeet, which detects the language
+//! itself, the one its words are placed on the audio with: a request
+//! transcribes only what no earlier one did.
 
 use std::collections::HashMap;
 use std::ops::{ControlFlow, Range};
@@ -183,19 +184,29 @@ pub struct Cache {
     pub words: Vec<Word>,
 }
 
+/// The language whose CTC model `engine` uses: for Parakeet only to place
+/// the words it heard, if one is installed. Not asked of the user: audio in
+/// another language keeps Parakeet's own times.
+fn model_language(
+    engine: Engine,
+    language: Option<&'static Language>,
+) -> Option<&'static Language> {
+    match engine {
+        Engine::Parakeet => default_language(),
+        Engine::Ctc => language,
+    }
+}
+
 /// What `engine` has transcribed of a stream so far, without transcribing
 /// anything: empty where it has none. `language` is the one the CTC engine
-/// needs; Parakeet detects the language itself and ignores it.
+/// needs; Parakeet ignores it (see `model_language`).
 pub fn cached(
     content_hash: u64,
     stream: usize,
     engine: Engine,
-    language: Option<&Language>,
+    language: Option<&'static Language>,
 ) -> Cache {
-    let language = match engine {
-        Engine::Parakeet => None,
-        Engine::Ctc => language,
-    };
+    let language = model_language(engine, language);
     let Some(cache_file) = cache_path(content_hash, stream, language, engine) else {
         return Cache::default();
     };
@@ -252,8 +263,8 @@ pub fn uninstall(language: &Language) -> Result<(), String> {
     vv_transcribe::download::remove_weights(&models_dir(), language)
 }
 
-/// The cache file's name: the stream, the language, or `parakeet` for the
-/// engine that detects the language itself, so the two engines keep apart.
+/// The cache file's name: the stream, the engine and the language of the CTC
+/// model, so words placed by different models keep apart.
 /// `None` for the CTC engine without a language: it has no file to read.
 fn cache_file_name(
     content_hash: u64,
@@ -263,7 +274,12 @@ fn cache_file_name(
 ) -> Option<String> {
     match engine {
         // Bump the version suffix when Parakeet's word ends change, so stale caches are ignored.
-        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet3.json")),
+        Engine::Parakeet => {
+            let placed = language.map_or_else(String::new, |l| format!("_{}", l.code));
+            Some(format!(
+                "{content_hash:016x}_{stream}_parakeet3{placed}.json"
+            ))
+        }
         Engine::Ctc => Some(format!(
             "{content_hash:016x}_{stream}_{}.json",
             language?.code
@@ -410,7 +426,44 @@ fn commit(path: &Path, model: &str, span: (f64, f64), words: Vec<Word>) -> Resul
 enum EngineModel {
     Ctc(Arc<vv_transcribe::Model>),
     #[cfg(feature = "parakeet-webgpu")]
-    Parakeet(Arc<vv_transcribe::parakeet::Model>),
+    Parakeet(Arc<vv_transcribe::parakeet::Model>, Option<Aligner>),
+}
+
+/// Parakeet's word times are when its decoder wrote them, up to half a
+/// second off the sound: the CTC model places its words on the audio.
+#[cfg(feature = "parakeet-webgpu")]
+struct Aligner {
+    model: Arc<vv_transcribe::Model>,
+    language: &'static Language,
+}
+
+#[cfg(feature = "parakeet-webgpu")]
+impl Aligner {
+    fn place(
+        &self,
+        samples: &[f32],
+        words: Vec<Word>,
+        mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
+    ) -> Result<Vec<Word>, String> {
+        let mut cancelled = false;
+        let placed =
+            vv_transcribe::align::align(&self.model, samples, &words, self.language.code, |secs| {
+                let flow = on_progress(secs);
+                cancelled = flow.is_break();
+                flow
+            });
+        match placed {
+            Ok(placed) => {
+                let sounds = crate::silence::speech_sounds(samples)?;
+                Ok(crate::word_bounds::refine(words, &placed, &sounds))
+            }
+            Err(e) if cancelled => Err(e),
+            Err(e) => {
+                eprintln!("[parakeet] words not aligned ({e}): keeping their times");
+                Ok(words)
+            }
+        }
+    }
 }
 
 impl EngineModel {
@@ -423,12 +476,21 @@ impl EngineModel {
         match self {
             Self::Ctc(model) => vv_transcribe::transcribe(model, samples, on_progress),
             #[cfg(feature = "parakeet-webgpu")]
-            Self::Parakeet(model) => vv_transcribe::parakeet::transcribe(
-                model,
-                samples,
-                &vv_transcribe::parakeet::Options::default(),
-                on_progress,
-            ),
+            Self::Parakeet(model, aligner) => {
+                let mut on_progress = on_progress;
+                // Aligning takes nearly all the time: with it, transcribing
+                // only checks for a cancel.
+                let words = vv_transcribe::parakeet::transcribe(
+                    model,
+                    samples,
+                    &vv_transcribe::parakeet::Options::default(),
+                    |secs| on_progress(if aligner.is_some() { 0.0 } else { secs }),
+                )?;
+                match aligner {
+                    Some(aligner) => aligner.place(samples, words, on_progress),
+                    None => Ok(words),
+                }
+            }
         }
     }
 }
@@ -455,7 +517,21 @@ fn engine_model(
         #[cfg(feature = "parakeet-webgpu")]
         Engine::Parakeet => {
             install_parakeet(|bytes, total| on_progress(Progress::Downloading { bytes, total }))?;
-            Ok(EngineModel::Parakeet(parakeet_shared()?))
+            let aligner = match language {
+                Some(language) => {
+                    let weights = vv_transcribe::download::ensure_weights(
+                        &models_dir(),
+                        language,
+                        |bytes, total| on_progress(Progress::Downloading { bytes, total }),
+                    )?;
+                    Some(Aligner {
+                        model: vv_transcribe::Model::shared(&weights, language)?,
+                        language,
+                    })
+                }
+                None => None,
+            };
+            Ok(EngineModel::Parakeet(parakeet_shared()?, aligner))
         }
         #[cfg(not(feature = "parakeet-webgpu"))]
         Engine::Parakeet => Err("the Parakeet engine needs the parakeet-webgpu feature".into()),
@@ -507,10 +583,7 @@ pub fn media_transcript(
     range: Range<f64>,
     mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let language = match engine {
-        Engine::Parakeet => None,
-        Engine::Ctc => language,
-    };
+    let language = model_language(engine, language);
     let Some(cache_file) = cache_path(content_hash, stream, language, engine) else {
         return Err("no transcription language: the CTC engine needs one".into());
     };

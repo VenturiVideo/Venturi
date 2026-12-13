@@ -490,6 +490,51 @@ pub(crate) fn quiet_level(levels_db: &[f32]) -> f32 {
     floor + QUIET_MARGIN_DB
 }
 
+/// Windows this close to speech sound as part of it: the VAD is late on weak
+/// onsets.
+#[cfg(feature = "parakeet-webgpu")]
+const NEAR_SPEECH_WINDOWS: usize = 3;
+
+/// The stretches of mono 16 kHz `samples` where someone speaks, in seconds:
+/// over the noise floor, with speech to the VAD nearby.
+#[cfg(feature = "parakeet-webgpu")]
+pub(crate) fn speech_sounds(samples: &[f32]) -> Result<Vec<(f64, f64)>, String> {
+    const MIN_PROBABILITY: f32 = 0.35;
+    let mut vad = Vad::new()?;
+    vad.push(samples)?;
+    let probabilities = vad.finish()?;
+    let levels: Vec<f32> = samples
+        .chunks(vv_vad::CHUNK)
+        .map(|window| {
+            to_db(
+                window.iter().map(|&s| (s as f64).powi(2)).sum(),
+                window.len(),
+            )
+        })
+        .collect();
+    let quiet = quiet_level(&levels);
+    let mut sounds: Vec<(f64, f64)> = Vec::new();
+    for window in 0..levels.len() {
+        let near = window.saturating_sub(NEAR_SPEECH_WINDOWS)
+            ..(window + NEAR_SPEECH_WINDOWS + 1).min(probabilities.len());
+        let speech = probabilities
+            .get(near)
+            .is_some_and(|near| near.iter().any(|&p| p > MIN_PROBABILITY));
+        if !speech || crate::word_cuts::smoothed_level(&levels, window) <= quiet {
+            continue;
+        }
+        let (start, end) = (
+            window as f64 * WINDOW_SECS,
+            (window + 1) as f64 * WINDOW_SECS,
+        );
+        match sounds.last_mut() {
+            Some(last) if start - last.1 < WINDOW_SECS / 2.0 => last.1 = end,
+            _ => sounds.push((start, end)),
+        }
+    }
+    Ok(sounds)
+}
+
 /// The timeline frames of `clip` that play `spans`, rounded inwards: a
 /// frame partly in the speech is kept.
 pub fn clip_ranges(clip: &Clip, timeline_fps: f64, spans: &[(f64, f64)]) -> Vec<FrameRange> {

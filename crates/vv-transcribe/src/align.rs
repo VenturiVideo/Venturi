@@ -2,8 +2,10 @@
 //! with the CTC model's frame probabilities. The engine's own times only
 //! bound the search.
 
+use std::ops::ControlFlow;
+
 use crate::languages::Vocab;
-use crate::{Model, SAMPLE_RATE, Word, chunks, model, normalized};
+use crate::{Model, SAMPLE_RATE, Word, each_piece, model};
 
 /// A word is searched this far around the times its engine gave it.
 const REACH_SECS: f64 = 1.0;
@@ -41,24 +43,23 @@ struct Frame {
     loudest_letter: f32,
 }
 
-/// One entry per word, in order.
+/// Where each of `words` is in mono 16 kHz `samples`, in order;
+/// `on_progress` as in `crate::transcribe`.
 pub fn align(
     model: &Model,
     samples: &[f32],
     words: &[Word],
     language: &str,
+    on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<Placed>, String> {
-    let mut frames = Vec::new();
-    for (from, to) in chunks::split(samples) {
-        let offset = from as f64 / SAMPLE_RATE as f64;
-        for (i, row) in model
-            .logits(normalized(&samples[from..to]))?
+    let pieces = each_piece(model, samples, on_progress, |offset, logits| {
+        logits
             .iter()
             .enumerate()
-        {
-            frames.push(frame(offset + i as f64 * SECS_PER_FRAME, row, &model.vocab));
-        }
-    }
+            .map(|(i, row)| frame(offset + i as f64 * SECS_PER_FRAME, row, &model.vocab))
+            .collect::<Vec<_>>()
+    })?;
+    let frames: Vec<Frame> = pieces.into_iter().flatten().collect();
     let spell = (language == "it").then_some(italian as Spell);
     place(&frames, words, &model.vocab, spell)
 }
