@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn keyboard_reveal_stops_touch_drag_inertia() {
+    let ctx = egui::Context::default();
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 120.0));
+    let mut state = TimelineState::default();
+    state.pixels_per_sec = 25.0;
+    state.last_rendered_pps = 25.0;
+    state.playhead = 100;
+    for frame in 0..26 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(panel);
+        input.time = Some(frame as f64 / 60.0);
+        // A tap registers the touch device before the first drag.
+        let gesture = frame % 18;
+        if gesture <= 7 {
+            let pos = egui::pos2(210.0 - 36.0 * (gesture - 2).max(0) as f32, 50.0);
+            let phase = match gesture {
+                0 | 2 => egui::TouchPhase::Start,
+                1 | 7 => egui::TouchPhase::End,
+                _ => egui::TouchPhase::Move,
+            };
+            input.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            });
+            input.events.push(egui::Event::PointerMoved(pos));
+            if gesture <= 2 || gesture == 7 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: gesture == 0 || gesture == 2,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let id = ui.make_persistent_id(egui::IdSalt::new("timeline_scroll"));
+            if frame == 8 {
+                let scroll = egui::containers::scroll_area::State::load(&ctx, id).unwrap();
+                assert!(scroll.velocity().x < 0.0 && scroll.offset.x > 100.0);
+                state.reveal_playhead = true;
+            }
+            sync_timeline_scroll(
+                &ctx, id, &mut state, 25.0, 1.0, 240.0, 2000.0, false, panel, true,
+            );
+            let scroll = egui::ScrollArea::horizontal()
+                .id_salt("timeline_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| ui.set_min_size(egui::vec2(2000.0, 100.0)));
+            if (8..18).contains(&frame) {
+                let left = scroll.state.offset.x;
+                let x = state.playhead as f32;
+                assert!(
+                    (left..=left + scroll.inner_rect.width()).contains(&x),
+                    "frame {frame}: playhead {x} outside viewport starting at {left}"
+                );
+            }
+            if frame == 25 {
+                assert!(scroll.state.offset.x > 100.0 && scroll.state.velocity().x < 0.0);
+            }
+        });
+        output.textures_delta.clear();
+    }
+}
+
+#[test]
 fn a_keyboard_reveal_discards_wheel_smoothing_until_fresh_input() {
     let ctx = egui::Context::default();
     ctx.options_mut(|options| {

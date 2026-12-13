@@ -5265,6 +5265,15 @@ fn sync_timeline_scroll(
     // if it leaves, the view "turns the page" bringing it to a third from the
     // left. Clamp like egui's in `begin`.
     let reveal = std::mem::take(&mut state.reveal_playhead);
+    if reveal
+        && let Some(scroll) = egui::containers::scroll_area::State::load(ctx, scroll_id)
+        && scroll.velocity().x != 0.0
+    {
+        // egui exposes touch inertia read-only. Keep the offset and end the fling.
+        let mut stopped = egui::containers::scroll_area::State::default();
+        stopped.offset = scroll.offset;
+        stopped.store(ctx, scroll_id);
+    }
     if playback_active || reveal {
         let playhead_x = state.playhead as f32 * px_per_frame;
         let visible_start = match egui::containers::scroll_area::State::load(ctx, scroll_id) {
