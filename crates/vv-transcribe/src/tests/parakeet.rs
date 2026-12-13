@@ -282,3 +282,28 @@ fn a_second_load_in_the_same_process_works() {
     load_and_transcribe();
     load_and_transcribe();
 }
+
+#[test]
+fn a_first_word_placed_early_stays_in_its_piece() {
+    let last = crate::Word {
+        start: 2.56,
+        end: 2.96,
+        text: "esempio.".into(),
+        confidence: 1.0,
+    };
+    let piece = 3.37..11.84;
+    assert!(is_of_piece(3.33, "Ora,", piece.clone(), Some(&last)));
+    assert!(is_of_piece(3.33, "esempio.", piece.clone(), Some(&last)));
+    assert!(!is_of_piece(11.9, "E", piece, Some(&last)));
+}
+
+#[test]
+fn a_word_both_pieces_hear_is_listed_once() {
+    let last = crate::Word {
+        start: 3.2,
+        end: 3.44,
+        text: "per".into(),
+        confidence: 1.0,
+    };
+    assert!(!is_of_piece(3.28, "per", 3.37..11.84, Some(&last)));
+}

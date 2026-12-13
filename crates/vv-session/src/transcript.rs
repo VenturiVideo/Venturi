@@ -263,7 +263,7 @@ fn cache_file_name(
 ) -> Option<String> {
     match engine {
         // Bump the version suffix when Parakeet's word ends change, so stale caches are ignored.
-        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet2.json")),
+        Engine::Parakeet => Some(format!("{content_hash:016x}_{stream}_parakeet3.json")),
         Engine::Ctc => Some(format!(
             "{content_hash:016x}_{stream}_{}.json",
             language?.code
