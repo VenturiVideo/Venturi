@@ -283,27 +283,34 @@ fn a_second_load_in_the_same_process_works() {
     load_and_transcribe();
 }
 
+fn heard(start: f64, end: f64, text: &str) -> crate::Word {
+    crate::Word {
+        start,
+        end,
+        text: text.into(),
+        confidence: 1.0,
+    }
+}
+
 #[test]
 fn a_first_word_placed_early_stays_in_its_piece() {
-    let last = crate::Word {
-        start: 2.56,
-        end: 2.96,
-        text: "esempio.".into(),
-        confidence: 1.0,
-    };
-    let piece = 3.37..11.84;
-    assert!(is_of_piece(3.33, "Ora,", piece.clone(), Some(&last)));
-    assert!(is_of_piece(3.33, "esempio.", piece.clone(), Some(&last)));
-    assert!(!is_of_piece(11.9, "E", piece, Some(&last)));
+    let last = heard(2.56, 2.96, "esempio.");
+    let piece = 53_920..189_440;
+    assert!(is_of_piece(53_280, "Ora,", piece.clone(), Some(&last)));
+    assert!(is_of_piece(53_280, "esempio.", piece, Some(&last)));
+}
+
+#[test]
+fn a_word_starting_where_the_piece_ends_is_of_the_next_one() {
+    assert!(is_of_piece(35_519, "E", 8_000..35_520, None));
+    assert!(!is_of_piece(35_520, "E", 8_000..35_520, None));
 }
 
 #[test]
 fn a_word_both_pieces_hear_is_listed_once() {
-    let last = crate::Word {
-        start: 3.2,
-        end: 3.44,
-        text: "per".into(),
-        confidence: 1.0,
-    };
-    assert!(!is_of_piece(3.28, "per", 3.37..11.84, Some(&last)));
+    let piece = 53_920..189_440;
+    for text in ["per", "per,", "Per"] {
+        let last = heard(3.2, 3.44, text);
+        assert!(!is_of_piece(52_480, "per", piece.clone(), Some(&last)));
+    }
 }
