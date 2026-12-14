@@ -184,7 +184,14 @@ impl SettingsDialog {
         if vv_session::transcript::parakeet_available() {
             self.engine_choice(ui, langpacks);
             if langpacks.engine() == Engine::Parakeet {
-                ui.label(egui::RichText::new(t!("settings.engine_languages_note")).weak());
+                let note = match langpacks.default_language() {
+                    Some(language) => {
+                        t!("settings.engine_alignment_on", language = language.name)
+                    }
+                    None => t!("settings.engine_alignment_off"),
+                };
+                ui.label(egui::RichText::new(note).weak());
+                ui.add_space(4.0);
             }
         }
         let default = langpacks.default_language().map(|l| l.code);

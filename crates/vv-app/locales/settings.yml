@@ -81,9 +81,12 @@ settings.engine_parakeet_hint:
 settings.engine_ctc:
   en: "Per-language model (CPU)"
   it: "Modello per lingua (CPU)"
-settings.engine_languages_note:
-  en: "The languages below are used only by the per-language engine."
-  it: "Le lingue qui sotto servono solo al motore per lingua."
+settings.engine_alignment_on:
+  en: "Precise word alignment is on for %{language}, the default language below: its wav2vec2 model places each word on the audio, so cuts fall between words. Speech in another language keeps Parakeet's approximate times. A first transcription takes longer."
+  it: "L'allineamento preciso delle parole è attivo per %{language}, la lingua predefinita qui sotto: il suo modello wav2vec2 colloca ogni parola sull'audio, così i tagli cadono tra una parola e l'altra. Il parlato in un'altra lingua conserva i tempi approssimativi di Parakeet. La prima trascrizione richiede più tempo."
+settings.engine_alignment_off:
+  en: "Precise word alignment is off: it needs the wav2vec2 model of the language spoken, to download below. Without it Parakeet still transcribes, but its word times can be up to half a second off, and cuts may clip words."
+  it: "L'allineamento preciso delle parole non è attivo: richiede il modello wav2vec2 della lingua parlata, da scaricare qui sotto. Senza, Parakeet trascrive comunque, ma i tempi delle parole possono essere sfasati fino a mezzo secondo e i tagli possono intaccare le parole."
 settings.engine_in_use:
   en: "A Parakeet transcription is going on"
   it: "È in corso una trascrizione con Parakeet"
