@@ -108,6 +108,12 @@ fn kr_kb(matrix_id: i32) -> vec2<f32> {
     return vec2<f32>(0.299, 0.114); // BT.601 (also the fallback for unhandled matrices)
 }
 
+// Constant array indices avoid a function-local array with an explicit stride.
+fn filter_id_at(filters: array<vec4<f32>, 2>, i: i32) -> f32 {
+    let group = select(filters[0], filters[1], i >= 4);
+    return group[i % 4];
+}
+
 // Applies a filter in sequence to `rgb`; the call order (see the
 // loop in `fs_main`) is the order chosen by the user. New per-pixel filters: a new
 // id (`filter_shader_id`) and a new branch here, nothing else in the pipeline.
@@ -398,10 +404,8 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         }
     }
     for (var slot = 0; slot < 8; slot = slot + 1) {
-        let group = slot / 4;
-        let lane = slot % 4;
-        let id = transform.filters[group][lane];
-        let param = transform.filter_params[group][lane];
+        let id = filter_id_at(transform.filters, slot);
+        let param = filter_id_at(transform.filter_params, slot);
         if (id > 2.5 && id < 3.5) {
             let keyed = chroma_key(rgb, param, transform.filter_extra[slot]);
             rgb = keyed.rgb;
