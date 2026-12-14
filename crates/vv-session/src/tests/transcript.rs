@@ -98,8 +98,12 @@ fn the_cache_file_and_model_are_separate_per_engine() {
     );
     assert_eq!(
         cache_file_name(7, 0, None, Engine::Parakeet).as_deref(),
-        Some("0000000000000007_0_parakeet2.json"),
-        "Parakeet's cache carries no language: it detects it"
+        Some("0000000000000007_0_parakeet3.json"),
+        "with no model to place its words"
+    );
+    assert_eq!(
+        cache_file_name(7, 0, Some(italian), Engine::Parakeet).as_deref(),
+        Some("0000000000000007_0_parakeet3_it.json")
     );
     assert_eq!(
         cache_file_name(7, 0, None, Engine::Ctc),

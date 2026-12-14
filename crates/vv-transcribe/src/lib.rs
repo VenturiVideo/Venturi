@@ -3,6 +3,7 @@
 //! cut-off words included, and places each word within a frame (20 ms). Run
 //! by tract, like the VAD.
 
+pub mod align;
 mod chunks;
 mod ctc;
 pub mod download;
@@ -79,10 +80,33 @@ fn normalized(samples: &[f32]) -> Vec<f32> {
 pub fn transcribe(
     model: &Model,
     samples: &[f32],
-    mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
+    on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
+    let pieces = each_piece(model, samples, on_progress, |offset, logits| {
+        let secs_per_frame = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
+        ctc::decode(&logits, &model.vocab)
+            .into_iter()
+            .map(|w| Word {
+                start: offset + w.start as f64 * secs_per_frame,
+                end: offset + w.end as f64 * secs_per_frame,
+                text: w.text,
+                confidence: w.confidence,
+            })
+            .collect::<Vec<_>>()
+    })?;
+    Ok(pieces.into_iter().flatten().collect())
+}
+
+/// What `read` makes of the logits of each piece of `samples` and the
+/// seconds it starts at, in order; `on_progress` as in `transcribe`.
+fn each_piece<T: Send>(
+    model: &Model,
+    samples: &[f32],
+    mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
+    read: impl Fn(f64, Vec<Vec<f32>>) -> T + Sync,
+) -> Result<Vec<T>, String> {
     let pieces = chunks::split(samples);
-    let results: Vec<Mutex<Option<Vec<Word>>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
+    let results: Vec<Mutex<Option<T>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let threads = std::thread::available_parallelism()
@@ -93,28 +117,16 @@ pub fn transcribe(
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let done_tx = done_tx.clone();
-            let (pieces, results, next, stop) = (&pieces, &results, &next, &stop);
+            let (pieces, results, next, stop, read) = (&pieces, &results, &next, &stop, &read);
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&(from, to)) = pieces.get(i) else {
                         break;
                     };
-                    let words = model.logits(normalized(&samples[from..to])).map(|logits| {
+                    let report = model.logits(normalized(&samples[from..to])).map(|logits| {
                         let offset = from as f64 / SAMPLE_RATE as f64;
-                        let secs_per_frame = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
-                        ctc::decode(&logits, &model.vocab)
-                            .into_iter()
-                            .map(|w| Word {
-                                start: offset + w.start as f64 * secs_per_frame,
-                                end: offset + w.end as f64 * secs_per_frame,
-                                text: w.text,
-                                confidence: w.confidence,
-                            })
-                            .collect()
-                    });
-                    let report = words.map(|words| {
-                        *results[i].lock().unwrap() = Some(words);
+                        *results[i].lock().unwrap() = Some(read(offset, logits));
                         to - from
                     });
                     if done_tx.send(report).is_err() {
@@ -145,6 +157,6 @@ pub fn transcribe(
     })?;
     Ok(results
         .into_iter()
-        .flat_map(|r| r.into_inner().unwrap().unwrap_or_default())
+        .filter_map(|r| r.into_inner().unwrap())
         .collect())
 }
