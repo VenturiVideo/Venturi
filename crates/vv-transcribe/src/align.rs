@@ -9,6 +9,8 @@ use crate::{Model, SAMPLE_RATE, Word, each_piece, model};
 
 /// A word is searched this far around the times its engine gave it.
 const REACH_SECS: f64 = 1.0;
+/// How often placing the words checks for a cancel.
+const FRAMES_PER_CHECK: usize = 250;
 const SECS_PER_FRAME: f64 = model::SAMPLES_PER_FRAME as f64 / SAMPLE_RATE as f64;
 
 /// Where a word's letters are, in seconds.
@@ -18,7 +20,8 @@ pub struct Placed {
     pub end: f64,
     /// Mean probability of its letters where they were placed.
     pub score: f32,
-    /// Some of the word could not be spelled (digits, in most languages):
+    /// Some of the word could not be spelled (digits in most languages,
+    /// letters the language does not write):
     /// that part is on whatever sound lies there.
     pub wild: bool,
 }
@@ -44,15 +47,16 @@ struct Frame {
 }
 
 /// Where each of `words` is in mono 16 kHz `samples`, in order;
-/// `on_progress` as in `crate::transcribe`.
+/// `on_progress` as in `crate::transcribe`. For minutes of audio, not hours:
+/// memory grows with the square of their length.
 pub fn align(
     model: &Model,
     samples: &[f32],
     words: &[Word],
     language: &str,
-    on_progress: impl FnMut(f64) -> ControlFlow<()>,
+    mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<Placed>, String> {
-    let pieces = each_piece(model, samples, on_progress, |offset, logits| {
+    let pieces = each_piece(model, samples, &mut on_progress, |offset, logits| {
         logits
             .iter()
             .enumerate()
@@ -61,7 +65,8 @@ pub fn align(
     })?;
     let frames: Vec<Frame> = pieces.into_iter().flatten().collect();
     let spell = (language == "it").then_some(italian as Spell);
-    place(&frames, words, &model.vocab, spell)
+    let secs = samples.len() as f64 / SAMPLE_RATE as f64;
+    place(&frames, words, &model.vocab, spell, || on_progress(secs))
 }
 
 fn frame(secs: f64, logits: &[f32], vocab: &Vocab) -> Frame {
@@ -84,10 +89,25 @@ fn frame(secs: f64, logits: &[f32], vocab: &Vocab) -> Frame {
     }
 }
 
-fn letters(text: &str, vocab: &Vocab) -> Vec<usize> {
-    text.chars()
-        .filter_map(|c| vocab.tokens.iter().position(|t| t.chars().eq([c])))
-        .collect()
+/// The states that say `text`, a letter each: the ones the language does not
+/// write are wild, a run of them as one.
+fn letters(text: &str, vocab: &Vocab) -> Vec<State> {
+    let token = |c: char| vocab.tokens.iter().position(|t| t.chars().eq([c]));
+    let mut states = Vec::new();
+    for c in text.chars() {
+        let said = match (token(c), c) {
+            (Some(id), _) => vec![State::Letter(id)],
+            (None, 'ς') => token('σ').map(State::Letter).into_iter().collect(),
+            (None, 'ß') => token('s').map_or(Vec::new(), |id| vec![State::Letter(id); 2]),
+            (None, _) => Vec::new(),
+        };
+        if !said.is_empty() {
+            states.extend(said);
+        } else if states.last() != Some(&State::Wild) {
+            states.push(State::Wild);
+        }
+    }
+    states
 }
 
 /// The states in speaking order, each with the word it belongs to.
@@ -99,20 +119,16 @@ fn states(words: &[Word], vocab: &Vocab, spell: Option<Spell>) -> Vec<(State, Op
             let spelled = match (part.starts_with(|c: char| c.is_ascii_digit()), spell) {
                 (false, _) => letters(&part, vocab),
                 (true, Some(spell)) => letters(&spell(&part), vocab),
-                (true, None) => Vec::new(),
+                (true, None) => vec![State::Wild],
             };
             if states.len() > before {
                 states.push((State::Blank, Some(w)));
             }
-            if spelled.is_empty() {
-                states.push((State::Wild, Some(w)));
-                continue;
-            }
-            for (i, &letter) in spelled.iter().enumerate() {
+            for (i, &state) in spelled.iter().enumerate() {
                 if i > 0 {
                     states.push((State::Blank, Some(w)));
                 }
-                states.push((State::Letter(letter), Some(w)));
+                states.push((state, Some(w)));
             }
         }
         if states.len() == before {
@@ -150,6 +166,7 @@ fn place(
     words: &[Word],
     vocab: &Vocab,
     spell: Option<Spell>,
+    mut check: impl FnMut() -> ControlFlow<()>,
 ) -> Result<Vec<Placed>, String> {
     if words.is_empty() {
         return Ok(Vec::new());
@@ -179,6 +196,9 @@ fn place(
     // States stepped forward to reach each state at each frame: 0, 1 or 2.
     let mut steps: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
     for (t, frame) in frames.iter().enumerate() {
+        if t % FRAMES_PER_CHECK == 0 && check().is_break() {
+            return Err("cancelled".into());
+        }
         let mut next = vec![f32::NEG_INFINITY; states.len()];
         let mut step = vec![0u8; states.len()];
         for s in 0..states.len() {
@@ -199,6 +219,9 @@ fn place(
         }
         best = next;
         steps.push(step);
+    }
+    if check().is_break() {
+        return Err("cancelled".into());
     }
     let last = states.len() - 1;
     let mut s = if best[last] >= best[last - 1] {

@@ -14,6 +14,7 @@ NAME.align.json (the output of the `align_words` example).
 import json
 import re
 import sys
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -33,14 +34,13 @@ VAD_MODEL = Path(__file__).parent.parent / "crates/vv-vad/model/silero_vad_16k.o
 
 
 def read_wav(path):
-    data = path.read_bytes()
-    at = data.index(b"data") + 8
-    return np.frombuffer(data[at : at + (len(data) - at) // 2 * 2], np.int16) / 32768
+    with wave.open(str(path), "rb") as wav:
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, RATE):
+            sys.exit(f"{path}: not 16-bit mono {RATE} Hz")
+        return np.frombuffer(wav.readframes(wav.getnframes()), np.int16) / 32768
 
 
 def write_wav(path, samples):
-    import wave
-
     with wave.open(str(path), "wb") as out:
         out.setnchannels(1)
         out.setsampwidth(2)

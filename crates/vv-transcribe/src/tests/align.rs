@@ -26,10 +26,14 @@ fn word(start: f64, end: f64, text: &str) -> Word {
     }
 }
 
+fn go_on() -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
 /// `[first, last]` frames of each word.
 fn spans(audio: &str, words: &[Word]) -> Vec<(usize, usize)> {
     let vocab = language("it").unwrap().vocab().unwrap();
-    place(&frames(audio, &vocab), words, &vocab, None)
+    place(&frames(audio, &vocab), words, &vocab, None, go_on)
         .unwrap()
         .iter()
         .map(|p| {
@@ -74,7 +78,7 @@ fn a_number_takes_the_sound_between_its_neighbours() {
 fn a_word_out_of_reach_of_the_audio_is_an_error() {
     let vocab = language("it").unwrap().vocab().unwrap();
     let words = [word(9.0, 9.1, "la")];
-    assert!(place(&frames("la___", &vocab), &words, &vocab, None).is_err());
+    assert!(place(&frames("la___", &vocab), &words, &vocab, None, go_on).is_err());
 }
 
 #[test]
@@ -86,6 +90,7 @@ fn the_letters_of_a_word_with_digits_are_placed_as_letters() {
         &words,
         &vocab,
         Some(italian),
+        go_on,
     )
     .unwrap();
     assert!((placed[0].start - 3.0 * SECS_PER_FRAME).abs() < 1e-6);
@@ -106,4 +111,34 @@ fn italian_numbers() {
     ] {
         assert_eq!(italian(digits), said);
     }
+}
+
+#[test]
+fn a_cancel_while_placing_is_an_error() {
+    let vocab = language("it").unwrap().vocab().unwrap();
+    let words = [word(0.0, 0.1, "la")];
+    let cancelled = place(&frames("la___", &vocab), &words, &vocab, None, || {
+        ControlFlow::Break(())
+    });
+    assert_eq!(cancelled, Err("cancelled".into()));
+}
+
+#[test]
+fn letters_written_otherwise_are_placed_as_the_vocabulary_has_them() {
+    let greek = language("el").unwrap().vocab().unwrap();
+    let spelled =
+        |c: char| State::Letter(greek.tokens.iter().position(|t| t.chars().eq([c])).unwrap());
+    assert_eq!(letters("ως", &greek), [spelled('ω'), spelled('σ')]);
+
+    let german = language("de").unwrap().vocab().unwrap();
+    assert_eq!(letters("ß", &german), letters("ss", &german));
+}
+
+#[test]
+fn a_letter_the_language_does_not_write_leaves_the_word_wild() {
+    let vocab = language("it").unwrap().vocab().unwrap();
+    let words = [word(0.0, 0.2, "laжж")];
+    let placed = place(&frames("_lae__", &vocab), &words, &vocab, None, go_on).unwrap();
+    assert!(placed[0].wild);
+    assert!((placed[0].end - 4.0 * SECS_PER_FRAME).abs() < 1e-6);
 }

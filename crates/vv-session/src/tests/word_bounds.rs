@@ -91,3 +91,31 @@ fn audio_in_another_language_keeps_the_engines_bounds() {
     let refined = refine(words.clone(), &[wrong.clone(), wrong], &[(0.0, 1.0)]);
     assert_eq!(refined, words);
 }
+
+#[test]
+fn an_end_stops_where_the_next_word_was_moved_to() {
+    let words = vec![word(0.88, 1.44, "per"), word(1.52, 1.84, "esempio")];
+    let refined = refine(
+        words,
+        &[placed(0.9, 1.2), placed(1.5, 1.7)],
+        &[(1.312, 1.792)],
+    );
+    assert_eq!(bounds(&refined), [(0.9, 1.312), (1.312, 1.792)]);
+}
+
+#[test]
+fn a_badly_placed_word_with_no_room_keeps_its_length_after_its_neighbour() {
+    let words = vec![
+        word(0.5, 1.0, "so"),
+        word(1.0, 1.2, "E"),
+        word(1.5, 1.9, "magari"),
+    ];
+    let mumbled = Placed {
+        score: 0.01,
+        ..placed(1.28, 1.3)
+    };
+    let refined = refine(words, &[placed(0.6, 1.26), mumbled, placed(1.5, 1.8)], &[]);
+    let (start, end) = bounds(&refined)[1];
+    assert_eq!(start, 1.28);
+    assert!((end - 1.48).abs() < 1e-9);
+}

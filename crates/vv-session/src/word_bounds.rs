@@ -24,69 +24,87 @@ pub(crate) fn refine(words: Vec<Word>, placed: &[Placed], sounds: &[(f64, f64)])
     if (well_placed as f64) < words.len() as f64 * MIN_PLACED {
         return words;
     }
-    let bounds: Vec<(f64, f64)> = (0..words.len())
+    let starts: Vec<f64> = (0..words.len())
         .map(|i| {
             let before = i.checked_sub(1).map(|b| &placed[b]);
             let after = placed.get(i + 1);
             if placed[i].score < MIN_SCORE {
-                badly_placed(&words[i], &placed[i], before, after)
+                badly_placed_start(&words[i], &placed[i], before, after)
             } else {
-                well_placed_bounds(&words[i], &placed[i], before, after, sounds)
+                well_placed_start(&placed[i], before, sounds)
+            }
+        })
+        .collect();
+    let ends: Vec<f64> = (0..words.len())
+        .map(|i| {
+            let following = starts.get(i + 1).copied().unwrap_or(f64::INFINITY);
+            if placed[i].score < MIN_SCORE {
+                badly_placed_end(&words[i], starts[i], following)
+            } else {
+                well_placed_end(&words[i], &placed[i], following, sounds)
             }
         })
         .collect();
     words
         .into_iter()
-        .zip(bounds)
+        .zip(starts.into_iter().zip(ends))
         .map(|(word, (start, end))| Word { start, end, ..word })
         .collect()
 }
 
-/// The engine's own bounds, kept between the neighbours' letters.
-fn badly_placed(
+/// The engine's own, kept between the neighbours' letters. With no room for
+/// the word there, where it was placed: that is always between them.
+fn badly_placed_start(
     word: &Word,
     placed: &Placed,
     before: Option<&Placed>,
     after: Option<&Placed>,
-) -> (f64, f64) {
+) -> f64 {
     let start = before.map_or(word.start, |b| word.start.max(b.end));
     let end = after.map_or(word.end, |a| word.end.min(a.start));
-    if start < end {
-        (start, end)
+    if start < end { start } else { placed.start }
+}
+
+fn badly_placed_end(word: &Word, start: f64, following: f64) -> f64 {
+    let end = if word.end > start {
+        word.end
     } else {
-        (placed.start, placed.end)
+        start + (word.end - word.start)
+    };
+    end.min(following)
+}
+
+fn sound_at(placed: &Placed, sounds: &[(f64, f64)]) -> Option<(f64, f64)> {
+    sounds
+        .iter()
+        .copied()
+        .find(|&(from, to)| from <= placed.end && placed.start <= to)
+}
+
+/// A first word's letters are marked after its onset.
+fn well_placed_start(placed: &Placed, before: Option<&Placed>, sounds: &[(f64, f64)]) -> f64 {
+    match sound_at(placed, sounds) {
+        Some((onset, _))
+            if before.is_none_or(|b| b.end < onset) && placed.start - onset < HELD_START_SECS =>
+        {
+            placed.start.min(onset)
+        }
+        _ => placed.start,
     }
 }
 
 /// CTC marks a letter when it recognizes it, short of a held vowel or of a
 /// final stop's release: its last letter only says where a word's end can
 /// be at the earliest.
-fn well_placed_bounds(
-    word: &Word,
-    placed: &Placed,
-    before: Option<&Placed>,
-    after: Option<&Placed>,
-    sounds: &[(f64, f64)],
-) -> (f64, f64) {
-    let (mut start, end) = (placed.start, placed.end);
-    let following = after.map_or(f64::INFINITY, |a| a.start);
-    let engine_end = end.max(word.end.min(following));
-    let Some(&(onset, _)) = sounds.iter().find(|&&(a, b)| a <= end && start <= b) else {
-        return (start, engine_end);
-    };
-    let first = before.is_none_or(|b| b.end < onset);
-    if first && start - onset < HELD_START_SECS {
-        start = start.min(onset);
-    }
-    let sound_end = sounds
-        .iter()
-        .rev()
-        .find(|&&(from, _)| from <= end)
+fn well_placed_end(word: &Word, placed: &Placed, following: f64, sounds: &[(f64, f64)]) -> f64 {
+    let end = placed.end;
+    let sound_end = sound_at(placed, sounds)
+        .and_then(|_| sounds.iter().rev().find(|&&(from, _)| from <= end))
         .map_or(end, |&(_, to)| to);
     if end < sound_end && sound_end < following.min(end + HELD_END_SECS) {
-        (start, sound_end)
+        sound_end
     } else {
-        (start, engine_end)
+        end.max(word.end.min(following))
     }
 }
 
