@@ -743,3 +743,9 @@ fn repeats_come_as_frame_pairs_and_text() {
     add_repeats(&mut none, [(0.0, 10.0, "go")], 25.0);
     assert_eq!(none["repeats"], json!([]));
 }
+
+#[test]
+fn analyzing_the_speech_hardly_weighs_on_a_transcription() {
+    let never_analyzed = (u64::MAX, 0);
+    assert_eq!(analysis_cost(never_analyzed, 3600.0), 36.0);
+}

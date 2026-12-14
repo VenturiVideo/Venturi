@@ -11,7 +11,8 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 /// moves (a download).
 const MIN_STEP: f64 = 0.001;
 
-/// Seconds of audio processed, of the total.
+/// Seconds of audio processed, of the total; in a transcription the rest of the
+/// work counts as the audio transcribed in the same time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub done: f64,

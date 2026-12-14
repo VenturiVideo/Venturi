@@ -104,11 +104,16 @@ fn missing_secs(
         .sum()
 }
 
-/// The seconds the speech analysis of a stream of `secs` still takes.
-fn unanalyzed_secs(key: StreamKey, secs: f64) -> f64 {
+/// What analyzing the speech takes next to transcribing the same audio, about:
+/// counted alike, a transcription would stand at half when nearly done.
+const ANALYSIS_COST: f64 = 0.01;
+
+/// The speech analysis still to do of a stream of `secs`, in seconds of
+/// transcription.
+fn analysis_cost(key: StreamKey, secs: f64) -> f64 {
     match silence::cached_speech(key) {
         Some(_) => 0.0,
-        None => secs,
+        None => secs * ANALYSIS_COST,
     }
 }
 
@@ -326,7 +331,7 @@ fn transcribe_media(
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
         let to_transcribe = missing_secs((hash, stream), engine, language, &range);
-        let to_analyze = unanalyzed_secs((hash, stream), stream_secs);
+        let to_analyze = analysis_cost((hash, stream), stream_secs);
         let mut meter = Meter::new(progress, to_transcribe + to_analyze);
         report_loading(&mut meter, to_transcribe);
         let words = vv_session::transcript::media_transcript(
@@ -345,7 +350,7 @@ fn transcribe_media(
         // unheard speech outside the asked range goes, as any other word
         // outside it would.
         let speech = silence::stream_speech(&path, (hash, stream), |secs| {
-            report_speech(&mut meter, secs)
+            report_speech(&mut meter, secs * ANALYSIS_COST)
         })
         .ok();
         let words = match speech {
@@ -432,7 +437,7 @@ fn transcribe_timeline(
                 (0..item.meta.audio_stream_count()).map(move |s| ((item.content_hash, s), secs))
             })
             .filter(|(key, _)| needs.iter().any(|n| n.key == *key))
-            .map(|(key, secs)| (key, unanalyzed_secs(key, secs)))
+            .map(|(key, secs)| (key, analysis_cost(key, secs)))
             .collect();
         let to_transcribe: f64 = needs
             .iter()
@@ -464,9 +469,10 @@ fn transcribe_timeline(
             .iter()
             .map(|n| {
                 let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
-                let speech =
-                    silence::stream_speech(&n.path, n.key, |secs| report_speech(&mut meter, secs))
-                        .ok();
+                let speech = silence::stream_speech(&n.path, n.key, |secs| {
+                    report_speech(&mut meter, secs * ANALYSIS_COST)
+                })
+                .ok();
                 meter.finish_stage(to_analyze.get(&n.key).copied().unwrap_or(0.0));
                 Ok((n.key, (words, speech)))
             })
