@@ -222,7 +222,7 @@ fn timeline_audio_levels_wait_for_the_plugin_scan() {
     };
 
     vv_plugin::set_scanning(true);
-    let Dispatch::Handled(refused) = dispatch(&mut session, levels()) else {
+    let Dispatch::Handled(refused) = dispatch(&mut session, levels(), Progress::default()) else {
         panic!("levels must be refused before rendering");
     };
     assert_eq!(
@@ -294,7 +294,7 @@ fn export_runs_in_the_background_and_reports_its_state() {
         "no export \"999\""
     );
     assert!(matches!(
-        dispatch(&mut session, ToolCall::GetProject),
+        dispatch(&mut session, ToolCall::GetProject, Progress::default()),
         crate::Dispatch::Handled(Ok(_))
     ));
 }
