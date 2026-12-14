@@ -143,7 +143,7 @@ fn parse_vocab(text: &str) -> Result<Vec<String>, String> {
 
 /// Audio of this many seconds around a piece that the preprocessor and
 /// encoder see besides the piece itself, so a word at the edge is not
-/// cut. Words starting in the padding belong to the neighbouring piece.
+/// cut. See `is_of_piece` for the words placed in it.
 const PAD: f64 = 0.2;
 
 /// Tunables of `transcribe`.
@@ -208,7 +208,7 @@ pub fn transcribe(
         let mut piece_words = piece(model, &samples[from..to])?;
         piece_words.retain(|word| {
             let start = from + word.start * SUBSAMPLE * HOP;
-            start >= piece_from && start < piece_to
+            is_of_piece(start, &word.text, piece_from..piece_to, words.last())
         });
         join_punctuation(&mut piece_words);
         for word in piece_words {
@@ -224,6 +224,28 @@ pub fn transcribe(
         }
     }
     Ok(words)
+}
+
+/// Whether a word placed at the `start` sample is `piece`'s own. After a
+/// pause the decoder places the first word early, often in the leading
+/// padding: the piece before never heard it, unless it is its `last` word
+/// again.
+fn is_of_piece(
+    start: usize,
+    text: &str,
+    piece: std::ops::Range<usize>,
+    last: Option<&crate::Word>,
+) -> bool {
+    let heard_before = last.is_some_and(|last| {
+        last.end > start as f64 / SAMPLE_RATE as f64 && bare(&last.text) == bare(text)
+    });
+    start < piece.end && (start >= piece.start || !heard_before)
+}
+
+/// The two pieces may punctuate and capitalize the same word differently.
+fn bare(text: &str) -> String {
+    text.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
 }
 
 /// A word with no alphanumeric character (like `.........`) is

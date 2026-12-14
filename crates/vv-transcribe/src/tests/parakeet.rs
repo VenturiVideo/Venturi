@@ -282,3 +282,35 @@ fn a_second_load_in_the_same_process_works() {
     load_and_transcribe();
     load_and_transcribe();
 }
+
+fn heard(start: f64, end: f64, text: &str) -> crate::Word {
+    crate::Word {
+        start,
+        end,
+        text: text.into(),
+        confidence: 1.0,
+    }
+}
+
+#[test]
+fn a_first_word_placed_early_stays_in_its_piece() {
+    let last = heard(2.56, 2.96, "esempio.");
+    let piece = 53_920..189_440;
+    assert!(is_of_piece(53_280, "Ora,", piece.clone(), Some(&last)));
+    assert!(is_of_piece(53_280, "esempio.", piece, Some(&last)));
+}
+
+#[test]
+fn a_word_starting_where_the_piece_ends_is_of_the_next_one() {
+    assert!(is_of_piece(35_519, "E", 8_000..35_520, None));
+    assert!(!is_of_piece(35_520, "E", 8_000..35_520, None));
+}
+
+#[test]
+fn a_word_both_pieces_hear_is_listed_once() {
+    let piece = 53_920..189_440;
+    for text in ["per", "per,", "Per"] {
+        let last = heard(3.2, 3.44, text);
+        assert!(!is_of_piece(52_480, "per", piece.clone(), Some(&last)));
+    }
+}
