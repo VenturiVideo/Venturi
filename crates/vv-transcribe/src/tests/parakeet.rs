@@ -314,3 +314,10 @@ fn a_word_both_pieces_hear_is_listed_once() {
         assert!(!is_of_piece(52_480, "per", piece.clone(), Some(&last)));
     }
 }
+
+#[test]
+fn a_word_repeated_right_after_itself_is_kept() {
+    // 0.1 + 0.2 is just above 0.3, the second one's start.
+    let last = heard(0.1, 0.1 + 0.2, "per.");
+    assert!(is_of_piece(4_800, "per", 8_000..96_000, Some(&last)));
+}
