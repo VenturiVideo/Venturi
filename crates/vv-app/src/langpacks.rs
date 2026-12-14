@@ -52,6 +52,11 @@ impl Langpacks {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_engine(self, engine: Engine) -> Self {
+        Self { engine, ..self }
+    }
+
     fn load(&mut self) {
         if !self.loaded {
             self.refresh();

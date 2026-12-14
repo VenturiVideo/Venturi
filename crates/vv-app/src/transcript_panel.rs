@@ -34,7 +34,7 @@ struct Job {
     progress: Option<Progress>,
     keys: Vec<StreamKey>,
     engine: Engine,
-    /// `None` under Parakeet, which detects the language itself.
+    /// See `VenturiApp::transcript_model_language`.
     language: Option<&'static Language>,
 }
 
@@ -110,7 +110,8 @@ pub(crate) struct TranscriptPanel {
     track: Option<usize>,
     /// Picked here; else the default of the settings.
     pub(crate) language: Option<&'static Language>,
-    /// The language of `streams`.
+    /// The language of `streams`: under Parakeet, the one its words are
+    /// placed with.
     streams_language: Option<&'static str>,
     /// The engine `streams` is cached under: with no CTC language installed
     /// `streams_language` is `None` for both engines.
@@ -155,9 +156,10 @@ fn audio_tracks(tl: &Timeline) -> Vec<usize> {
 
 impl TranscriptPanel {
     pub(crate) fn job_language(&self) -> Option<&'static str> {
-        self.job
-            .as_ref()
-            .map(|job| job.language.map_or(crate::langpacks::PARAKEET, |l| l.code))
+        self.job.as_ref().map(|job| match job.engine {
+            Engine::Parakeet => crate::langpacks::PARAKEET,
+            Engine::Ctc => job.language.map_or("", |l| l.code),
+        })
     }
 
     /// The cache the panel has loaded of a stream, words and the ranges
@@ -235,6 +237,29 @@ impl VenturiApp {
         }
     }
 
+    /// The language whose CTC model the engine uses: Parakeet only places
+    /// its words with it.
+    fn transcript_model_language(&mut self) -> Option<&'static Language> {
+        match self.langpacks.engine() {
+            Engine::Parakeet => self.langpacks.default_language(),
+            Engine::Ctc => self.transcript_language(),
+        }
+    }
+
+    /// Drops the streams loaded for another engine or language.
+    fn sync_transcript_streams(&mut self) {
+        let engine = self.langpacks.engine();
+        let language = self.transcript_model_language().map(|l| l.code);
+        let panel = &mut self.transcript_panel;
+        if panel.streams_language != language || panel.streams_engine != engine {
+            panel.streams_language = language;
+            panel.streams_engine = engine;
+            panel.streams.clear();
+            panel.streams_revision += 1;
+            panel.selection = None;
+        }
+    }
+
     fn start_transcription(
         &mut self,
         ctx: &egui::Context,
@@ -297,6 +322,8 @@ impl VenturiApp {
     }
 
     pub(crate) fn poll_transcription(&mut self) {
+        // Even with the tab hidden: Remove Silences reads the streams too.
+        self.sync_transcript_streams();
         let engine = self.langpacks.engine();
         let panel = &mut self.transcript_panel;
         let Some(job) = &mut panel.job else {
@@ -453,18 +480,7 @@ impl VenturiApp {
             return None;
         };
         let engine = self.langpacks.engine();
-        let language = match engine {
-            Engine::Parakeet => None,
-            Engine::Ctc => self.transcript_language(),
-        };
-        let panel = &mut self.transcript_panel;
-        if panel.streams_language != language.map(|l| l.code) || panel.streams_engine != engine {
-            panel.streams_language = language.map(|l| l.code);
-            panel.streams_engine = engine;
-            panel.streams.clear();
-            panel.streams_revision += 1;
-            panel.selection = None;
-        }
+        let language = self.transcript_model_language();
         if language.is_none() && engine == Engine::Ctc {
             let action = self.transcript_header(ui, timeline_id, track, None, 0.0);
             if action.open_settings {
@@ -506,7 +522,9 @@ impl VenturiApp {
         if !missing.is_empty() && panel.job.is_none() && panel.auto == Some(here) {
             self.start_transcription(ui.ctx(), engine, language, missing);
         } else {
-            let action = self.transcript_header(ui, timeline_id, track, language, missing_secs);
+            // Parakeet detects the language itself: none to pick.
+            let picked = language.filter(|_| engine == Engine::Ctc);
+            let action = self.transcript_header(ui, timeline_id, track, picked, missing_secs);
             if action.transcribe {
                 self.transcript_panel.auto = Some(here);
                 self.start_transcription(ui.ctx(), engine, language, missing);

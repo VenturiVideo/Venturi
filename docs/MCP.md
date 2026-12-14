@@ -380,7 +380,10 @@ language itself, so `language` is ignored and the response's `language` is
 then `null`; it keeps false starts and repeated takes. Its punctuation is
 a guess at every pause, so `transcribe` leaves it out, with the capital it
 puts after a guessed sentence end. Word times are accurate to about 20 ms with the per-language
-models, about 0.1 s with Parakeet (its frames are 80 ms).
+models. Parakeet's own times are when its decoder wrote a word, up to half
+a second off its sound: with a language model installed, the default one
+places Parakeet's words on the audio. Audio in another
+language keeps Parakeet's times.
 
 - **Verbatim, with times to about 20 ms.** The per-language models are CTC
   ones, one per language (for Italian
@@ -399,8 +402,8 @@ models, about 0.1 s with Parakeet (its frames are 80 ms).
   its clips play. On a media, pass the clips' `source_in`/`source_out` as
   `start`/`end` rather than the whole file. Edges are heard with a second of
   margin, so words there come out whole.
-- **It is cached.** Per media file (by content), stream and language — no
-  language with Parakeet, whose cache file is per media alone — in
+- **It is cached.** Per media file (by content), stream and language — with
+  Parakeet, the one its words are placed with — in
   `$XDG_CACHE_HOME/venturi/transcripts`, shared with the editor's
   Transcript panel: what the panel shows answers at once. Asking again for a range already
   transcribed answers at once, and a range overlapping one transcribed only
@@ -409,7 +412,8 @@ models, about 0.1 s with Parakeet (its frames are 80 ms).
 - **Cost.** Each model is downloaded once from Hugging Face, into
   `$XDG_CACHE_HOME/venturi/models` (1.2 GB for each language's). The
   per-language models run on the CPU, at about 5× real time on a desktop
-  machine; Parakeet runs on the GPU and falls back to the CPU. Loading the
+  machine, also to place Parakeet's words; Parakeet runs on the GPU and
+  falls back to the CPU. Loading the
   model takes a few seconds per call.
 - **Cut with media frames.** On a media transcript, `delete_ranges` with
   `media_id` takes those frames as they are and finds the material on the

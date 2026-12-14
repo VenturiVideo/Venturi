@@ -237,7 +237,7 @@ fn is_of_piece(
     last: Option<&crate::Word>,
 ) -> bool {
     let heard_before = last.is_some_and(|last| {
-        last.end > start as f64 / SAMPLE_RATE as f64 && bare(&last.text) == bare(text)
+        (last.end * SAMPLE_RATE as f64).round() as usize > start && bare(&last.text) == bare(text)
     });
     start < piece.end && (start >= piece.start || !heard_before)
 }
