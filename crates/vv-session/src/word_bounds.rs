@@ -24,54 +24,40 @@ pub(crate) fn refine(words: Vec<Word>, placed: &[Placed], sounds: &[(f64, f64)])
     if (well_placed as f64) < words.len() as f64 * MIN_PLACED {
         return words;
     }
-    let starts: Vec<f64> = (0..words.len())
-        .map(|i| {
-            let before = i.checked_sub(1).map(|b| &placed[b]);
-            let after = placed.get(i + 1);
-            if placed[i].score < MIN_SCORE {
-                badly_placed_start(&words[i], &placed[i], before, after)
-            } else {
-                well_placed_start(&placed[i], before, sounds)
-            }
-        })
-        .collect();
-    let ends: Vec<f64> = (0..words.len())
-        .map(|i| {
-            let following = starts.get(i + 1).copied().unwrap_or(f64::INFINITY);
-            if placed[i].score < MIN_SCORE {
-                badly_placed_end(&words[i], starts[i], following)
-            } else {
-                well_placed_end(&words[i], &placed[i], following, sounds)
-            }
-        })
-        .collect();
-    words
-        .into_iter()
-        .zip(starts.into_iter().zip(ends))
-        .map(|(word, (start, end))| Word { start, end, ..word })
-        .collect()
+    // From the last word back: a word ends before where the next one was
+    // moved to.
+    let mut following = f64::INFINITY;
+    let mut refined = words;
+    for (i, word) in refined.iter_mut().enumerate().rev() {
+        let before = i.checked_sub(1).map(|b| &placed[b]);
+        (word.start, word.end) = if placed[i].score < MIN_SCORE {
+            badly_placed(word, &placed[i], before, following)
+        } else {
+            (
+                well_placed_start(&placed[i], before, sounds),
+                well_placed_end(word, &placed[i], following, sounds),
+            )
+        };
+        following = word.start;
+    }
+    refined
 }
 
-/// The engine's own, kept between the neighbours' letters. With no room for
-/// the word there, where it was placed: that is always between them.
-fn badly_placed_start(
+/// The engine's own bounds, kept between the neighbours. With no room there,
+/// its length from where it was placed: that is always between them.
+fn badly_placed(
     word: &Word,
     placed: &Placed,
     before: Option<&Placed>,
-    after: Option<&Placed>,
-) -> f64 {
+    following: f64,
+) -> (f64, f64) {
     let start = before.map_or(word.start, |b| word.start.max(b.end));
-    let end = after.map_or(word.end, |a| word.end.min(a.start));
-    if start < end { start } else { placed.start }
-}
-
-fn badly_placed_end(word: &Word, start: f64, following: f64) -> f64 {
-    let end = if word.end > start {
-        word.end
-    } else {
-        start + (word.end - word.start)
-    };
-    end.min(following)
+    let end = word.end.min(following);
+    if start < end {
+        return (start, end);
+    }
+    let end = placed.end.max(placed.start + (word.end - word.start));
+    (placed.start, end.min(following))
 }
 
 fn sound_at(placed: &Placed, sounds: &[(f64, f64)]) -> Option<(f64, f64)> {

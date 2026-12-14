@@ -2,7 +2,7 @@
 NAME.wav (mono 16 kHz), NAME.parakeet.json (the transcript cache) and
 NAME.align.json (the output of the `align_words` example).
 
-    uv run --with numpy --with onnxruntime scripts/bench_alignment.py DIR
+    uv run --python '>=3.12' --with numpy --with onnxruntime scripts/bench_alignment.py DIR
         prints the figures and writes DIR/bounds.json
     ... DIR splice VARIANT
         writes DIR/splice-VARIANT.wav: the audio on each side of every word

@@ -119,3 +119,60 @@ fn a_badly_placed_word_with_no_room_keeps_its_length_after_its_neighbour() {
     assert_eq!(start, 1.28);
     assert!((end - 1.48).abs() < 1e-9);
 }
+
+#[test]
+fn a_badly_placed_word_fits_before_where_the_next_one_was_moved_to() {
+    let words = vec![
+        word(0.5, 0.8, "so"),
+        word(1.4, 1.6, "E"),
+        word(1.7, 1.9, "magari"),
+    ];
+    let mumbled = Placed {
+        score: 0.01,
+        ..placed(1.0, 1.1)
+    };
+    let refined = refine(
+        words,
+        &[placed(0.5, 0.8), mumbled, placed(1.5, 1.6)],
+        &[(1.3, 1.65)],
+    );
+    let (start, end) = bounds(&refined)[1];
+    assert_eq!(start, 1.0);
+    assert!((end - 1.2).abs() < 1e-9);
+}
+
+#[test]
+fn bounds_are_never_reversed_nor_overlap() {
+    let mut seed = 7u64;
+    let mut up_to = |max: f64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 33) as f64 / (1u64 << 31) as f64 * max
+    };
+    for _ in 0..20_000 {
+        let (mut words, mut letters, mut sounds) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut heard, mut at, mut sound) = (0.0, 0.0, 0.0);
+        for _ in 0..6 {
+            let start = heard + up_to(0.4);
+            heard = start + 0.08 + up_to(0.5);
+            words.push(word(start, heard, "a"));
+            let start = at + up_to(0.4);
+            at = start + 0.02 + up_to(0.4);
+            letters.push(Placed {
+                score: if up_to(1.0) < 0.3 { 0.01 } else { 1.0 },
+                ..placed(start, at)
+            });
+            let start = sound + 0.03 + up_to(0.5);
+            sound = start + 0.03 + up_to(0.8);
+            sounds.push((start, sound));
+        }
+        if letters.iter().filter(|p| p.score == 1.0).count() < 3 {
+            continue;
+        }
+        let refined = bounds(&refine(words, &letters, &sounds));
+        assert!(
+            refined.iter().all(|(start, end)| start < end),
+            "{refined:?}"
+        );
+        assert!(refined.windows(2).all(|w| w[0].1 <= w[1].0), "{refined:?}");
+    }
+}
