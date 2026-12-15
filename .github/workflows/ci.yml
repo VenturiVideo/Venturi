@@ -29,10 +29,11 @@ jobs:
             clang clang-devel \
             wayland-devel libxkbcommon-devel libxkbcommon-x11 libX11-devel \
             vulkan-loader-devel mesa-vulkan-drivers \
-            alsa-lib-devel \
-            zstd
-          # zstd above: the image's binary must match the libzstd dnf upgrades,
-          # or tar fails and rust-cache never saves.
+            alsa-lib-devel
+          # The image's zstd binary must match the libzstd dnf just upgraded,
+          # or rust-cache's tar fails and the cache is silently never saved.
+          dnf upgrade -y zstd
+          echo ok | zstdmt -q | zstd -dq
           # No sound card on the runner: a null device keeps cpal happy.
           printf 'pcm.!default {\n  type null\n}\nctl.!default {\n  type null\n}\n' \
             > /etc/asound.conf
