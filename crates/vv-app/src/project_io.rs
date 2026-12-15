@@ -48,6 +48,7 @@ pub(crate) enum DialogKind {
     RelinkMedia(Vec<MediaId>),
     RelinkLibraryAsset(String),
     RecordingFolder,
+    CacheFolder(&'static str),
 }
 
 pub(crate) enum DialogOutcome {
@@ -332,6 +333,9 @@ impl VenturiApp {
             (DialogKind::RecordingFolder, DialogOutcome::File(Some(path))) => {
                 self.settings.recording_dir = Some(path);
                 self.persist_settings();
+            }
+            (DialogKind::CacheFolder(name), DialogOutcome::File(Some(path))) => {
+                self.set_cache_dir(name, Some(path));
             }
             (DialogKind::ExportOtio(timeline_id), DialogOutcome::File(Some(path))) => {
                 self.export_otio_to(timeline_id, &path);
@@ -1095,7 +1099,6 @@ impl VenturiApp {
         }
         if self.proxy_worker.as_ref().map(|w| w.quality()) != proxy {
             self.proxy_worker = None;
-            self.proxy_paused_for_export = false;
         }
         let Some(quality) = proxy else {
             return;
@@ -1122,6 +1125,10 @@ impl VenturiApp {
         let worker = self
             .proxy_worker
             .get_or_insert_with(|| proxy_worker::ProxyWorker::spawn(quality));
+        // A worker replaced during an export must not slow it down either.
+        if self.proxy_paused_for_export {
+            worker.set_paused(true);
+        }
         for (path, content_hash, frames) in media {
             worker.enqueue(path, content_hash, frames);
         }
