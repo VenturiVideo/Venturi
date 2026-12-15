@@ -12,6 +12,10 @@ use crate::langpacks::{Langpacks, PARAKEET};
 use crate::properties_panel::preview_combo;
 use crate::settings::{Action, Keymap, Settings, Shortcut};
 
+#[cfg(test)]
+#[path = "tests/settings_dialog.rs"]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     General,
@@ -829,7 +833,3 @@ fn playback_section(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     });
     changed
 }
-
-#[cfg(test)]
-#[path = "tests/settings_dialog.rs"]
-mod tests;
