@@ -4376,6 +4376,17 @@ fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
         timeline_ui::MediaDropTarget::Default,
     );
     assert!(app.has_unsaved_changes());
+    let title_ref = app.session.project.timelines[id]
+        .tracks
+        .iter()
+        .enumerate()
+        .find_map(|(track, t)| {
+            t.clips
+                .iter()
+                .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+                .map(|c| (id, track, c.id))
+        })
+        .unwrap();
     let ctx = egui::Context::default();
     let mut text = String::new();
     let mut previous = ctx.run_ui(Default::default(), |ui| {
@@ -4408,25 +4419,35 @@ fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
         assert_eq!(ctx.egui_wants_keyboard_input(), focus);
         app.handle_shortcuts(ui);
         ui.add(egui::TextEdit::multiline(&mut text));
+        // What the properties panel applies later in the same frame.
+        let title = vv_core::TitleParams {
+            content: vv_core::Keyframed::constant("Edited".into()),
+            ..Default::default()
+        };
+        app.session
+            .apply(properties_panel::set_title(title_ref, title));
     });
     output.textures_delta.clear();
+    app.save_if_requested();
     assert!(app.project_error.is_none(), "{:?}", app.project_error);
     let on_disk = vv_core::load_project(&path).unwrap();
     let timeline = &on_disk.timelines[id];
     let saved_gain = timeline.tracks[0].clips[0].effects.gain_db.default;
-    let has_title = timeline
+    let saved_title = timeline
         .tracks
         .iter()
         .flat_map(|t| &t.clips)
-        .any(|c| matches!(c.source, vv_core::ClipSource::Text));
+        .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+        .and_then(|c| c.effects.title.as_ref())
+        .map(|t| t.content.default.clone());
     if plain && focus {
         assert_eq!(saved_gain, 0.0);
-        assert!(!has_title);
+        assert_eq!(saved_title, None);
         assert!(app.has_unsaved_changes());
         return;
     }
     assert_eq!(saved_gain, -3.0);
-    assert!(has_title);
+    assert_eq!(saved_title.as_deref(), Some("Edited"));
     assert!(!app.has_unsaved_changes());
 }
 
