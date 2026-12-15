@@ -390,9 +390,6 @@ action.export:
 action.open_settings:
   en: Settings
   it: Impostazioni
-action.reset_ui_scale:
-  en: Reset interface scale
-  it: Ripristina scala interfaccia
 action.zoom_in:
   en: Zoom timeline in
   it: Zoom avanti timeline

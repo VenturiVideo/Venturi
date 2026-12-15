@@ -139,44 +139,6 @@ fn invalid_or_extreme_saved_scales_are_recoverable() {
 }
 
 #[test]
-fn the_app_reset_shortcut_can_be_reassigned() {
-    let ctx = egui::Context::default();
-    configure(&ctx);
-    ctx.set_zoom_factor(2.0);
-    ctx.run_ui(egui::RawInput::default(), |_| {})
-        .textures_delta
-        .clear();
-    let mut app = crate::VenturiApp::default();
-    app.settings.keymap.assign(
-        crate::settings::Action::ResetUiScale,
-        Some(0),
-        crate::settings::Shortcut::ctrl(egui::Key::Num9),
-    );
-    for (key, expected) in [(egui::Key::Num0, 2.0), (egui::Key::Num9, 1.0)] {
-        let input = egui::RawInput {
-            events: vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::COMMAND,
-                },
-            ],
-            ..Default::default()
-        };
-        ctx.run_ui(input, |ui| app.handle_shortcuts(ui))
-            .textures_delta
-            .clear();
-        ctx.run_ui(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        assert_eq!(ctx.zoom_factor(), expected);
-    }
-}
-
-#[test]
 fn appearance_controls_are_translated() {
     for locale in rust_i18n::available_locales!() {
         for key in [

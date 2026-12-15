@@ -1,10 +1,10 @@
-//! Application zoom; eframe persists it with egui's memory.
+//! eframe persists the interface scale with egui's memory.
 
 const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.2..=5.0;
 const PRESETS: [u32; 5] = [75, 100, 125, 150, 200];
 
 pub(crate) fn configure(ctx: &egui::Context) {
-    // Ctrl/Cmd +/- belongs to the timeline; reset stays in the app keymap.
+    // Ctrl/Cmd +/- belongs to the timeline.
     ctx.options_mut(|options| {
         options.zoom_with_keyboard = false;
         if !options.zoom_factor.is_finite() || options.zoom_factor <= 0.0 {
