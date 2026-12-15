@@ -1,11 +1,11 @@
 use super::*;
 
 #[derive(Debug)]
-struct DroppedClip;
+struct DroppedClip(std::path::PathBuf);
 
 impl egui::DroppedFile for DroppedClip {
     fn path(&self) -> &std::path::Path {
-        std::path::Path::new("native-panel-clip.mp4")
+        &self.0
     }
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
@@ -50,7 +50,8 @@ fn docked_panels_remain_visible_on_embedded_backends() {
 #[test]
 fn child_file_drops_reach_the_root_once_even_without_keyboard_focus() {
     let ctx = Context::default();
-    let file: egui::DroppedFileHandle = std::sync::Arc::new(DroppedClip);
+    let file: egui::DroppedFileHandle =
+        std::sync::Arc::new(DroppedClip("native-panel-clip.mp4".into()));
     let mut output = ctx.run_ui(
         RawInput {
             focused: false,
@@ -269,4 +270,44 @@ fn editing_panel_text_does_not_forward_delete_to_the_timeline() {
         .unwrap();
     assert_eq!(forwarded.source, Some("audio_mixer"));
     assert!(forwarded.events.is_empty() && forwarded.keys.is_empty());
+}
+
+#[test]
+fn detached_media_drop_hits_the_library_in_child_coordinates() {
+    let dir = vv_media::test_support::TempDir::new("panel-drop");
+    let path = dir.join("sample.wav");
+    vv_media::test_support::ffmpeg(&["-f", "lavfi", "-i", "sine=duration=0.1"], &path);
+    let ctx = Context::default();
+    let mut app = crate::VenturiApp::default();
+    app.library = crate::library::Library::open(dir.join("library"));
+    app.library_ui.tab = crate::library_ui::PoolTab::Library;
+    app.settings.panels.docked_windows[0].detached = true;
+    app.library_ui.area = Some(Rect::from_min_max(
+        egui::pos2(10.0, 10.0),
+        egui::pos2(210.0, 210.0),
+    ));
+    let child = RawInput {
+        events: vec![Event::PointerMoved(egui::pos2(80.0, 90.0))],
+        dropped_files: vec![std::sync::Arc::new(DroppedClip(path))],
+        ..Default::default()
+    };
+    ctx.run_ui(child, |ui| record_input(ui, "media_pool"))
+        .textures_delta
+        .clear();
+    let mut root = RawInput {
+        events: vec![Event::PointerMoved(egui::pos2(500.0, 500.0))],
+        ..Default::default()
+    };
+    forward_to_root(&ctx, &mut root);
+    ctx.run_ui(root, |ui| app.poll_dropped_files(ui.ctx()))
+        .textures_delta
+        .clear();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.library.pending().next().is_some() {
+        assert!(app.library.poll().is_empty());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.library.assets.len(), 1);
+    assert!(app.session.project.media_pool.is_empty());
 }
