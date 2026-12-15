@@ -26,6 +26,7 @@ pub(crate) fn show(ui: &mut egui::Ui) {
         changed |= ui
             .add(
                 egui::DragValue::new(&mut percent)
+                    .update_while_editing(false)
                     .range(*SCALE_RANGE.start() * 100.0..=*SCALE_RANGE.end() * 100.0)
                     .speed(1.0)
                     .suffix("%"),

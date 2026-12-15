@@ -73,6 +73,33 @@ fn scale_presets_and_reset_work_at_native_and_high_dpi() {
     }
 }
 
+#[test]
+fn custom_scale_keeps_the_decimal_point_between_keystrokes() {
+    let ctx = egui::Context::default();
+    configure(&ctx);
+    let mut output = draw(&ctx, vec![], 1.0);
+    output.textures_delta.clear();
+    click(&ctx, text_center(&output.shapes, "100"), 1.0);
+    let frame = |events| draw(&ctx, events, 1.0).textures_delta.clear();
+    frame(vec![]);
+    for ch in "106.5".chars() {
+        frame(vec![egui::Event::Text(ch.to_string())]);
+    }
+    frame(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    frame(vec![]);
+    assert!(
+        (ctx.zoom_factor() - 1.065).abs() < 0.0001,
+        "expected 106.5%, got {}%",
+        ctx.zoom_factor() * 100.0
+    );
+}
+
 #[derive(Default)]
 struct Storage(std::collections::HashMap<String, String>);
 
