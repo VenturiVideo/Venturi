@@ -58,7 +58,10 @@ fn the_gpu_gives_the_logits_of_the_cpu() {
         .iter()
         .flatten()
         .zip(gpu.iter().flatten())
-        .map(|(a, b)| (a - b).abs())
+        .map(|(a, b)| {
+            assert!(a.is_finite() && b.is_finite(), "logits {a} and {b}");
+            (a - b).abs()
+        })
         .fold(0.0, f32::max);
     eprintln!("largest logit difference: {worst}");
     assert!(worst < 5e-2, "largest logit difference {worst}");

@@ -62,7 +62,6 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
-/// `VV_DEVICE`: `cpu` (default) or `gpu`.
 fn device() -> Result<vv_transcribe::Device, String> {
     match std::env::var("VV_DEVICE").as_deref().unwrap_or("cpu") {
         "cpu" => Ok(vv_transcribe::Device::Cpu),

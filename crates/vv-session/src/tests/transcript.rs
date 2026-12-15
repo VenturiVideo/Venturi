@@ -84,8 +84,13 @@ fn long_gaps_are_cut_into_windows() {
 
 #[test]
 fn a_stream_needed_twice_is_planned_once() {
-    // A hash no cache file has: nothing is transcribed of it.
-    let key = (0x5eed_0000_0000_0151, 0);
+    // A hash of its own per run, so no cache file holds it.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        ^ (u64::from(std::process::id()) << 32);
+    let key = (unique, 0);
     let need = |ranges: Vec<Range<f64>>| Need {
         key,
         path: PathBuf::from("speech.wav"),

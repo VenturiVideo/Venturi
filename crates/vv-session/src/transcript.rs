@@ -462,28 +462,59 @@ fn engine_files(
     }
 }
 
-/// `words` heard in `samples`, placed on the audio by the CTC `model`;
-/// with their own times if that fails, unless cancelled.
+/// The CTC model of a batch. A window that fails on the GPU is tried
+/// again on the CPU, which then does the rest.
+struct Ctc {
+    model: Arc<vv_transcribe::Model>,
+    weights: PathBuf,
+    language: &'static Language,
+}
+
+impl Ctc {
+    fn load(weights: PathBuf, language: &'static Language) -> Result<Self, String> {
+        Ok(Self {
+            model: crate::transcript_models::ctc(&weights, language)?,
+            weights,
+            language,
+        })
+    }
+
+    fn run<T>(
+        &mut self,
+        cancelled: &std::cell::Cell<bool>,
+        mut work: impl FnMut(&vv_transcribe::Model) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match work(&self.model) {
+            Err(e) if !cancelled.get() && self.model.device() == vv_transcribe::Device::Gpu => {
+                eprintln!("[ctc] failed on the GPU ({e}); going on on the CPU");
+                self.model = crate::transcript_models::ctc_on_cpu(&self.weights, self.language)?;
+                work(&self.model)
+            }
+            result => result,
+        }
+    }
+}
+
+/// `words` heard in `samples`, placed on the audio by the CTC model; with
+/// their own times if that fails, unless cancelled.
 #[cfg(feature = "parakeet-webgpu")]
 fn place_words(
-    model: &vv_transcribe::Model,
-    language: &Language,
+    ctc: &mut Ctc,
+    cancelled: &std::cell::Cell<bool>,
     samples: &[f32],
     words: Vec<Word>,
     mut on_progress: impl FnMut(f64) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let mut cancelled = false;
-    let placed = vv_transcribe::align::align(model, samples, &words, language.code, |secs| {
-        let flow = on_progress(secs);
-        cancelled = flow.is_break();
-        flow
+    let code = ctc.language.code;
+    let placed = ctc.run(cancelled, |model| {
+        vv_transcribe::align::align(model, samples, &words, code, &mut on_progress)
     });
     match placed {
         Ok(placed) => {
             let sounds = crate::silence::speech_sounds(samples)?;
             Ok(crate::word_bounds::refine(words, &placed, &sounds))
         }
-        Err(e) if cancelled => Err(e),
+        Err(e) if cancelled.get() => Err(e),
         Err(e) => {
             eprintln!("[parakeet] words not aligned ({e}): keeping their times");
             Ok(words)
@@ -687,25 +718,31 @@ pub fn transcribe(
         cancelled.set(cancelled.get() || flow.is_break());
         flow
     };
+    // A failure stops nothing but its window: the first one of a stream is
+    // kept, a cancel stops everything.
+    let failed = |todo: &mut Todo, e: String| -> Result<(), String> {
+        if cancelled.get() {
+            return Err(e);
+        }
+        todo.error.get_or_insert(e);
+        Ok(())
+    };
     match files {
         EngineFiles::Ctc(weights, language) => {
-            let ctc = crate::transcript_models::ctc(&weights, language)?;
+            let mut ctc = Ctc::load(weights, language)?;
             let mut done = 0.0;
             for todo in &mut todos {
                 for window in todo.windows.clone() {
-                    let result = todo.samples(window).and_then(|samples| {
-                        vv_transcribe::transcribe(&ctc, &samples, |secs| {
-                            report(done + window.done(secs))
+                    let words = todo.samples(window).and_then(|samples| {
+                        ctc.run(&cancelled, |model| {
+                            vv_transcribe::transcribe(model, &samples, |secs| {
+                                report(done + window.done(secs))
+                            })
                         })
                     });
                     done += window.secs();
-                    let saved = result.and_then(|words| todo.save(&model, window, words));
-                    if let Err(e) = saved {
-                        if cancelled.get() {
-                            return Err(e);
-                        }
-                        todo.error = Some(e);
-                        break;
+                    if let Err(e) = words.and_then(|words| todo.save(&model, window, words)) {
+                        failed(todo, e)?;
                     }
                 }
             }
@@ -724,7 +761,7 @@ pub fn transcribe(
             let mut done = 0.0;
             for (i, todo) in todos.iter_mut().enumerate() {
                 for window in todo.windows.clone() {
-                    let result = todo.samples(window).and_then(|samples| {
+                    let words = todo.samples(window).and_then(|samples| {
                         vv_transcribe::parakeet::transcribe(
                             &parakeet,
                             &samples,
@@ -733,7 +770,7 @@ pub fn transcribe(
                         )
                     });
                     done += window.secs();
-                    let saved = result.and_then(|words| match align {
+                    let saved = words.and_then(|words| match align {
                         Some(_) => {
                             heard.push((i, window, words));
                             Ok(())
@@ -741,39 +778,24 @@ pub fn transcribe(
                         None => todo.save(&model, window, words),
                     });
                     if let Err(e) = saved {
-                        if cancelled.get() {
-                            return Err(e);
-                        }
-                        todo.error = Some(e);
-                        break;
+                        failed(todo, e)?;
                     }
                 }
             }
             drop(parakeet);
             if let Some((weights, language)) = align {
-                let ctc = crate::transcript_models::ctc(&weights, language)?;
-                // The windows heard before a stream failed are still placed.
-                let mut failed = vec![false; todos.len()];
+                let mut ctc = Ctc::load(weights, language)?;
                 let mut done = 0.0;
                 for (i, window, words) in heard {
-                    done += window.secs();
-                    if failed[i] {
-                        continue;
-                    }
                     let todo = &mut todos[i];
-                    let start = done - window.secs();
-                    let result = todo.samples(window).and_then(|samples| {
-                        place_words(&ctc, language, &samples, words, |secs| {
-                            report((total + start + window.done(secs)) * share)
+                    let words = todo.samples(window).and_then(|samples| {
+                        place_words(&mut ctc, &cancelled, &samples, words, |secs| {
+                            report((total + done + window.done(secs)) * share)
                         })
                     });
-                    let saved = result.and_then(|words| todo.save(&model, window, words));
-                    if let Err(e) = saved {
-                        if cancelled.get() {
-                            return Err(e);
-                        }
-                        todo.error.get_or_insert(e);
-                        failed[i] = true;
+                    done += window.secs();
+                    if let Err(e) = words.and_then(|words| todo.save(&model, window, words)) {
+                        failed(todo, e)?;
                     }
                 }
             }

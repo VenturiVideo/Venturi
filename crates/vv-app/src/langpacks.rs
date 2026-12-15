@@ -96,7 +96,6 @@ impl Langpacks {
         }
     }
 
-    /// Where the models run, as last read from disk.
     pub(crate) fn device(&mut self) -> Device {
         self.load();
         self.device.unwrap_or(Device::Cpu)
@@ -105,7 +104,10 @@ impl Langpacks {
     pub(crate) fn set_device(&mut self, device: Device) {
         match transcript_models::set_device(device) {
             // `VV_TRANSCRIBE_DEVICE` overrides the choice.
-            Ok(()) => self.device = Some(transcript_models::device()),
+            Ok(()) => {
+                self.device = Some(transcript_models::device());
+                self.error = None;
+            }
             Err(e) => self.error = Some(e),
         }
     }
@@ -117,7 +119,10 @@ impl Langpacks {
 
     pub(crate) fn set_keep_loaded(&mut self, keep: bool) {
         match transcript_models::set_keep_loaded(keep) {
-            Ok(()) => self.keep_loaded = keep,
+            Ok(()) => {
+                self.keep_loaded = keep;
+                self.error = None;
+            }
             Err(e) => self.error = Some(e),
         }
     }
