@@ -762,6 +762,8 @@ impl VenturiApp {
     /// one goes, the first timeline opens.
     pub(crate) fn reset_for_replaced_project(&mut self) {
         self.seen_epoch = self.session.epoch();
+        // Meant for the old project: the new one would get a Save As.
+        self.save_requested = false;
         let project = &self.session.project;
         self.timeline_id = project
             .view
