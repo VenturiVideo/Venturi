@@ -1,7 +1,8 @@
 //! `align_words speech.wav transcript.json [weights dir]`: places the words of
 //! a cached transcript on the audio and prints them as JSON, one
 //! `[start, end, score, wild]` per word. The WAV is 16-bit mono 16 kHz;
-//! `VV_LANGUAGE` picks the model, default `it`.
+//! `VV_LANGUAGE` picks the model, default `it`; `VV_DEVICE` `cpu` or `gpu`
+//! (with a Parakeet feature), default `cpu`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -35,7 +36,10 @@ fn main() -> Result<(), String> {
     let language =
         vv_transcribe::language(&std::env::var("VV_LANGUAGE").unwrap_or_else(|_| "it".into()))
             .ok_or("unknown VV_LANGUAGE")?;
-    let model = vv_transcribe::Model::load(&dir.join(language.weights_file_name()), language)?;
+    let started = Instant::now();
+    let model =
+        vv_transcribe::Model::load(&dir.join(language.weights_file_name()), language, device()?)?;
+    eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
     let started = Instant::now();
     let placed =
         vv_transcribe::align::align(&model, &samples, &transcript.words, language.code, |_| {
@@ -56,6 +60,15 @@ fn main() -> Result<(), String> {
         serde_json::to_string(&rows).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+/// `VV_DEVICE`: `cpu` (default) or `gpu`.
+fn device() -> Result<vv_transcribe::Device, String> {
+    match std::env::var("VV_DEVICE").as_deref().unwrap_or("cpu") {
+        "cpu" => Ok(vv_transcribe::Device::Cpu),
+        "gpu" => Ok(vv_transcribe::Device::Gpu),
+        other => Err(format!("unknown VV_DEVICE {other:?}")),
+    }
 }
 
 /// The payload of the `data` chunk, walking the RIFF chunks.

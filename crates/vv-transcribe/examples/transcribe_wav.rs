@@ -1,6 +1,7 @@
 //! `cargo run --release -p vv-transcribe --example transcribe_wav -- speech.wav [weights dir]`
 //! with a 16-bit mono 16 kHz WAV: prints one word per line. `VV_LANGUAGE`
-//! picks the model, default `it`.
+//! picks the model, default `it`; `VV_DEVICE` `cpu` or `gpu` (with a
+//! Parakeet feature), default `cpu`.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -33,7 +34,7 @@ fn main() -> Result<(), String> {
         eprint!("\rdownloading {}/{} MB", done >> 20, total >> 20);
         ControlFlow::Continue(())
     })?;
-    let model = vv_transcribe::Model::load(&weights, language)?;
+    let model = vv_transcribe::Model::load(&weights, language, device()?)?;
     eprintln!("model loaded in {:.1}s", started.elapsed().as_secs_f64());
     let started = Instant::now();
     let words = vv_transcribe::transcribe(&model, &samples, |_| ControlFlow::Continue(()))?;
@@ -49,6 +50,15 @@ fn main() -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `VV_DEVICE`: `cpu` (default) or `gpu`.
+fn device() -> Result<vv_transcribe::Device, String> {
+    match std::env::var("VV_DEVICE").as_deref().unwrap_or("cpu") {
+        "cpu" => Ok(vv_transcribe::Device::Cpu),
+        "gpu" => Ok(vv_transcribe::Device::Gpu),
+        other => Err(format!("unknown VV_DEVICE {other:?}")),
+    }
 }
 
 /// The payload of the `data` chunk, walking the RIFF chunks.

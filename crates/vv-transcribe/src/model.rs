@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::Device;
 use crate::languages::{Language, Vocab};
 
 use serde::Deserialize;
@@ -129,18 +130,23 @@ pub(crate) fn weight_norm_last_axis(g: &[f32], v: &mut [f32]) {
     }
 }
 
-pub(crate) type Plan = Arc<TypedSimplePlan>;
+enum Runner {
+    Tract(Arc<TypedSimplePlan>),
+    #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+    /// `Session::run` needs `&mut self`.
+    Ort(Mutex<ort::session::Session>),
+}
 
 /// The model ready to run, shareable across threads.
 #[derive(Clone)]
 pub struct Model {
-    pub(crate) plan: Plan,
+    runner: Arc<Runner>,
     pub(crate) vocab: Arc<Vocab>,
 }
 
 impl Model {
     /// `weights`: the model.safetensors of `language`.
-    pub fn load(weights: &Path, language: &Language) -> Result<Self, String> {
+    pub fn load(weights: &Path, language: &Language, device: Device) -> Result<Self, String> {
         let vocab = language.vocab()?;
         let onnx = tract_onnx::onnx();
         let mut proto = onnx
@@ -168,60 +174,120 @@ impl Model {
         }
         drop(weights);
         resize_output(graph, vocab.tokens.len());
-        let plan = onnx
-            .model_for_proto_model(&proto)
-            .and_then(|model| {
-                drop(proto);
-                let samples = model.symbols.sym("samples");
-                model
-                    .with_input_fact(0, f32::fact(&[1.to_dim(), samples.to_dim()]).into())?
-                    .into_optimized()?
-                    .into_runnable()
-            })
-            .map_err(|e| e.to_string())?;
+        let runner = match device {
+            Device::Cpu => Runner::Tract(tract_plan(proto)?),
+            Device::Gpu => gpu_runner(proto)?,
+        };
         Ok(Self {
-            plan,
+            runner: Arc::new(runner),
             vocab: Arc::new(vocab),
         })
     }
 
-    /// The model of `language` loaded by an earlier call if still in use:
-    /// it holds over a gigabyte, so it is not kept once every user is done.
-    pub fn shared(weights: &Path, language: &'static Language) -> Result<Arc<Self>, String> {
-        static LOADED: Mutex<Vec<(&'static str, Weak<Model>)>> = Mutex::new(Vec::new());
+    /// The model of `language` on `device` loaded by an earlier call if
+    /// still in use: it holds over a gigabyte, so it is not kept once every
+    /// user is done.
+    pub fn shared(
+        weights: &Path,
+        language: &'static Language,
+        device: Device,
+    ) -> Result<Arc<Self>, String> {
+        type Loaded = Vec<((&'static str, Device), Weak<Model>)>;
+        static LOADED: Mutex<Loaded> = Mutex::new(Vec::new());
         let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
         loaded.retain(|(_, model)| model.strong_count() > 0);
+        let key = (language.code, device);
         if let Some(model) = loaded
             .iter()
-            .find(|(code, _)| *code == language.code)
+            .find(|(k, _)| *k == key)
             .and_then(|(_, model)| model.upgrade())
         {
             return Ok(model);
         }
-        let model = Arc::new(Self::load(weights, language)?);
-        loaded.push((language.code, Arc::downgrade(&model)));
+        let model = Arc::new(Self::load(weights, language, device)?);
+        loaded.push((key, Arc::downgrade(&model)));
         Ok(model)
+    }
+
+    pub fn device(&self) -> Device {
+        match *self.runner {
+            Runner::Tract(_) => Device::Cpu,
+            #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+            Runner::Ort(_) => Device::Gpu,
+        }
     }
 
     /// Logits `[frames][vocab]` of normalized 16 kHz samples.
     pub(crate) fn logits(&self, samples: Vec<f32>) -> Result<Vec<Vec<f32>>, String> {
-        let len = samples.len();
-        let run = || -> TractResult<Vec<Vec<f32>>> {
-            let input = tract_ndarray::Array2::from_shape_vec((1, len), samples)?;
-            let outputs = self.plan.run(tvec![input.into_tensor().into()])?;
-            let logits = outputs[0].to_plain_array_view::<f32>()?;
-            Ok(logits
-                .outer_iter()
-                .flat_map(|batch| {
-                    batch
-                        .outer_iter()
-                        .map(|row| row.iter().copied().collect())
-                        .collect::<Vec<_>>()
-                })
-                .collect())
-        };
-        run().map_err(|e| e.to_string())
+        let width = self.vocab.tokens.len();
+        let flat = match &*self.runner {
+            Runner::Tract(plan) => tract_logits(plan, samples),
+            #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+            Runner::Ort(session) => ort_logits(session, samples),
+        }?;
+        Ok(flat.chunks(width).map(<[f32]>::to_vec).collect())
     }
+}
+
+fn tract_plan(proto: tract_onnx::pb::ModelProto) -> Result<Arc<TypedSimplePlan>, String> {
+    let onnx = tract_onnx::onnx();
+    onnx.model_for_proto_model(&proto)
+        .and_then(|model| {
+            drop(proto);
+            let samples = model.symbols.sym("samples");
+            model
+                .with_input_fact(0, f32::fact(&[1.to_dim(), samples.to_dim()]).into())?
+                .into_optimized()?
+                .into_runnable()
+        })
+        .map_err(|e| e.to_string())
+}
+
+fn tract_logits(plan: &Arc<TypedSimplePlan>, samples: Vec<f32>) -> Result<Vec<f32>, String> {
+    let len = samples.len();
+    let run = || -> TractResult<Vec<f32>> {
+        let input = tract_ndarray::Array2::from_shape_vec((1, len), samples)?;
+        let outputs = plan.run(tvec![input.into_tensor().into()])?;
+        Ok(outputs[0]
+            .to_plain_array_view::<f32>()?
+            .iter()
+            .copied()
+            .collect())
+    };
+    run().map_err(|e| e.to_string())
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+fn gpu_runner(proto: tract_onnx::pb::ModelProto) -> Result<Runner, String> {
+    use prost::Message;
+    let bytes = proto.encode_to_vec();
+    drop(proto);
+    let session = crate::runtime::builder(true)?
+        .commit_from_memory(&bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(Runner::Ort(Mutex::new(session)))
+}
+
+#[cfg(not(any(feature = "parakeet-webgpu", feature = "parakeet-cuda")))]
+fn gpu_runner(_: tract_onnx::pb::ModelProto) -> Result<Runner, String> {
+    Err("built without a GPU backend".into())
+}
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+fn ort_logits(
+    session: &Mutex<ort::session::Session>,
+    samples: Vec<f32>,
+) -> Result<Vec<f32>, String> {
+    let input = ort::value::Tensor::from_array((vec![1, samples.len()], samples))
+        .map_err(|e| e.to_string())?;
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    let outputs = session
+        .run(ort::inputs![input])
+        .map_err(|e| e.to_string())?;
+    let (_, logits) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| e.to_string())?;
+    Ok(logits.to_vec())
 }
 
 fn fill(tensor: &mut TensorProto, weights: &mut Weights) -> Result<(), String> {

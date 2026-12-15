@@ -510,9 +510,7 @@ fn engine_model(
                 language,
                 |bytes, total| on_progress(Progress::Downloading { bytes, total }),
             )?;
-            Ok(EngineModel::Ctc(vv_transcribe::Model::shared(
-                &weights, language,
-            )?))
+            Ok(EngineModel::Ctc(ctc_shared(&weights, language)?))
         }
         #[cfg(feature = "parakeet-webgpu")]
         Engine::Parakeet => {
@@ -525,7 +523,7 @@ fn engine_model(
                         |bytes, total| on_progress(Progress::Downloading { bytes, total }),
                     )?;
                     Some(Aligner {
-                        model: vv_transcribe::Model::shared(&weights, language)?,
+                        model: ctc_shared(&weights, language)?,
                         language,
                     })
                 }
@@ -536,6 +534,24 @@ fn engine_model(
         #[cfg(not(feature = "parakeet-webgpu"))]
         Engine::Parakeet => Err("the Parakeet engine needs the parakeet-webgpu feature".into()),
     }
+}
+
+/// The CTC model of `language`, on the GPU when the build has one and
+/// `VV_TRANSCRIBE_DEVICE` is not `cpu`, else on the CPU.
+fn ctc_shared(
+    weights: &Path,
+    language: &'static Language,
+) -> Result<Arc<vv_transcribe::Model>, String> {
+    use vv_transcribe::Device;
+    let gpu = cfg!(feature = "parakeet-webgpu")
+        && std::env::var("VV_TRANSCRIBE_DEVICE").as_deref() != Ok("cpu");
+    if gpu {
+        match vv_transcribe::Model::shared(weights, language, Device::Gpu) {
+            Ok(model) => return Ok(model),
+            Err(e) => eprintln!("[ctc] could not load on the GPU ({e}); running on the CPU"),
+        }
+    }
+    vv_transcribe::Model::shared(weights, language, Device::Cpu)
 }
 
 /// The Parakeet model: loaded on first use and kept for the rest of the
