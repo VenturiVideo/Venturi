@@ -3200,11 +3200,12 @@ impl Timeline {
 
 /// The clip of `track` covering `frame`, unless it is disabled.
 fn visible_clip_at(track: &Track, frame: FrameIdx) -> Option<&Clip> {
+    // Sorted and never overlapping: the ends are sorted too.
+    let index = track.clips.partition_point(|c| c.timeline_end() <= frame);
     track
         .clips
-        .iter()
-        .find(|c| c.contains(frame))
-        .filter(|c| !c.disabled)
+        .get(index)
+        .filter(|c| c.contains(frame) && !c.disabled)
 }
 
 /// Precision of the compositor's intermediate images. Per project, not an

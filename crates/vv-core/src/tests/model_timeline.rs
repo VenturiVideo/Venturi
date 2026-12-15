@@ -64,6 +64,51 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
     assert!(tl.active_video_clip_at(35).is_none());
 }
 
+#[test]
+fn active_video_clip_at_finds_each_clip_of_a_track_with_gaps() {
+    let mut disabled = clip_at(40, 10, 4);
+    disabled.disabled = true;
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![
+        clip_at(0, 10, 1),
+        clip_at(10, 10, 2),
+        clip_at(30, 10, 3),
+        disabled,
+    ];
+    let tl = Timeline {
+        name: "T".into(),
+        fps: Rational::new(25, 1),
+        resolution: (1920, 1080),
+        tracks: vec![track],
+        markers: Vec::new(),
+        master: Default::default(),
+    };
+    let at = |frame| tl.active_video_clip_at(frame).map(|(_, c)| c.id.0);
+
+    let found: Vec<_> = [-1, 0, 9, 10, 19, 20, 29, 30, 39, 40, 49, 50]
+        .into_iter()
+        .map(at)
+        .collect();
+
+    assert_eq!(
+        found,
+        [
+            None,
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            None,
+            None,
+            Some(3),
+            Some(3),
+            None,
+            None,
+            None
+        ]
+    );
+}
+
 /// It must be the clip the viewer shows: a disabled clip or a muted track on
 /// top lets the one below through, as in `active_video_clips_at`.
 #[test]
