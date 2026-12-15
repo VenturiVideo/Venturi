@@ -34,6 +34,9 @@ pub enum ExportDialogAction {
 pub struct ExportDialog {
     settings: ExportSettings,
     remembered_custom_size: Option<(u32, u32)>,
+    /// The bitrate target while constant quality is chosen, so that switching
+    /// back (even a hover preview) restores it.
+    remembered_bitrate_kbps: u32,
     path_text: String,
     whole_timeline: bool,
     /// Kept aside while "Include audio" is off, so they can be restored.
@@ -63,6 +66,10 @@ impl ExportDialog {
             },
             gpu_decoders,
             remembered_custom_size: settings.custom_size,
+            remembered_bitrate_kbps: settings
+                .video
+                .bitrate_kbps
+                .unwrap_or(VideoSettings::DEFAULT_BITRATE_KBPS),
             settings,
             nvenc_pending: false,
             whole_timeline: false,
@@ -309,7 +316,10 @@ impl ExportDialog {
                     None,
                 );
                 if use_bitrate != video.bitrate_kbps.is_some() {
-                    video.bitrate_kbps = use_bitrate.then_some(VideoSettings::DEFAULT_BITRATE_KBPS);
+                    match video.bitrate_kbps.take() {
+                        Some(kbps) => self.remembered_bitrate_kbps = kbps,
+                        None => video.bitrate_kbps = Some(self.remembered_bitrate_kbps),
+                    }
                 }
                 ui.end_row();
 
