@@ -453,6 +453,9 @@ struct VenturiApp {
     /// Paste from the menu: the clipboard's text arrives as a `Paste`
     /// event the next frame.
     menu_paste_pending: bool,
+    /// Ctrl+S: saved at the end of the frame, after the panels applied
+    /// what was typed in the same frame.
+    save_requested: bool,
     speed_dialog: Option<speed_dialog::SpeedDialog>,
     silence_dialog: Option<silence_dialog::SilenceDialog>,
     /// Proposed again at the next silence removal of the session.
@@ -603,6 +606,7 @@ impl Default for VenturiApp {
             },
             copied_media: Vec::new(),
             menu_paste_pending: false,
+            save_requested: false,
             speed_dialog: None,
             silence_dialog: None,
             silence_params: Default::default(),
@@ -4232,6 +4236,7 @@ impl eframe::App for VenturiApp {
         // host thread between frames (see `mcp_host`).
         self.mcp_checkout();
         self.frame_ui(ui, frame);
+        self.save_if_requested();
         self.mcp_checkin(&ui.ctx().clone());
     }
 
@@ -4250,6 +4255,12 @@ impl eframe::App for VenturiApp {
 }
 
 impl VenturiApp {
+    fn save_if_requested(&mut self) {
+        if std::mem::take(&mut self.save_requested) {
+            self.save_project();
+        }
+    }
+
     fn undo_group_open(&self) -> bool {
         self.edit_drag_group.is_some() || self.timeline_state.holds_undo_group()
     }

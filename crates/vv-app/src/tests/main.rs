@@ -4361,6 +4361,125 @@ fn buffered_timeline_ranges_covers_the_next_clip_before_the_playhead_reaches_it(
     }
 }
 
+fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
+    let dir = vv_media::test_support::TempDir::new("vv-save-focused-title");
+    let path = dir.join("sample.vvproj");
+    let mut app = VenturiApp::default();
+    let clip = make_timeline_with_clip(&mut app, 0, 0, 20);
+    let id = app.timeline_id.unwrap();
+    app.save_project_to(&path);
+    assert!(!app.has_unsaved_changes());
+    app.session.apply(set_gain_default((id, 0, clip), -3.0));
+    app.add_generator_to_timeline_at(
+        timeline_ui::Generator::Text,
+        30,
+        timeline_ui::MediaDropTarget::Default,
+    );
+    assert!(app.has_unsaved_changes());
+    let title_ref = app.session.project.timelines[id]
+        .tracks
+        .iter()
+        .enumerate()
+        .find_map(|(track, t)| {
+            t.clips
+                .iter()
+                .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+                .map(|c| (id, track, c.id))
+        })
+        .unwrap();
+    let ctx = egui::Context::default();
+    let mut text = String::new();
+    let mut previous = ctx.run_ui(Default::default(), |ui| {
+        let field = ui.add(egui::TextEdit::multiline(&mut text));
+        if focus {
+            field.request_focus();
+        }
+    });
+    previous.textures_delta.clear();
+    let modifiers = if plain {
+        app.settings.keymap.assign(
+            Action::SaveProject,
+            Some(0),
+            settings::Shortcut::plain(egui::Key::S),
+        );
+        egui::Modifiers::NONE
+    } else {
+        egui::Modifiers::COMMAND | egui::Modifiers::CTRL
+    };
+    let mut input = egui::RawInput::default();
+    input.events.push(egui::Event::ModifiersChanged(modifiers));
+    input.events.push(egui::Event::Key {
+        key: egui::Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    let mut output = ctx.run_ui(input, |ui| {
+        assert_eq!(ctx.egui_wants_keyboard_input(), focus);
+        app.handle_shortcuts(ui);
+        ui.add(egui::TextEdit::multiline(&mut text));
+        // What the properties panel applies later in the same frame.
+        let title = vv_core::TitleParams {
+            content: vv_core::Keyframed::constant("Edited".into()),
+            ..Default::default()
+        };
+        app.session
+            .apply(properties_panel::set_title(title_ref, title));
+    });
+    output.textures_delta.clear();
+    app.save_if_requested();
+    assert!(app.project_error.is_none(), "{:?}", app.project_error);
+    let on_disk = vv_core::load_project(&path).unwrap();
+    let timeline = &on_disk.timelines[id];
+    let saved_gain = timeline.tracks[0].clips[0].effects.gain_db.default;
+    let saved_title = timeline
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+        .and_then(|c| c.effects.title.as_ref())
+        .map(|t| t.content.default.clone());
+    if plain && focus {
+        assert_eq!(saved_gain, 0.0);
+        assert_eq!(saved_title, None);
+        assert!(app.has_unsaved_changes());
+        return;
+    }
+    assert_eq!(saved_gain, -3.0);
+    assert_eq!(saved_title.as_deref(), Some("Edited"));
+    assert!(!app.has_unsaved_changes());
+}
+
+#[test]
+fn a_save_requested_with_new_project_does_not_save_the_new_one() {
+    let dir = vv_media::test_support::TempDir::new("vv-save-then-new");
+    let path = dir.join("sample.vvproj");
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 20);
+    app.save_project_to(&path);
+    app.save_requested = true;
+    app.request_project_switch(ProjectSwitch::New);
+    app.save_if_requested();
+    assert!(app.pending_dialog.is_none());
+    assert!(app.session.path().is_none());
+}
+
+#[test]
+fn save_title_with_focus() {
+    save_shortcut_with_title_focus(true, false);
+}
+
+#[test]
+fn save_title_without_focus() {
+    save_shortcut_with_title_focus(false, false);
+}
+
+#[test]
+fn plain_save_binding_does_not_save_while_typing() {
+    save_shortcut_with_title_focus(true, true);
+}
+
 #[test]
 fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     let mut app = VenturiApp::default();
