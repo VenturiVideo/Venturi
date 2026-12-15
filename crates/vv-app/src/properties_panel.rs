@@ -719,14 +719,18 @@ fn filter_header(
                     .sense(egui::Sense::click_and_drag()),
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
+        let mut open = out.open;
         if label.clicked() || chevron_response.clicked() {
-            out.open = !out.open;
-            ui.data_mut(|d| d.insert_persisted(open_id, out.open));
+            open = !open;
+            ui.data_mut(|d| d.insert_persisted(open_id, open));
+            // Folded from the next frame: the parameters still get this one
+            // to apply a typed hex color or revert a dropdown preview.
+            ui.memory_mut(|m| m.stop_text_input());
         }
         paint_chevron(
             ui.painter(),
             chevron.center(),
-            out.open,
+            open,
             ui.visuals().text_color(),
         );
         if label.drag_started() {
