@@ -769,11 +769,20 @@ fn clipped_media_segments(
             source_start,
             source_end,
             timeline_start: segment_start,
-            rate: clip.rate(),
+            rate: picture_rate(clip),
         };
         push_or_recurse(project, track_index, segment, depth, &mut real);
     }
     real
+}
+
+/// `WantedRange::rate` for `clip`: zero if it is frozen on one picture.
+fn picture_rate(clip: &vv_core::Clip) -> vv_core::Rational {
+    if clip.freeze.is_some() {
+        vv_core::Rational::new(0, 1)
+    } else {
+        clip.rate()
+    }
 }
 
 /// Adds `segment` to the media to decode, or — if `segment.media_id` is
@@ -888,7 +897,7 @@ fn push_borrowed_segment(
         source_start: a.min(b),
         source_end: a.max(b),
         timeline_start: from_timeline,
-        rate: clip.rate(),
+        rate: picture_rate(clip),
     };
     match item.compound {
         Some(nested_id) => {
@@ -1083,15 +1092,15 @@ fn source_stride(timeline_stride: FrameIdx, rate: vv_core::Rational) -> FrameIdx
     (timeline_stride * rate.den as FrameIdx / rate.num as FrameIdx).max(1)
 }
 
-/// The first source frame of `range` shown at `timeline_frame` or later, as if
-/// it went on past its ends; `None` for a freeze frame.
+/// The source frame of `range` shown at `timeline_frame`, as if it went on past
+/// its ends, or one slightly before: `range` does not know where in its first
+/// picture it starts. `None` for a freeze frame.
 fn source_frame_at(range: &WantedRange, timeline_frame: FrameIdx) -> Option<FrameIdx> {
     let (num, den) = (range.rate.num as FrameIdx, range.rate.den as FrameIdx);
     if num <= 0 || den <= 0 {
         return None;
     }
-    // Rounded up.
-    Some(range.source_start - ((range.timeline_start - timeline_frame) * den).div_euclid(num))
+    Some(range.source_start + ((timeline_frame - range.timeline_start) * den).div_euclid(num))
 }
 
 /// In playback at 1x, a decoder heading to frames the playhead has already
@@ -1252,9 +1261,12 @@ impl Pacing {
 
     /// Past a jump what was late no longer is: `until` was at most `lead`
     /// frames ahead of the playhead. No `lead`, no playback to be late for.
-    fn forget_late(&mut self, from_frame: FrameIdx, lead: Option<FrameIdx>) {
+    /// Returns the media forgotten.
+    fn forget_late(&mut self, from_frame: FrameIdx, lead: Option<FrameIdx>) -> Vec<MediaId> {
         self.late_until
-            .retain(|_, until| lead.is_some_and(|l| (1..=l).contains(&(*until - from_frame))));
+            .extract_if(|_, until| !lead.is_some_and(|l| (1..=l).contains(&(*until - from_frame))))
+            .map(|(media_id, _)| media_id)
+            .collect()
     }
 
     /// `segment` without the frames given up as late; `None` if all are.
@@ -1386,7 +1398,14 @@ fn walk_and_fill_paced(
         .collect();
     let catch_up_lead = (speed > 0.0 && speed <= 1.0)
         .then(|| ((CATCH_UP_LEAD_SECS * fps).ceil() as FrameIdx).max(MIN_MARGIN_FRAMES));
-    pacing.borrow_mut().forget_late(from_frame, catch_up_lead);
+    for media_id in pacing.borrow_mut().forget_late(from_frame, catch_up_lead) {
+        // What the decoder has skipped or is about to needs a seek back.
+        if let Some(od) = open.get_mut(&media_id)
+            && let Some(first) = od.decoder.first_available()
+        {
+            od.next_frame = od.next_frame.max(first);
+        }
+    }
     let keyframe_media = keyframes_only_media(
         project,
         fps,

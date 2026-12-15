@@ -29,7 +29,8 @@ pub struct WantedRange {
     pub source_end: FrameIdx,
     /// Where `source_start` falls in timeline space.
     pub timeline_start: FrameIdx,
-    /// The clip's `Clip::rate`: timeline frames per source frame.
+    /// The clip's `Clip::rate`: timeline frames per source frame. Zero for a
+    /// freeze frame.
     pub rate: vv_core::Rational,
 }
 
@@ -46,11 +47,16 @@ impl WantedRange {
     /// of `outer`, the compound clip's own range: positions in two
     /// different timelines cannot be compared with each other.
     pub fn seen_through(self, outer: &WantedRange) -> Self {
+        let frozen = self.rate.num == 0 || outer.rate.num == 0;
         Self {
             timeline_start: outer.timeline_position_of(self.timeline_start),
-            rate: outer
-                .rate
-                .divided_by(vv_core::Rational::new(self.rate.den, self.rate.num)),
+            rate: if frozen {
+                vv_core::Rational::new(0, 1)
+            } else {
+                outer
+                    .rate
+                    .divided_by(vv_core::Rational::new(self.rate.den, self.rate.num))
+            },
             ..self
         }
     }

@@ -4919,21 +4919,81 @@ fn pausing_decodes_the_frames_playback_gave_up() {
     assert!(outcome.caught_up);
 }
 
+/// Past the picture the viewer asks for, skipping would drop it.
 #[test]
-fn source_frame_at_inverts_the_clip_rate() {
-    let (media, _) = two_media_ids();
-    let range = |num, den| WantedRange {
-        media_id: media,
-        source_start: 100,
-        source_end: 200,
-        timeline_start: 10,
-        rate: Rational::new(num, den),
-    };
-    assert_eq!(source_frame_at(&range(1, 1), 15), Some(105));
-    assert_eq!(source_frame_at(&range(1, 1), 4), Some(94));
-    assert_eq!(source_frame_at(&range(2, 1), 13), Some(102), "slowed down");
-    assert_eq!(source_frame_at(&range(1, 2), 15), Some(110), "sped up");
-    assert_eq!(source_frame_at(&range(0, 1), 15), None, "freeze frame");
+fn source_frame_at_never_goes_past_the_picture_shown() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 640, 360);
+    for (num, den) in [(1, 1), (2, 1), (1, 2), (5, 4), (4, 5), (5, 2), (1001, 960)] {
+        for in_frame in 0..4 {
+            let mut clip = media_clip(1, media, 3, 200);
+            clip.set_speed(Rational::new(den, num), Rational::one());
+            clip.source_offset = in_frame;
+            let timeline = timeline_at((640, 360), vec![clip.clone()]);
+            for from in 20..24 {
+                let segments = collect_media_segments(&project, &timeline, from, from + 60);
+                for chunk in chunk_forward_segments_near_to_far(&segments) {
+                    for frame in from..from + 60 {
+                        let shown = clip.picture_frame_at(frame);
+                        let found = source_frame_at(&chunk, frame).unwrap();
+                        assert!(
+                            (shown - 2..=shown).contains(&found),
+                            "rate {num}/{den}, frame {frame}: {found}, shown {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_frozen_picture_is_never_late() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("late-freeze.mp4");
+    // It starts at the playhead: no window behind to decode the frame instead.
+    let mut clip = media_clip(1, media, 90, 100);
+    clip.freeze = Some(60);
+    project.timelines[timeline_id].tracks[0].clips = vec![clip];
+    let caches = SharedFrameCache::new();
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut HashMap::new(),
+        90,
+        &playing_target(90, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.contains(media, 60));
+}
+
+#[test]
+fn pausing_halfway_through_a_skip_decodes_the_frame_shown() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-halfway.mp4");
+    let caches = SharedFrameCache::new();
+    let path = project.media_pool[media].path.clone();
+    let mut decoder = Decoder::open(&path).unwrap();
+    decoder.seek_to_time(2.0).unwrap();
+    decoder.skip_before(70);
+    let skipped = decoder.skip_some(16).unwrap().unwrap();
+    let mut od = OpenDecoder::fresh(decoder, path, false);
+    od.next_frame = skipped + 1;
+    let paused_at = od.next_frame;
+    let mut open = HashMap::from([(media, od)]);
+    let pacing = RefCell::new(Pacing::default());
+    pacing.borrow_mut().late_until.insert(media, 70);
+
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        paused_at,
+        &playing_target(paused_at, 0.0),
+        &pacing,
+    );
+    assert!(caches.contains(media, paused_at), "paused at {paused_at}");
+    assert!(outcome.caught_up);
 }
 
 #[test]
