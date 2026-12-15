@@ -534,118 +534,255 @@ pub fn media_transcript(
     engine: Engine,
     language: Option<&'static Language>,
     range: Range<f64>,
-    mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
+    on_progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<Vec<Word>, String> {
-    let language = model_language(engine, language);
-    let Some(cache_file) = cache_path(content_hash, stream, language, engine) else {
-        return Err("no transcription language: the CTC engine needs one".into());
+    let need = Need {
+        key: (content_hash, stream),
+        path: path.to_path_buf(),
+        ranges: vec![range.clone()],
     };
-    let cache_model = model_name(engine, language);
-    let mut cache = load_cache(&cache_file, &cache_model);
-    let todo = missing(&cache.spans, range.clone());
-    if !todo.is_empty() {
-        let _in_use = crate::transcript_models::in_use();
-        let files = engine_files(engine, language, &mut on_progress)?;
-        let windows: Vec<Window> = todo
-            .iter()
-            .flat_map(|&(start, end)| {
-                let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
-                (0..count).map(move |i| {
-                    let from = start + i as f64 * WINDOW_SECS;
-                    Window::new(from, (from + WINDOW_SECS).min(end))
-                })
+    transcribe(std::slice::from_ref(&need), engine, language, on_progress)?;
+    Ok(cached(content_hash, stream, engine, language)
+        .words
+        .into_iter()
+        .filter(|w| range.contains(&midpoint(w)))
+        .collect())
+}
+
+/// A stream's share of a batch: the windows its cache misses.
+struct Todo {
+    path: PathBuf,
+    stream: usize,
+    cache_file: PathBuf,
+    windows: Vec<Window>,
+    error: Option<String>,
+}
+
+impl Todo {
+    fn samples(&self, window: Window) -> Result<Vec<f32>, String> {
+        window.samples(&self.path, self.stream)
+    }
+
+    /// Commits the words heard in `window`, times from its samples' start.
+    fn save(&self, model: &str, window: Window, words: Vec<Word>) -> Result<(), String> {
+        let words = words
+            .into_iter()
+            .map(|w| Word {
+                start: w.start + window.from,
+                end: w.end + window.from,
+                ..w
             })
+            // Every word the window overlaps, not only those it holds whole:
+            // `commit` keeps the ones crossing its edges out of the next
+            // window's words, and dropping them here would lose them from
+            // the cache.
+            .filter(|w| w.end > window.start && w.start < window.end)
             .collect();
-        let total: f64 = todo.iter().map(|(start, end)| end - start).sum();
-        let mut save = |window: Window, words: Vec<Word>| -> Result<(), String> {
-            let words = words
-                .into_iter()
-                .map(|w| Word {
-                    start: w.start + window.from,
-                    end: w.end + window.from,
-                    ..w
-                })
-                // Every word the window overlaps, not only those it holds
-                // whole: `commit` keeps the ones crossing its edges out of
-                // the next window's words, and dropping them here would lose
-                // them from the cache.
-                .filter(|w| w.end > window.start && w.start < window.end)
-                .collect();
-            cache = commit(&cache_file, &cache_model, (window.start, window.end), words)?;
-            Ok(())
+        commit(&self.cache_file, model, (window.start, window.end), words).map(|_| ())
+    }
+}
+
+/// The parts of `ranges` the spans miss, merged: the ranges may overlap.
+fn missing_in(spans: &[(f64, f64)], ranges: &[Range<f64>]) -> Vec<(f64, f64)> {
+    let mut gaps: Vec<(f64, f64)> = ranges
+        .iter()
+        .flat_map(|range| missing(spans, range.clone()))
+        .collect();
+    gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(gaps.len());
+    for (start, end) in gaps {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// `gaps` in windows of at most `WINDOW_SECS`.
+fn windows_of(gaps: &[(f64, f64)]) -> Vec<Window> {
+    gaps.iter()
+        .flat_map(|&(start, end)| {
+            let count = ((end - start) / WINDOW_SECS).ceil().max(1.0) as usize;
+            (0..count).map(move |i| {
+                let from = start + i as f64 * WINDOW_SECS;
+                Window::new(from, (from + WINDOW_SECS).min(end))
+            })
+        })
+        .collect()
+}
+
+/// What `needs` miss, a todo per stream; `language` as `model_language`
+/// gives it.
+fn plan(
+    needs: &[Need],
+    engine: Engine,
+    language: Option<&'static Language>,
+) -> Result<Vec<Todo>, String> {
+    let model = model_name(engine, language);
+    let mut todos = Vec::new();
+    for (i, need) in needs.iter().enumerate() {
+        if needs[..i].iter().any(|n| n.key == need.key) {
+            continue;
+        }
+        let Some(cache_file) = cache_path(need.key.0, need.key.1, language, engine) else {
+            return Err("no transcription language: the CTC engine needs one".into());
         };
-        match files {
-            EngineFiles::Ctc(weights, language) => {
-                let model = crate::transcript_models::ctc(&weights, language)?;
-                let mut done = 0.0;
-                for window in windows {
-                    let samples = window.samples(path, stream)?;
-                    let words = vv_transcribe::transcribe(&model, &samples, |secs| {
-                        on_progress(Progress::Transcribing {
-                            secs: done + window.done(secs),
-                            total,
+        let ranges: Vec<Range<f64>> = needs
+            .iter()
+            .filter(|n| n.key == need.key)
+            .flat_map(|n| n.ranges.iter().cloned())
+            .collect();
+        let spans = load_cache(&cache_file, &model).spans;
+        let windows = windows_of(&missing_in(&spans, &ranges));
+        if !windows.is_empty() {
+            todos.push(Todo {
+                path: need.path.clone(),
+                stream: need.key.1,
+                cache_file,
+                windows,
+                error: None,
+            });
+        }
+    }
+    Ok(todos)
+}
+
+/// Seconds `transcribe` has to do for `needs`.
+pub fn missing_secs(needs: &[Need], engine: Engine, language: Option<&'static Language>) -> f64 {
+    plan(needs, engine, model_language(engine, language))
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|todo| &todo.windows)
+        .map(Window::secs)
+        .sum()
+}
+
+/// Transcribes what `needs` miss into the caches, every stream in one go:
+/// each model loads once for the whole batch. A stream that fails does not
+/// hold up the others: the first failure is returned at the end. Progress
+/// counts the whole batch.
+pub fn transcribe(
+    needs: &[Need],
+    engine: Engine,
+    language: Option<&'static Language>,
+    mut on_progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<(), String> {
+    let language = model_language(engine, language);
+    let model = model_name(engine, language);
+    let mut todos = plan(needs, engine, language)?;
+    let total: f64 = todos
+        .iter()
+        .flat_map(|todo| &todo.windows)
+        .map(Window::secs)
+        .sum();
+    if todos.is_empty() {
+        return Ok(());
+    }
+    let _in_use = crate::transcript_models::in_use();
+    let files = engine_files(engine, language, &mut on_progress)?;
+    let cancelled = std::cell::Cell::new(false);
+    let mut report = |secs: f64| {
+        let flow = on_progress(Progress::Transcribing { secs, total });
+        cancelled.set(cancelled.get() || flow.is_break());
+        flow
+    };
+    match files {
+        EngineFiles::Ctc(weights, language) => {
+            let ctc = crate::transcript_models::ctc(&weights, language)?;
+            let mut done = 0.0;
+            for todo in &mut todos {
+                for window in todo.windows.clone() {
+                    let result = todo.samples(window).and_then(|samples| {
+                        vv_transcribe::transcribe(&ctc, &samples, |secs| {
+                            report(done + window.done(secs))
                         })
-                    })?;
+                    });
                     done += window.secs();
-                    save(window, words)?;
-                }
-            }
-            #[cfg(feature = "parakeet-webgpu")]
-            EngineFiles::Parakeet(align) => {
-                // Parakeet hears every window before the CTC model places
-                // the words: with room on the GPU for one model at a time,
-                // each loads once. Each half of the work is half the bar.
-                let share = if align.is_some() { 0.5 } else { 1.0 };
-                let model = crate::transcript_models::parakeet(
-                    &parakeet_dir(),
-                    align.as_ref().map(|(w, l)| (w.as_path(), *l)),
-                )?;
-                let mut heard = Vec::new();
-                let mut done = 0.0;
-                for window in windows {
-                    let samples = window.samples(path, stream)?;
-                    let words = vv_transcribe::parakeet::transcribe(
-                        &model,
-                        &samples,
-                        &vv_transcribe::parakeet::Options::default(),
-                        |secs| {
-                            on_progress(Progress::Transcribing {
-                                secs: (done + window.done(secs)) * share,
-                                total,
-                            })
-                        },
-                    )?;
-                    done += window.secs();
-                    if align.is_some() {
-                        heard.push((window, words));
-                    } else {
-                        save(window, words)?;
+                    let saved = result.and_then(|words| todo.save(&model, window, words));
+                    if let Err(e) = saved {
+                        if cancelled.get() {
+                            return Err(e);
+                        }
+                        todo.error = Some(e);
+                        break;
                     }
                 }
-                drop(model);
-                if let Some((weights, language)) = align {
-                    let ctc = crate::transcript_models::ctc(&weights, language)?;
-                    let mut done = 0.0;
-                    for (window, words) in heard {
-                        let samples = window.samples(path, stream)?;
-                        let words = place_words(&ctc, language, &samples, words, |secs| {
-                            on_progress(Progress::Transcribing {
-                                secs: (total + done + window.done(secs)) * share,
-                                total,
-                            })
-                        })?;
-                        done += window.secs();
-                        save(window, words)?;
+            }
+        }
+        #[cfg(feature = "parakeet-webgpu")]
+        EngineFiles::Parakeet(align) => {
+            // Parakeet hears every window of the batch before the CTC model
+            // places the words: with room on the GPU for one model at a
+            // time, each loads once. Each half of the work is half the bar.
+            let share = if align.is_some() { 0.5 } else { 1.0 };
+            let parakeet = crate::transcript_models::parakeet(
+                &parakeet_dir(),
+                align.as_ref().map(|(w, l)| (w.as_path(), *l)),
+            )?;
+            let mut heard = Vec::new();
+            let mut done = 0.0;
+            for (i, todo) in todos.iter_mut().enumerate() {
+                for window in todo.windows.clone() {
+                    let result = todo.samples(window).and_then(|samples| {
+                        vv_transcribe::parakeet::transcribe(
+                            &parakeet,
+                            &samples,
+                            &vv_transcribe::parakeet::Options::default(),
+                            |secs| report((done + window.done(secs)) * share),
+                        )
+                    });
+                    done += window.secs();
+                    let saved = result.and_then(|words| match align {
+                        Some(_) => {
+                            heard.push((i, window, words));
+                            Ok(())
+                        }
+                        None => todo.save(&model, window, words),
+                    });
+                    if let Err(e) = saved {
+                        if cancelled.get() {
+                            return Err(e);
+                        }
+                        todo.error = Some(e);
+                        break;
+                    }
+                }
+            }
+            drop(parakeet);
+            if let Some((weights, language)) = align {
+                let ctc = crate::transcript_models::ctc(&weights, language)?;
+                // The windows heard before a stream failed are still placed.
+                let mut failed = vec![false; todos.len()];
+                let mut done = 0.0;
+                for (i, window, words) in heard {
+                    done += window.secs();
+                    if failed[i] {
+                        continue;
+                    }
+                    let todo = &mut todos[i];
+                    let start = done - window.secs();
+                    let result = todo.samples(window).and_then(|samples| {
+                        place_words(&ctc, language, &samples, words, |secs| {
+                            report((total + start + window.done(secs)) * share)
+                        })
+                    });
+                    let saved = result.and_then(|words| todo.save(&model, window, words));
+                    if let Err(e) = saved {
+                        if cancelled.get() {
+                            return Err(e);
+                        }
+                        todo.error.get_or_insert(e);
+                        failed[i] = true;
                     }
                 }
             }
         }
     }
-    Ok(cache
-        .words
-        .into_iter()
-        .filter(|w| range.contains(&midpoint(w)))
-        .collect())
+    match todos.iter().find_map(|t| t.error.as_ref().map(|e| (t, e))) {
+        Some((todo, e)) => Err(format!("{}: {e}", todo.path.display())),
+        None => Ok(()),
+    }
 }
 
 /// A word where the timeline plays it, in fractional timeline frames.

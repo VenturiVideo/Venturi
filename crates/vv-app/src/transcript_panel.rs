@@ -271,45 +271,20 @@ impl VenturiApp {
         let keys = needs.iter().map(|n| n.key).collect();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _in_use = vv_session::transcript_models::in_use();
             let mut last_report: Option<std::time::Instant> = None;
-            // A source that fails (offline, say) does not hold up the others.
-            let mut first_error = None;
-            let mut dropped = false;
-            'needs: for need in &needs {
-                for range in &need.ranges {
-                    let result = transcript::media_transcript(
-                        &need.path,
-                        need.key.0,
-                        need.key.1,
-                        engine,
-                        language,
-                        range.clone(),
-                        |progress| {
-                            // Stops when the panel drops the receiver.
-                            if last_report.is_some_and(|at| at.elapsed().as_secs_f64() < 0.1) {
-                                return ControlFlow::Continue(());
-                            }
-                            last_report = Some(std::time::Instant::now());
-                            ctx.request_repaint();
-                            match tx.send(JobEvent::Progress(progress)) {
-                                Ok(()) => ControlFlow::Continue(()),
-                                Err(_) => {
-                                    dropped = true;
-                                    ControlFlow::Break(())
-                                }
-                            }
-                        },
-                    );
-                    if let Err(e) = result {
-                        first_error.get_or_insert(e);
-                    }
-                    if dropped {
-                        break 'needs;
-                    }
+            let result = transcript::transcribe(&needs, engine, language, |progress| {
+                // Stops when the panel drops the receiver.
+                if last_report.is_some_and(|at| at.elapsed().as_secs_f64() < 0.1) {
+                    return ControlFlow::Continue(());
                 }
-            }
-            let _ = tx.send(JobEvent::Done(first_error.map_or(Ok(()), Err)));
+                last_report = Some(std::time::Instant::now());
+                ctx.request_repaint();
+                match tx.send(JobEvent::Progress(progress)) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(_) => ControlFlow::Break(()),
+                }
+            });
+            let _ = tx.send(JobEvent::Done(result));
             ctx.request_repaint();
         });
         self.transcript_panel.job = Some(Job {
