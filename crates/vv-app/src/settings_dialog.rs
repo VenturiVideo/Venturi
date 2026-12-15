@@ -138,14 +138,21 @@ impl SettingsDialog {
             .default_size([640.0, 480.0])
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
+                    let mut next = self.section;
                     ui.vertical(|ui| {
                         ui.set_width(170.0);
                         for section in Section::ALL {
-                            ui.selectable_value(&mut self.section, section, section.title());
+                            ui.selectable_value(&mut next, section, section.title());
                         }
                     });
                     ui.separator();
-                    ui.vertical(|ui| match self.section {
+                    // Let the departing section commit deferred edits on focus loss.
+                    let section = self.section;
+                    if next != section {
+                        self.section = next;
+                        ui.ctx().request_repaint();
+                    }
+                    ui.vertical(|ui| match section {
                         Section::General => {
                             response.changed |= general_section(ui, settings);
                         }

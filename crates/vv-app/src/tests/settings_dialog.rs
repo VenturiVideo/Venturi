@@ -124,3 +124,62 @@ fn appearance_help_can_be_scrolled_into_a_small_window_at_double_scale() {
     );
     assert!(clip.intersects(ctx.content_rect()));
 }
+
+#[test]
+fn leaving_appearance_commits_the_typed_scale() {
+    let ctx = egui::Context::default();
+    crate::ui_scale::configure(&ctx);
+    let mut settings = Settings::default();
+    let mut dialog = dialog();
+    dialog.section = Section::Appearance;
+    let mut caches = DiskCaches::default();
+    let mut langpacks = Langpacks::with(Vec::new());
+    let mut frame = |events| {
+        let input = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |_| {
+            dialog.show(&ctx, &mut settings, &mut langpacks, &mut caches);
+        });
+        output.textures_delta.clear();
+        output
+    };
+    let click = |output: &egui::FullOutput, text: &str| {
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    };
+    for _ in 0..3 {
+        frame(vec![]);
+    }
+    let output = frame(vec![]);
+    frame(click(&output, "100"));
+    frame(vec![]);
+    let output = frame(vec![egui::Event::Text("137".into())]);
+    assert_eq!(ctx.zoom_factor(), 1.0);
+    frame(click(&output, &Section::General.title()));
+    for _ in 0..3 {
+        frame(vec![]);
+    }
+    assert_eq!(dialog.section, Section::General);
+    assert_eq!(ctx.zoom_factor(), 1.37);
+}
