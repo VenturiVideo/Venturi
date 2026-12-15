@@ -405,3 +405,32 @@ fn saving_over_a_project_keeps_its_permissions() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
 }
+
+#[cfg(unix)]
+#[test]
+fn saving_through_a_dangling_symlink_creates_its_target_and_keeps_the_link() {
+    let dir = TempDir::new("vv-core-persistence-dangling");
+    let real = dir.join("real.vvproj");
+    let link = dir.join("link.vvproj");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    save_project(&titled("Created"), &link).expect("save through link failed");
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(timeline_names(&real), ["Created"]);
+}
+
+#[test]
+fn a_name_as_long_as_the_filesystem_allows_still_saves() {
+    let dir = TempDir::new("vv-core-persistence-long");
+    let path = dir.join(format!("{}.vvproj", "p".repeat(248)));
+
+    save_project(&titled("Long"), &path).expect("save failed");
+
+    assert_eq!(timeline_names(&path), ["Long"]);
+}

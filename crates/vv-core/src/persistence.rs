@@ -24,9 +24,17 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
     let contents = ron::ser::to_string_pretty(project, ron::ser::PrettyConfig::default())?;
     // Never replace a loadable project with one that would not load.
     ron::from_str::<Project>(&contents)?;
-    // Replacing a symlink would detach it from the file it points to.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let tmp = temp_path(&target);
+    let target = resolve_links(path);
+    let dir = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    // Bounded, whatever the length of the project's name.
+    let tmp = dir.join(format!(
+        ".vvproj-save.{}.{}.tmp",
+        std::process::id(),
+        SAVE.fetch_add(1, Ordering::Relaxed)
+    ));
     let written = write_synced(&tmp, contents.as_bytes(), &target)
         .and_then(|()| std::fs::rename(&tmp, &target));
     if let Err(e) = written {
@@ -35,31 +43,41 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
     }
     // Makes the rename itself survive a crash; best effort.
     #[cfg(unix)]
-    if let Some(dir) = target
-        .parent()
-        .and_then(|dir| std::fs::File::open(dir).ok())
-    {
+    if let Ok(dir) = std::fs::File::open(dir) {
         let _ = dir.sync_all();
     }
     Ok(())
 }
 
-/// Next to `target`, so the rename stays on one filesystem.
-fn temp_path(target: &Path) -> PathBuf {
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    target.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        SAVE.fetch_add(1, Ordering::Relaxed)
-    ))
+/// The file `path` leads to through its symlinks, existing or not: replacing
+/// a symlink would detach it from its target.
+fn resolve_links(path: &Path) -> PathBuf {
+    let mut resolved = path.to_path_buf();
+    // Past this many hops it is a loop: the OS gives up there too.
+    for _ in 0..40 {
+        let Ok(next) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = resolved.with_file_name("").join(next);
+    }
+    resolved
 }
 
+/// Never readable by more than the project it replaces, even while written.
 fn write_synced(tmp: &Path, contents: &[u8], target: &Path) -> std::io::Result<()> {
-    let mut file = std::fs::File::create_new(tmp)?;
-    file.write_all(contents)?;
-    if let Ok(meta) = std::fs::metadata(target) {
-        file.set_permissions(meta.permissions())?;
+    let permissions = std::fs::metadata(target).map(|m| m.permissions()).ok();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.as_ref().map_or(0o666, |p| p.mode()));
     }
+    let mut file = options.open(tmp)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    file.write_all(contents)?;
     file.sync_all()
 }
 
