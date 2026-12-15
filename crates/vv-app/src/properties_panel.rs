@@ -771,6 +771,23 @@ fn filter_position(
     }
 }
 
+/// Removes the filter shown at `index` from each target.
+fn remove_filter_commands(
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+    index: usize,
+    kind: vv_core::FilterKind,
+) -> Vec<BoxedCommand> {
+    targets
+        .iter()
+        .filter_map(|t| {
+            let mut filters = target_effects(tl, t)?.filters.clone();
+            filters.remove(filter_position(&filters, index, kind)?);
+            Some(set_filters((t.timeline, t.track_index, t.clip_id), filters))
+        })
+        .collect()
+}
+
 /// Moves the dragged filter before `before` (place and kind in the panel,
 /// `None` for the end) on each target.
 fn move_filter_commands(
@@ -2812,6 +2829,10 @@ impl VenturiApp {
                                                         continue;
                                                     }
                                                     let tl = self.timeline_id.map(|id| &self.session.project.timelines[id]);
+                                                    if remove {
+                                                        pending_effects.extend(remove_filter_commands(tl, targets, index, kind));
+                                                        continue;
+                                                    }
                                                     for t in targets {
                                                         let Some(effects) = target_effects(tl, t) else {
                                                             continue;
@@ -2821,11 +2842,6 @@ impl VenturiApp {
                                                         };
                                                         let clip_ref = (t.timeline, t.track_index, t.clip_id);
                                                         let mut new_filters = effects.filters.clone();
-                                                        if remove {
-                                                            new_filters.remove(pos);
-                                                            pending_effects.push(set_filters(clip_ref, new_filters));
-                                                            continue;
-                                                        }
                                                         let defaults = vv_core::ClipFilter::new(kind);
                                                         let own = &mut new_filters[pos];
                                                         if reset || enabled != filter.enabled {
@@ -3099,3 +3115,7 @@ impl VenturiApp {
         (pending_effects, pending_playhead)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/properties_panel.rs"]
+mod tests;
