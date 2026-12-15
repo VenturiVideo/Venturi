@@ -779,6 +779,7 @@ impl VenturiApp {
         self.last_viewer_frame_kind = None;
         self.browsing_render_ahead = None;
         self.active_clip = None;
+        self.mixer_panel.close_dialogs();
         self.last_synced_playhead = 0;
         self.browsing = None;
         if let Some(audio) = &mut self.timeline_audio {

@@ -1592,11 +1592,11 @@ fn ripple_delete_of_two_unlinked_clips_on_the_same_range_closes_it_once() {
     app.ripple_delete_selected();
 
     let tl = &app.session.project.timelines[timeline_id];
-    for track in 0..2 {
-        assert_eq!(tl.tracks[track].clips.len(), 2);
-        assert_eq!(tl.tracks[track].clips[0].timeline_start, 0);
+    for track in &tl.tracks[..2] {
+        assert_eq!(track.clips.len(), 2);
+        assert_eq!(track.clips[0].timeline_start, 0);
         assert_eq!(
-            tl.tracks[track].clips[1].timeline_start, 10,
+            track.clips[1].timeline_start, 10,
             "moved back by 10, not 20"
         );
     }
@@ -2019,6 +2019,69 @@ fn editing_one_param_on_several_clips_keeps_their_other_values_and_moves_positio
     assert_eq!(
         clips[1].effects.transform.value_at(0).position,
         [60.0, 85.0]
+    );
+}
+
+#[test]
+fn a_fade_set_on_several_clips_fits_each_and_undoes_at_once() {
+    let mut app = VenturiApp::default();
+    let long = make_timeline_with_clip(&mut app, 1, 0, 50);
+    let short = make_timeline_with_clip(&mut app, 1, 60, 10);
+    let timeline_id = app.timeline_id.unwrap();
+    let target = |clip_id, timeline_start| PanelTarget {
+        timeline: timeline_id,
+        track_index: 1,
+        clip_id,
+        source_frame: 0,
+        timeline_start,
+        is_solid_color: false,
+        is_text: false,
+    };
+    let targets = [target(long, 0), target(short, 60)];
+    let fades = |app: &VenturiApp| {
+        let clips = &app.session.project.timelines[timeline_id].tracks[1].clips;
+        clips
+            .iter()
+            .map(|c| (c.fade_in, c.fade_out))
+            .collect::<Vec<_>>()
+    };
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::In, 25);
+    app.apply_effect_changes(commands, false);
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5);
+    app.apply_effect_changes(commands, false);
+    assert_eq!(
+        fades(&app),
+        [(25, 5), (10, 5)],
+        "a fade longer than a clip is shortened to it"
+    );
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    assert!(
+        fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5).is_empty(),
+        "clips that already have the fade get no command"
+    );
+
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "one undo takes the fade off every clip"
+    );
+
+    for (frames, pointer_down) in [(3, true), (6, true), (8, false)] {
+        let tl = Some(&app.session.project.timelines[timeline_id]);
+        let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, frames);
+        app.apply_effect_changes(commands, pointer_down);
+    }
+    assert_eq!(fades(&app), [(25, 8), (10, 8)]);
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "a drag over several clips is one undo step"
     );
 }
 
@@ -5579,4 +5642,82 @@ fn a_crash_marker_survives_a_quit_when_no_scan_is_running() {
     let removed = !marker.exists();
     assert!(kept);
     assert!(removed);
+}
+
+fn app_with_av_media(
+    tracks: &[TrackKind],
+    has_video: bool,
+    audio_streams: u16,
+) -> (VenturiApp, MediaId, TimelineId) {
+    let (mut app, _) = app_with_media_at(
+        vv_core::Rational::new(25, 1),
+        vv_core::Rational::new(25, 1),
+        50,
+    );
+    let media_id = app.session.project.media_pool.insert(vv_core::MediaItem {
+        path: "/tmp/vv-av.mp4".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 50,
+            fps: vv_core::Rational::new(25, 1),
+            width: 320,
+            height: 240,
+            has_video,
+            has_audio: true,
+            sample_rate: 48000,
+            channels: 2,
+            audio_streams,
+            file: Default::default(),
+        },
+        content_hash: 9,
+        compound: None,
+        folder: None,
+    });
+    let timeline_id = app.timeline_id.unwrap();
+    app.session.project.timelines[timeline_id].tracks =
+        tracks.iter().map(|&k| Track::new(k)).collect();
+    (app, media_id, timeline_id)
+}
+
+fn clip_counts(app: &VenturiApp, timeline_id: TimelineId) -> Vec<usize> {
+    app.session.project.timelines[timeline_id]
+        .tracks
+        .iter()
+        .map(|t| t.clips.len())
+        .collect()
+}
+
+#[test]
+fn an_audio_only_media_dropped_on_a2_lands_on_a2() {
+    let (mut app, media_id, timeline_id) = app_with_av_media(
+        &[TrackKind::Video, TrackKind::Audio, TrackKind::Audio],
+        false,
+        1,
+    );
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::Track(2),
+    );
+
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1]);
+}
+
+#[test]
+fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
+    let (mut app, media_id, timeline_id) =
+        app_with_av_media(&[TrackKind::Video, TrackKind::Audio], true, 2);
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::NewAudioTrack,
+    );
+
+    // A2 new, V2 for the video, then A3.
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1, 1, 1]);
+    let tl = &app.session.project.timelines[timeline_id];
+    assert_eq!(tl.tracks[3].kind, TrackKind::Video);
 }

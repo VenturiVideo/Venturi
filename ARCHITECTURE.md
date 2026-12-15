@@ -100,7 +100,7 @@ struct EffectStack {
     gain_db: Keyframed<f32>,
     color: Option<Keyframed<Rgba>>,   // SolidColor and Text
     title: Option<TitleParams>,       // Text only
-    filters: Vec<ClipFilter>,         // color correction, exposure, box/gaussian blur, drop shadow, in order
+    filters: Vec<ClipFilter>,         // color correction, exposure, box/gaussian blur, drop shadow, chroma key, in order
     transition_in: Option<Transition>, transition_out: Option<Transition>,
     blend_mode: BlendMode,            // 15 separable modes
     masks: Vec<ClipMask>,             // rectangle/ellipse/path, combined in order
@@ -292,7 +292,8 @@ pipeline's alpha blending; the other 14 modes copy the stack composed so far
   [plans/AUDIO_LIVE_MIX.md](plans/AUDIO_LIVE_MIX.md).
 - **Channel strips**: every audio track and the timeline master have a
   `ChannelStrip` (gain, pan, an insert chain before the fader): 6-band
-  equalizer, 3-band multiband compressor, mono and normalization. The mix is
+  equalizer, 3-band multiband compressor, true-peak limiter, mono and
+  normalization. The mix is
   per track, then the master strip on the sum.
 - **Normalization**: brings a channel to a target measured as sample peak,
   true peak (BS.1770) or integrated loudness (EBU R128); per clip
@@ -449,7 +450,9 @@ Done:
   shadows/midtones/highlights/offset wheels, per-range saturation and
   ranges, black & white preset; exposure; box and gaussian blur with
   keyframable radius and direction; drop shadow with keyframable offset,
-  grow, softness and opacity); a Color window with GPU scopes
+  grow, softness and opacity; chroma key on the BT.709 CbCr distance, with
+  keyframable tolerance, softness and spill suppression, its key color
+  picked from the clip's frame in the viewer or typed in hex); a Color window with GPU scopes
   (waveform, RGB parade, vectorscope, histogram) of the viewer's frame next
   to the color wheels; masks
   (rectangle, ellipse, bezier path; feather, invert, add/subtract/intersect;
@@ -459,7 +462,8 @@ Done:
   `vv-render/src/smooth_cut.rs`); fades; adjustment clips; compound clips (a nested
   timeline in the media pool); markers.
 - Mixer: per-track and master gain, pan, solo, equalizer, multiband
-  compressor, mono and normalization (sample peak, true peak, loudness);
+  compressor, true-peak limiter, mono and normalization (sample peak, true
+  peak, loudness);
   voiceover recording onto an armed track.
 - Silence removal driven by voice activity detection (`vv-vad`).
 - Proxies and waveforms in the background.

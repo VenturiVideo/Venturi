@@ -40,12 +40,22 @@ export RUSTFLAGS="-L native=$FFMPEG_PREFIX/lib -C link-arg=-Wl,-rpath-link,$FFMP
 # Changing RUSTFLAGS/FFMPEG_DIR is not enough to make vv-app relink if a release
 # artifact is already cached: we force it by cleaning the ffmpeg chain.
 cargo clean --release -p ffmpeg-sys-next -p vv-media -p vv-app
-cargo build -p vv-app --release
+# Parakeet runs on the GPU where the prebuilt WebGPU backend exists: on
+# x86_64. Other architectures keep the build without the Parakeet engine.
+if [ "$ARCH" = "x86_64" ]; then
+    cargo build -p vv-app --release --features parakeet-webgpu
+else
+    cargo build -p vv-app --release
+fi
 
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
 cp "$TARGET_DIR/release/vv-app" "$APPDIR/usr/bin/"
 cp -a "$FFMPEG_PREFIX"/lib/*.so.* "$APPDIR/usr/lib/"
+if [ "$ARCH" = "x86_64" ]; then
+    # ort's copy-dylibs leaves libwebgpu_dawn.so a symlink into its cache.
+    cp -L "$TARGET_DIR/release/libwebgpu_dawn.so" "$APPDIR/usr/lib/"
+fi
 cp packaging/appimage/venturi.desktop "$APPDIR/"
 mkdir -p "$APPDIR/usr/share/applications"
 cp packaging/appimage/venturi.desktop "$APPDIR/usr/share/applications/"
@@ -72,7 +82,7 @@ ln -s usr/bin/vv-app "$APPDIR/AppRun"
 # binary without an rpath. patchelf acts on the copied file, regardless of
 # the cache. --force-rpath => DT_RPATH (not RUNPATH), so it applies to
 # indirect dependencies too, e.g. libavcodec -> libx264.
-patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$APPDIR/usr/bin/vv-app"
+patchelf --force-rpath --set-rpath '$ORIGIN:$ORIGIN/../lib' "$APPDIR/usr/bin/vv-app"
 
 # Honest bundle check: the build machine has system ffmpeg, so `ldd` would
 # resolve the libav from there, masking a broken bundle (missing rpath or
@@ -108,11 +118,17 @@ if [ ! -x "$TOOL" ]; then
     chmod +x "$TOOL"
 fi
 # No FUSE in containers: appimagetool extracts itself.
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$TOOL" "$APPDIR" "$OUT"
+UPDATE_INFO="gh-releases-zsync|VenturiVideo|Venturi|latest|Venturi-$ARCH.AppImage.zsync"
+(
+    # appimagetool writes the .zsync sidecar in its working directory.
+    cd "$(dirname "$OUT")"
+    APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" "$TOOL" -u "$UPDATE_INFO" "$APPDIR" "$OUT"
+)
+test -s "$OUT.zsync"
 
 # In the container the target dir is a volume: the AppImage must be moved out.
 if [ -n "${VV_APPIMAGE_OUT:-}" ]; then
-    cp "$OUT" "$VV_APPIMAGE_OUT/"
+    cp "$OUT" "$OUT.zsync" "$VV_APPIMAGE_OUT/"
     OUT="$VV_APPIMAGE_OUT/$(basename "$OUT")"
 fi
 echo "AppImage: $OUT"

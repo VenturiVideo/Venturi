@@ -28,8 +28,9 @@ fn solid(session: &mut Session, timeline: &str, at: i64, duration: i64) -> Strin
 fn tracks(session: &mut Session, timeline: &str) -> Value {
     ok(
         session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.into(),
+            tracks: None,
         }),
     )["tracks"]
         .clone()
@@ -163,6 +164,36 @@ fn insert_clip_audio_only_creates_its_track_when_there_is_none() {
     args.video = false;
     let clips = ok(&mut session, ToolCall::InsertClip(args))["clips"].clone();
     assert_eq!(clips[0]["track"], "A2");
+}
+
+#[test]
+fn insert_clip_on_v2_puts_the_audio_on_a2_even_without_audio_tracks() {
+    let dir = test_dir("insert-v2");
+    let a = clip_file(&dir, "a.mp4");
+    let mut session = Session::default();
+    let media = import(&mut session, &[&a])["media"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let timeline = with_timeline(&mut session);
+    ok(
+        &mut session,
+        ToolCall::AddTrack(AddTrackArgs {
+            timeline_id: timeline.clone(),
+            if_revision: None,
+            kind: TrackKindArg::Video,
+        }),
+    );
+
+    for tl in session.project.timelines.values_mut() {
+        tl.tracks.retain(|t| t.kind == vv_core::TrackKind::Video);
+    }
+
+    let mut args = insert(&timeline, &media);
+    args.video_track = Some("V2".into());
+    let clips = ok(&mut session, ToolCall::InsertClip(args))["clips"].clone();
+    assert_eq!(clips[0]["track"], "V2");
+    assert_eq!(clips[1]["track"], "A2");
 }
 
 #[test]
@@ -350,7 +381,7 @@ fn set_clip_properties_checks_ranges_and_applies_everything() {
     let before = session.history.position();
     ok(
         &mut session,
-        ToolCall::SetClipProperties(props(Some(40.0), Some(10))),
+        ToolCall::SetClipProperties(props(Some(33.3), Some(10))),
     );
     assert_eq!(session.history.position(), before + 1);
     let detail = ok(
@@ -362,8 +393,22 @@ fn set_clip_properties_checks_ranges_and_applies_everything() {
     );
     assert_eq!(detail["disabled"], true);
     assert_eq!(detail["fade_in"], 10);
-    assert_eq!(detail["effects"]["color"]["default"]["b"], 1.0);
+    assert_eq!(detail["effects"]["color"]["b"], 1.0);
     assert_eq!(detail["effects"]["matte"], "Luma");
+    assert_eq!(
+        detail["effects"]["transform"],
+        json!({"position_x": 10.0, "position_y": -5.0, "opacity": 33.3}),
+        "only what differs from a fresh clip, by name"
+    );
+    assert_eq!(
+        detail["effects"]["transform"]["opacity"].to_string(),
+        "33.3",
+        "no f32 widening noise"
+    );
+    assert!(
+        detail["effects"]["gain_db"].is_null(),
+        "0 dB is the default"
+    );
 }
 
 #[test]
@@ -435,8 +480,9 @@ fn links_and_markers() {
     );
     let markers = ok(
         &mut session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.clone(),
+            tracks: None,
         }),
     )["markers"]
         .clone();
@@ -452,8 +498,9 @@ fn unknown_ids_are_reported() {
         clip_id: "99".into(),
     });
     assert_eq!(error(&mut session, call), "no clip \"99\" in this timeline");
-    let call = ToolCall::GetTimeline(TimelineArgs {
+    let call = ToolCall::GetTimeline(GetTimelineArgs {
         timeline_id: "7".into(),
+        tracks: None,
     });
     assert_eq!(error(&mut session, call), "unknown timeline id \"7\"");
     assert!(matches!(
@@ -570,8 +617,9 @@ fn edits_are_refused_when_the_timeline_changed_since_the_agent_read_it() {
     let clip = solid(&mut session, &timeline, 0, 50);
     let read = ok(
         &mut session,
-        ToolCall::GetTimeline(TimelineArgs {
+        ToolCall::GetTimeline(GetTimelineArgs {
             timeline_id: timeline.clone(),
+            tracks: None,
         }),
     )["revision"]
         .as_str()
@@ -797,14 +845,10 @@ fn masks_are_set_reported_and_validated() {
     let masks = &clip_effects(&mut session, &timeline, &clip)["masks"];
     assert_eq!(masks[0]["shape"], "Ellipse");
     assert_eq!(masks[0]["invert"], true);
+    assert_eq!(masks[0]["params"]["center_x"], 100.0);
+    assert_eq!(masks[0]["params"]["feather"], 20.0);
     assert_eq!(masks[1]["mode"], "Subtract");
-    assert_eq!(
-        masks[1]["path"]["default"]["points"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(masks[1]["path"]["points"].as_array().unwrap().len(), 3);
     assert_eq!(ok(&mut session, ToolCall::Undo)["undone"], "Masks");
     ok(&mut session, ToolCall::Redo);
 
@@ -820,8 +864,29 @@ fn masks_are_set_reported_and_validated() {
         .contains("opacity")
     );
     ok(&mut session, set(Vec::new()));
+    assert!(clip_effects(&mut session, &timeline, &clip)["masks"].is_null());
+}
+
+#[test]
+fn get_timeline_lists_only_what_differs_from_a_fresh_clip() {
+    let mut session = Session::default();
+    let timeline = with_timeline(&mut session);
+    let clip = solid(&mut session, &timeline, 0, 50);
+    let get = |only: Option<Vec<&str>>| {
+        ToolCall::GetTimeline(GetTimelineArgs {
+            timeline_id: timeline.clone(),
+            tracks: only.map(|names| names.into_iter().map(Into::into).collect()),
+        })
+    };
+    let video = &ok(&mut session, get(Some(vec!["v1"])))["tracks"];
+    assert_eq!(video.as_array().unwrap().len(), 1);
     assert_eq!(
-        clip_effects(&mut session, &timeline, &clip)["masks"],
-        json!([])
+        video[0],
+        json!({
+            "name": "V1",
+            "kind": "video",
+            "clips": [{"id": clip, "start": 0, "end": 50, "type": "solid_color"}],
+        })
     );
+    assert!(error(&mut session, get(Some(vec!["A7"]))).starts_with("no track \"A7\""));
 }

@@ -13,7 +13,7 @@ mod socket;
 mod stdout_guard;
 mod tools;
 
-pub use dispatch::{Dispatch, Pending, dispatch};
+pub use dispatch::{Dispatch, Pending, SessionStep, dispatch};
 pub use host::{
     Disconnected, McpHandle, McpInbox, McpRequest, PendingCalls, Reply, channel, run_headless,
 };
