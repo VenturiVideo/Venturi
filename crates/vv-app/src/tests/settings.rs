@@ -28,6 +28,33 @@ fn every_action_label_is_translated() {
 }
 
 #[test]
+fn a_quick_fullscreen_shortcut_keeps_its_modifiers_until_the_press_is_handled() {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+    }
+    raw.events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    ctx.run_ui(raw, |ui| {
+        ui.input(|input| {
+            assert!(Shortcut::ctrl(egui::Key::F).pressed(input));
+            assert!(!Shortcut::plain(egui::Key::F).pressed(input));
+        })
+    })
+    .textures_delta
+    .clear();
+}
+
+#[test]
 fn default_shortcuts_are_unique() {
     let keymap = Keymap::default();
     let mut seen = Vec::new();
