@@ -439,30 +439,14 @@ fn transcribe_timeline(
             .filter(|(key, _)| needs.iter().any(|n| n.key == *key))
             .map(|(key, secs)| (key, analysis_cost(key, secs)))
             .collect();
-        let to_transcribe: f64 = needs
-            .iter()
-            .flat_map(|n| n.ranges.iter().map(|r| (n.key, r)))
-            .map(|(key, range)| missing_secs(key, engine, language, range))
-            .sum();
+        let to_transcribe = transcript::missing_secs(&needs, engine, language);
         let mut meter = Meter::new(progress, to_transcribe + to_analyze.values().sum::<f64>());
         report_loading(&mut meter, to_transcribe);
-        for need in &needs {
-            for range in &need.ranges {
-                let (hash, stream) = need.key;
-                let secs = missing_secs(need.key, engine, language, range);
-                transcript::media_transcript(
-                    &need.path,
-                    hash,
-                    stream,
-                    engine,
-                    language,
-                    range.clone(),
-                    |p| report_transcript(&mut meter, p),
-                )
-                .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
-                meter.finish_stage(secs);
-            }
-        }
+        transcript::transcribe(&needs, engine, language, |p| {
+            report_transcript(&mut meter, p)
+        })
+        .map_err(ToolError)?;
+        meter.finish_stage(to_transcribe);
         // A failed speech analysis does not lose the transcript: the cached
         // words stand, unmarked.
         let streams: HashMap<StreamKey, (Vec<Word>, Option<Arc<silence::SpeechAnalysis>>)> = needs

@@ -5,7 +5,7 @@
 
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::{OwnedTensorArrayData, Tensor};
@@ -14,13 +14,11 @@ use crate::SAMPLE_RATE;
 use crate::chunks;
 use crate::ctc::FrameWord;
 
-/// Where the sessions run. `Gpu` is WebGPU or CUDA, whichever feature
-/// the crate was built with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Device {
-    Cpu,
-    Gpu,
-}
+pub use crate::Device;
+
+/// Video memory the model takes on the GPU, weights and activations:
+/// measured, with some room.
+pub const GPU_BYTES: u64 = 3_000_000_000;
 
 /// The encoder subsamples the feature frames by this factor, and one
 /// feature frame covers `HOP` samples: an output frame is
@@ -66,23 +64,11 @@ impl Model {
                 dir.join("vocab.txt").display()
             ));
         };
-        let env = environment()?;
         let gpu = device == Device::Gpu;
         let open = |file: &str, on_gpu: bool| -> Result<Session, String> {
             let path = dir.join(file);
-            let mut builder =
-                Session::builder(env).map_err(|e| format!("{}: {e}", path.display()))?;
-            if on_gpu {
-                #[cfg(feature = "parakeet-webgpu")]
-                let ep = ort::ep::WebGPU::default().build().error_on_failure();
-                #[cfg(feature = "parakeet-cuda")]
-                let ep = ort::ep::CUDA::default().build().error_on_failure();
-                builder = builder
-                    .with_execution_providers([ep])
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            builder
-                .commit_from_file(&path)
+            crate::runtime::builder(on_gpu)
+                .and_then(|mut b| b.commit_from_file(&path).map_err(|e| e.to_string()))
                 .map_err(|e| format!("{}: {e}", path.display()))
         };
         Ok(Self {
@@ -102,16 +88,6 @@ impl Model {
             blank,
         })
     }
-}
-
-/// ort allows only one environment per process, so it is built once, with
-/// no execution providers: each session registers its own.
-static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-
-fn environment() -> Result<&'static ort::environment::Environment, String> {
-    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 fn vocab(dir: &Path) -> Result<Vec<String>, String> {
