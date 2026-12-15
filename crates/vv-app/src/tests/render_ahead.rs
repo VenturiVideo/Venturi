@@ -155,27 +155,33 @@ fn walk_and_fill_fits_a_stretched_image_in_the_budget_of_one_frame() {
         armed: Default::default(),
     }]));
     let one_frame = vv_media::yuv420_frame_bytes(320, 240);
-    let caches = SharedFrameCache::new();
 
-    let outcome = walk_and_fill(
-        &project,
-        timeline_id,
-        &caches,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        0,
-        one_frame,
-        false,
-        None,
-        1,
-        DEFAULT_LOOKAHEAD_SECS,
-        DEFAULT_BEHIND_SECS,
-        &LiveTarget::still(0),
-    );
+    // From the middle the still is in both windows, behind and ahead.
+    for playhead in [0, 30] {
+        let caches = SharedFrameCache::new();
+        let outcome = walk_and_fill(
+            &project,
+            timeline_id,
+            &caches,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            playhead,
+            one_frame,
+            false,
+            None,
+            1,
+            DEFAULT_LOOKAHEAD_SECS,
+            DEFAULT_BEHIND_SECS,
+            &LiveTarget::still(playhead),
+        );
 
-    assert!(outcome.caught_up);
-    assert!((0..60).all(|frame| caches.get(image, frame).is_some()));
-    assert_eq!(caches.bytes_used(), one_frame);
+        assert!(outcome.caught_up, "playhead={playhead}");
+        assert!(
+            (0..60).all(|frame| caches.get(image, frame).is_some()),
+            "playhead={playhead}"
+        );
+        assert_eq!(caches.bytes_used(), one_frame, "playhead={playhead}");
+    }
 }
 
 /// Like `make_test_clip`, but with a short and explicit GOP: without

@@ -1293,7 +1293,14 @@ fn walk_and_fill_paced(
     }
     let forward_media: HashSet<MediaId> = forward_segments.iter().map(|s| s.media_id).collect();
     let behind_media: HashSet<MediaId> = behind_segments.iter().map(|s| s.media_id).collect();
-    open.retain(|id, _| forward_media.contains(id));
+    let is_still = |id: &MediaId| {
+        project
+            .media_pool
+            .get(*id)
+            .is_some_and(|item| item.meta.is_image())
+    };
+    // A still keeps its forward decoder behind the playhead too, see below.
+    open.retain(|id, _| forward_media.contains(id) || (behind_media.contains(id) && is_still(id)));
     open_behind.retain(|id, _| behind_media.contains(id));
     open_keys.retain(|id, _| forward_media.contains(id));
 
@@ -1491,7 +1498,15 @@ fn walk_and_fill_paced(
         keyframe_first: false,
         ..ctx
     };
-    if let ControlFlow::Break(outcome) = fill_segments(&behind_chunks, &behind_ctx, open_behind) {
+    // A still decoder hands out one allocation, charged once only if both
+    // windows take it from the same decoder.
+    let (still_chunks, video_chunks): (Vec<WantedRange>, Vec<WantedRange>) = behind_chunks
+        .into_iter()
+        .partition(|c| is_still(&c.media_id));
+    if let ControlFlow::Break(outcome) = fill_segments(&still_chunks, &behind_ctx, open) {
+        return outcome;
+    }
+    if let ControlFlow::Break(outcome) = fill_segments(&video_chunks, &behind_ctx, open_behind) {
         return outcome;
     }
     // Immediately removes the leftover transit frames: the UI reads the state just
