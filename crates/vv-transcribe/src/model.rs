@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::Arc;
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+use std::sync::Mutex;
 
 use crate::Device;
 use crate::languages::{Language, Vocab};
@@ -145,6 +147,10 @@ pub struct Model {
 }
 
 impl Model {
+    /// Video memory it takes on the GPU, weights and the activations of the
+    /// longest piece: measured, with some room.
+    pub const GPU_BYTES: u64 = 3_200_000_000;
+
     /// `weights`: the model.safetensors of `language`.
     pub fn load(weights: &Path, language: &Language, device: Device) -> Result<Self, String> {
         let vocab = language.vocab()?;
@@ -182,31 +188,6 @@ impl Model {
             runner: Arc::new(runner),
             vocab: Arc::new(vocab),
         })
-    }
-
-    /// The model of `language` on `device` loaded by an earlier call if
-    /// still in use: it holds over a gigabyte, so it is not kept once every
-    /// user is done.
-    pub fn shared(
-        weights: &Path,
-        language: &'static Language,
-        device: Device,
-    ) -> Result<Arc<Self>, String> {
-        type Loaded = Vec<((&'static str, Device), Weak<Model>)>;
-        static LOADED: Mutex<Loaded> = Mutex::new(Vec::new());
-        let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
-        loaded.retain(|(_, model)| model.strong_count() > 0);
-        let key = (language.code, device);
-        if let Some(model) = loaded
-            .iter()
-            .find(|(k, _)| *k == key)
-            .and_then(|(_, model)| model.upgrade())
-        {
-            return Ok(model);
-        }
-        let model = Arc::new(Self::load(weights, language, device)?);
-        loaded.push((key, Arc::downgrade(&model)));
-        Ok(model)
     }
 
     pub fn device(&self) -> Device {

@@ -271,6 +271,7 @@ impl VenturiApp {
         let keys = needs.iter().map(|n| n.key).collect();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let _in_use = vv_session::transcript_models::in_use();
             let mut last_report: Option<std::time::Instant> = None;
             // A source that fails (offline, say) does not hold up the others.
             let mut first_error = None;

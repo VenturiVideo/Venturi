@@ -446,6 +446,7 @@ fn transcribe_timeline(
             .sum();
         let mut meter = Meter::new(progress, to_transcribe + to_analyze.values().sum::<f64>());
         report_loading(&mut meter, to_transcribe);
+        let _in_use = vv_session::transcript_models::in_use();
         for need in &needs {
             for range in &need.ranges {
                 let (hash, stream) = need.key;

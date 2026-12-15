@@ -25,6 +25,9 @@ pub mod parakeet_download;
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 mod runtime;
 
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+pub mod vram;
+
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};

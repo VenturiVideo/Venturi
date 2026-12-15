@@ -16,6 +16,10 @@ use crate::ctc::FrameWord;
 
 pub use crate::Device;
 
+/// Video memory the model takes on the GPU, weights and activations:
+/// measured, with some room.
+pub const GPU_BYTES: u64 = 3_000_000_000;
+
 /// The encoder subsamples the feature frames by this factor, and one
 /// feature frame covers `HOP` samples: an output frame is
 /// `SUBSAMPLE * HOP / SAMPLE_RATE` seconds.

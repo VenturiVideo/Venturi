@@ -194,6 +194,9 @@ impl SettingsDialog {
                 ui.add_space(4.0);
             }
         }
+        if vv_session::transcript_models::gpu_available() {
+            Self::model_memory(ui, langpacks);
+        }
         let default = langpacks.default_language().map(|l| l.code);
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("transcript_languages")
@@ -274,6 +277,39 @@ impl SettingsDialog {
                 ui.colored_label(crate::theme::ERROR, error);
             }
         });
+    }
+
+    /// Where the models run, and whether they stay loaded between
+    /// transcriptions.
+    fn model_memory(ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        use vv_session::transcript_models::Device;
+        ui.strong(t!("settings.transcribe_device"));
+        let device = langpacks.device();
+        ui.horizontal(|ui| {
+            if ui
+                .radio(device == Device::Gpu, t!("settings.transcribe_gpu"))
+                .on_hover_text(t!("settings.transcribe_gpu_hint"))
+                .clicked()
+            {
+                langpacks.set_device(Device::Gpu);
+            }
+            if ui
+                .radio(device == Device::Cpu, t!("settings.transcribe_cpu"))
+                .on_hover_text(t!("settings.transcribe_cpu_hint"))
+                .clicked()
+            {
+                langpacks.set_device(Device::Cpu);
+            }
+        });
+        let mut keep = langpacks.keep_loaded();
+        if ui
+            .checkbox(&mut keep, t!("settings.keep_models_loaded"))
+            .on_hover_text(t!("settings.keep_models_loaded_hint"))
+            .changed()
+        {
+            langpacks.set_keep_loaded(keep);
+        }
+        ui.add_space(8.0);
     }
 
     /// The engine choice; the Parakeet model's download state sits next
