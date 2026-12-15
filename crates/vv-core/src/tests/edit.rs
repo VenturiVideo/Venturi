@@ -820,3 +820,45 @@ fn slip_clips_moves_the_content_of_the_whole_group_and_undoes() {
     history.undo(&mut project);
     assert_eq!(snapshot(&project, tl), before);
 }
+
+#[test]
+fn moved_clips_landing_on_each_other_never_overlap() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let low = put(&mut project, &mut history, tl, 0, 0, 100);
+    let high = put(&mut project, &mut history, tl, 1, 0, 100);
+    let before = snapshot(&project, tl);
+    let position = history.position();
+
+    // The UI clamps the lower clip on the bottom track: both land on it.
+    move_clips(
+        &mut project,
+        &mut history,
+        tl,
+        vec![(high, 1, 0, 0), (low, 0, 0, 0)],
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 100, 0)]);
+    assert!(spans(&project, tl, 1).is_empty());
+    assert_eq!(history.position(), position + 1);
+    assert_eq!(history.labels().last(), Some(CommandLabel::MoveClips));
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+}
+
+#[test]
+fn a_moved_clip_partly_covered_by_another_is_cut_where_the_later_starts() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let long = put(&mut project, &mut history, tl, 0, 0, 100);
+    let short = put(&mut project, &mut history, tl, 1, 0, 50);
+
+    move_clips(
+        &mut project,
+        &mut history,
+        tl,
+        vec![(long, 0, 0, 0), (short, 1, 0, 30)],
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 30, 0), (30, 80, 0)]);
+}
