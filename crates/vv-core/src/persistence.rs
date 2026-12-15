@@ -25,6 +25,12 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
     // Never replace a loadable project with one that would not load.
     ron::from_str::<Project>(&contents)?;
     let target = resolve_links(path);
+    // The rename needs only the folder's permission: this keeps a file
+    // that forbids writing from being replaced.
+    match std::fs::OpenOptions::new().write(true).open(&target) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let dir = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),

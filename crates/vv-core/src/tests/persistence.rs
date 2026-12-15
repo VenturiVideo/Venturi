@@ -408,6 +408,40 @@ fn saving_over_a_project_keeps_its_permissions() {
 
 #[cfg(unix)]
 #[test]
+fn saving_over_a_read_only_project_fails_and_keeps_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("vv-core-persistence-read-only");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("Kept"), &path).expect("save failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        eprintln!("skipped: privileges bypass the file mode");
+        return;
+    }
+
+    assert!(save_project(&titled("Replaced"), &path).is_err());
+
+    assert_eq!(timeline_names(&path), ["Kept"]);
+    assert_eq!(dir_entries(&dir).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_write_only_project_replaces_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("vv-core-persistence-write-only");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("First"), &path).expect("save failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+    save_project(&titled("Second"), &path).expect("save failed");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(timeline_names(&path), ["Second"]);
+}
+
+#[cfg(unix)]
+#[test]
 fn saving_through_a_dangling_symlink_creates_its_target_and_keeps_the_link() {
     let dir = TempDir::new("vv-core-persistence-dangling");
     let real = dir.join("real.vvproj");
