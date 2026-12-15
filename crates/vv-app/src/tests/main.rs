@@ -5229,6 +5229,48 @@ fn a_replaced_project_does_not_inherit_the_last_export_destination() {
 }
 
 #[test]
+fn detached_viewer_shortcut_leaves_root_windowed() {
+    let mut app = VenturiApp::default();
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    app.settings.panels.docked_windows[3].detached = true;
+    let mut input = egui::RawInput::default();
+    input
+        .events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+    input.events.push(egui::Event::Key {
+        key: egui::Key::F,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    });
+    let mut output = ctx.run_ui(input, |ui| app.handle_shortcuts(ui));
+    output.textures_delta.clear();
+    assert!(app.viewer_fullscreen);
+    assert!(
+        !output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::Fullscreen(true)))
+    );
+}
+
+#[test]
+fn root_focus_clears_the_detached_transcript() {
+    let mut app = VenturiApp::default();
+    app.settings.panels.inspector_window.detached = true;
+    app.transcript_panel.focused = true;
+    app.transcript_panel.text_focused = true;
+    let mut input = egui::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut input);
+    assert!(!app.transcript_panel.focused && !app.transcript_panel.text_focused);
+}
+
+#[test]
 fn ctrl_comma_opens_the_settings() {
     let mut app = VenturiApp::default();
     let ctx = egui::Context::default();

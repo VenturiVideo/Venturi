@@ -4285,6 +4285,13 @@ impl eframe::App for VenturiApp {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let (native, source) = panel_window::forward_to_root(ctx, raw_input);
+        if raw_input.viewport_id == egui::ViewportId::ROOT
+            && (source.is_some_and(|id| id != "properties")
+                || (raw_input.focused && self.settings.panels.inspector_window.detached))
+        {
+            self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
+        }
         if native {
             self.media_pool_state.focused = source == Some("media_pool");
             self.keyframe_editor
@@ -5304,6 +5311,10 @@ impl VenturiApp {
         }
         self.settings.panels.docked_windows[3] = viewer_placement;
         if viewer_placement.detached {
+            if !viewer_native && self.viewer_fullscreen {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             panel_window::fullscreen(ui.ctx(), "viewer", self.viewer_fullscreen);
         } else if self.viewer_fullscreen {
             transport_action = self.show_fullscreen_viewer(ui.ctx());

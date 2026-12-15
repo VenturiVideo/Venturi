@@ -54,6 +54,7 @@ fn child_file_drops_reach_the_root_once_even_without_keyboard_focus() {
     let mut output = ctx.run_ui(
         RawInput {
             focused: false,
+            events: vec![Event::PointerMoved(egui::pos2(32.0, 71.0))],
             dropped_files: vec![file.clone()],
             ..Default::default()
         },
@@ -71,8 +72,13 @@ fn child_file_drops_reach_the_root_once_even_without_keyboard_focus() {
     assert!(child.dropped_files.is_empty());
     let mut root = RawInput::default();
     forward_to_root(&ctx, &mut root);
-    assert_eq!(root.dropped_files.len(), 1);
-    assert!(std::sync::Arc::ptr_eq(&root.dropped_files[0], &file));
+    assert!(root.dropped_files.is_empty());
+    let drops = take_drops(&ctx);
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].panel, "media_pool");
+    assert_eq!(drops[0].pointer, Some(egui::pos2(32.0, 71.0)));
+    assert!(std::sync::Arc::ptr_eq(&drops[0].files[0], &file));
+    assert!(take_drops(&ctx).is_empty());
     let mut next = RawInput::default();
     forward_to_root(&ctx, &mut next);
     assert!(next.dropped_files.is_empty());

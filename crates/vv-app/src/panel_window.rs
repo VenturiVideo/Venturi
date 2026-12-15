@@ -42,18 +42,33 @@ struct Forwarded {
     source: Option<&'static str>,
 }
 
+#[derive(Clone)]
+pub(crate) struct PanelDrop {
+    pub panel: &'static str,
+    pub pointer: Option<egui::Pos2>,
+    pub files: Vec<egui::DroppedFileHandle>,
+}
+
+pub(crate) fn take_drops(ctx: &Context) -> Vec<PanelDrop> {
+    ctx.data_mut(|d| d.remove_temp::<Vec<PanelDrop>>(Id::new("panel-file-drops")))
+        .unwrap_or_default()
+}
+
 fn record_input(ui: &Ui, id: &'static str) {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let drops = ui.input(|i| i.raw.dropped_files.clone());
     let drop_frame = Id::new(("panel-drop-frame", id));
     if !drops.is_empty() && ctx.data(|d| d.get_temp::<u64>(drop_frame)) != Some(frame) {
+        let pointer = ui.input(|i| i.pointer.latest_pos());
         ctx.data_mut(|d| {
             let key = Id::new("panel-file-drops");
-            let mut queued = d
-                .remove_temp::<Vec<egui::DroppedFileHandle>>(key)
-                .unwrap_or_default();
-            queued.extend(drops);
+            let mut queued = d.remove_temp::<Vec<PanelDrop>>(key).unwrap_or_default();
+            queued.push(PanelDrop {
+                panel: id,
+                pointer,
+                files: drops,
+            });
             d.insert_temp(key, queued);
             d.insert_temp(drop_frame, frame);
         });
@@ -105,12 +120,6 @@ pub(crate) fn forward_to_root(ctx: &Context, raw: &mut RawInput) -> (bool, Optio
     if raw.viewport_id != ViewportId::ROOT {
         return (false, None);
     }
-    raw.dropped_files.extend(
-        ctx.data_mut(|d| {
-            d.remove_temp::<Vec<egui::DroppedFileHandle>>(Id::new("panel-file-drops"))
-        })
-        .unwrap_or_default(),
-    );
     let forwarded = ctx
         .data_mut(|d| d.remove_temp::<Forwarded>(Id::new("panel-forwarded")))
         .unwrap_or_default();

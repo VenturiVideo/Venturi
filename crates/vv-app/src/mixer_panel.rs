@@ -283,10 +283,10 @@ pub(crate) fn show_mixer(
                 meters,
                 &mut presets,
             ));
+            save_chain_dialog(ui.ctx(), state, project, &mut presets);
             effect_drawn = true;
         },
     );
-    save_chain_dialog(ctx, state, project, &mut presets);
     match active {
         Some((id, timeline)) if !effect_drawn => {
             commands.extend(effect_window(

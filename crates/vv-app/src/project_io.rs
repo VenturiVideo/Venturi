@@ -371,12 +371,24 @@ impl VenturiApp {
         });
         // Drawn again this frame if the pool is still shown.
         let pool_area = self.library_ui.area.take();
+        let detached = self.settings.panels.docked_windows[0].detached;
+        let over_pool = |position| {
+            pool_area
+                .zip(position)
+                .is_some_and(|(area, p)| area.contains(p))
+        };
+        self.route_drop(paths, !detached && over_pool(pointer));
+        for drop in crate::panel_window::take_drops(ctx) {
+            let on_pool = drop.panel == "media_pool" && over_pool(drop.pointer);
+            let paths = drop.files.iter().map(|f| f.path().to_path_buf()).collect();
+            self.route_drop(paths, on_pool);
+        }
+    }
+
+    fn route_drop(&mut self, paths: Vec<PathBuf>, on_pool: bool) {
         if paths.is_empty() {
             return;
         }
-        let on_pool = pool_area
-            .zip(pointer)
-            .is_some_and(|(area, p)| area.contains(p));
         match self.library_ui.tab {
             library_ui::PoolTab::Library if on_pool => {
                 let folder = self.library_ui.pool.file_drop_folder.clone();

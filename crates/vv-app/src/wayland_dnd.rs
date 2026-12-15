@@ -104,8 +104,8 @@ impl PointerState {
         }
     }
 
-    fn bind(&mut self, token: u64) {
-        self.binding = Some((token, self.generation));
+    fn bind(&mut self, token: u64, generation: u64) {
+        self.binding = Some((token, generation));
     }
 
     fn cancel(&mut self) {
@@ -140,14 +140,15 @@ impl PointerState {
 #[derive(Clone)]
 pub(crate) struct PointerBridge {
     state: Arc<Mutex<PointerState>>,
-    bind: Arc<dyn Fn(u64) + Send + Sync>,
+    bind: Arc<dyn Fn(u64, u64) + Send + Sync>,
     token: Arc<AtomicU64>,
 }
 
 impl PointerBridge {
     pub(crate) fn begin_drag(&self) -> u64 {
         let token = self.token.fetch_add(1, Ordering::Relaxed);
-        (self.bind)(token);
+        let generation = self.state.lock().unwrap().generation;
+        (self.bind)(token, generation);
         token
     }
 
@@ -157,7 +158,7 @@ impl PointerBridge {
 }
 
 enum PointerSync {
-    Bind(u64),
+    Bind(u64, u64),
     Release(u64),
 }
 
@@ -206,10 +207,10 @@ impl WaylandDnd {
         let bind_queue = qh.clone();
         let pointer = PointerBridge {
             state: pointer_state.clone(),
-            bind: Arc::new(move |token| {
+            bind: Arc::new(move |token, generation| {
                 bind_conn
                     .display()
-                    .sync(&bind_queue, PointerSync::Bind(token));
+                    .sync(&bind_queue, PointerSync::Bind(token, generation));
                 let _ = bind_conn.flush();
             }),
             token: Arc::new(AtomicU64::new(1)),
@@ -298,6 +299,14 @@ impl egui::DroppedFile for DroppedPath {
     }
 }
 
+struct DropOffer(DragOffer);
+
+impl Drop for DropOffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 struct State {
     registry: RegistryState,
     seats: SeatState,
@@ -305,7 +314,7 @@ struct State {
     devices: Vec<DataDevice>,
     pointers: Vec<(WlSeat, WlPointer)>,
     pointer_state: Arc<Mutex<PointerState>>,
-    transfers: Vec<(ReadPipe, DragOffer)>,
+    transfers: Vec<(ReadPipe, DropOffer)>,
     conn: Connection,
     shared: Arc<Mutex<Shared>>,
     ctx: egui::Context,
@@ -324,9 +333,11 @@ impl State {
         WaylandSource::new(self.conn.clone(), queue).insert(handle.clone())?;
         events.run(None, self, |state| {
             for (pipe, offer) in state.transfers.drain(..) {
+                let mut pending = Some(offer);
                 if let Err(e) = read_drop(&handle, pipe, move |state, bytes| {
-                    offer.finish();
-                    offer.destroy();
+                    let Some(offer) = pending.take() else { return };
+                    offer.0.finish();
+                    drop(offer);
                     let _ = state.conn.flush();
                     state
                         .shared
@@ -436,7 +447,7 @@ impl Dispatch<WlCallback, PointerSync> for State {
     ) {
         let mut pointer = state.pointer_state.lock().unwrap();
         match action {
-            PointerSync::Bind(token) => pointer.bind(*token),
+            PointerSync::Bind(token, generation) => pointer.bind(*token, *generation),
             PointerSync::Release(generation) => pointer.finish_release(*generation),
         }
         state.ctx.request_repaint();
@@ -492,7 +503,7 @@ impl DataDeviceHandler for State {
             return;
         };
         let _ = self.conn.flush();
-        self.transfers.push((pipe, offer));
+        self.transfers.push((pipe, DropOffer(offer)));
     }
 }
 

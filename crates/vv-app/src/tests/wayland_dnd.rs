@@ -76,7 +76,7 @@ fn gesture(
     let bind_state = state.clone();
     let pointer = PointerBridge {
         state: state.clone(),
-        bind: Arc::new(move |token| bind_state.lock().unwrap().bind(token)),
+        bind: Arc::new(move |token, generation| bind_state.lock().unwrap().bind(token, generation)),
         token: Arc::new(AtomicU64::new(1)),
     };
     ctx.add_plugin(crate::panel_drag::NativeDrag::with_wayland(pointer));
@@ -313,11 +313,11 @@ fn wayland_pointer_binding_handles_late_binding_new_gestures_and_other_seats() {
     let point = egui::pos2(80.0, 120.0);
     state.enter(7, surface(20, point));
     state.finish_release(first);
-    state.bind(1);
+    state.bind(1, first);
     assert_eq!(state.drop_position(1), PointerDrop::Dropped(point));
     state.press(7, surface(10, egui::Pos2::ZERO));
     assert_eq!(state.drop_position(1), PointerDrop::Cancelled);
-    state.bind(2);
+    state.bind(2, state.generation);
     state.finish_release(first);
     assert_eq!(state.drop_position(2), PointerDrop::Pending);
     state.cancel();
@@ -383,4 +383,19 @@ fn shutdown_does_not_wait_for_a_drag_source_to_close_its_pipe() {
     assert!(done);
     std::mem::drop(events);
     assert!(writer.write_all(b"more").is_err());
+}
+
+#[test]
+fn delayed_bind_does_not_adopt_a_new_gesture() {
+    let mut state = PointerState::default();
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    let first = state.generation;
+    state.cancel();
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    state.bind(7, first);
+    state.enter(1, surface(11, egui::pos2(5.0, 7.0)));
+    let second = state.release(1).unwrap();
+    assert_ne!(first, second);
+    state.finish_release(second);
+    assert_eq!(state.drop_position(7), PointerDrop::Cancelled);
 }
