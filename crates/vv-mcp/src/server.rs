@@ -118,7 +118,9 @@ impl VenturiServer {
         self.call(ToolCall::OpenProject(args)).await
     }
 
-    #[tool(description = "Saves the project, to `path` or to its current file.")]
+    #[tool(
+        description = "Saves the project, to `path` or to its current file. Atomic: a failed save leaves the previous file intact and the project path unchanged."
+    )]
     async fn save_project(&self, Parameters(args): Parameters<SaveProjectArgs>) -> ToolReturn {
         self.call(ToolCall::SaveProject(args)).await
     }
