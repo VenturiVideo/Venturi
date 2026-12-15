@@ -1,7 +1,7 @@
 //! Speech to text with word times, verbatim: a CTC model (wav2vec2 XLSR-53
 //! fine-tuned on one language) writes what it hears, false starts and
 //! cut-off words included, and places each word within a frame (20 ms). Run
-//! by tract, like the VAD.
+//! by tract on the CPU, like the VAD, or by ONNX Runtime on the GPU.
 
 pub mod align;
 mod chunks;
@@ -22,6 +22,12 @@ pub mod parakeet;
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 pub mod parakeet_download;
 
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+mod runtime;
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+pub mod vram;
+
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -29,9 +35,17 @@ use std::sync::{Mutex, mpsc};
 use serde::{Deserialize, Serialize};
 
 pub use languages::{LANGUAGES, Language, language};
-pub use model::Model;
+pub use model::{Model, inference_failed};
 
 pub const SAMPLE_RATE: u32 = 16_000;
+
+/// Where a model runs. `Gpu` is WebGPU or CUDA, whichever feature the
+/// crate was built with; without one, loading on it fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Device {
+    Cpu,
+    Gpu,
+}
 /// The model's graph and vocabs are built in: their notice and Apache-2.0
 /// license go to everyone who gets the app. With a Parakeet feature, the
 /// downloaded model's notice and ONNX Runtime's go too.
@@ -109,10 +123,15 @@ fn each_piece<T: Send>(
     let results: Vec<Mutex<Option<T>>> = pieces.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_THREADS)
-        .min(pieces.len().max(1));
+    // A GPU runs one piece at a time anyway.
+    let threads = if model.device() == Device::Gpu {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_THREADS)
+            .min(pieces.len().max(1))
+    };
     let (done_tx, done_rx) = mpsc::channel::<Result<usize, String>>();
     std::thread::scope(|scope| {
         for _ in 0..threads {
