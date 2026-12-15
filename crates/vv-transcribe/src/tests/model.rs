@@ -114,7 +114,9 @@ fn the_gpu_transcribes_as_the_cpu() {
             })
         })
         .count();
-    eprintln!("{same} of {} words the same", cpu.len());
+    // Of the longer: words only the GPU wrote count against it too.
+    let words = cpu.len().max(gpu.len());
+    eprintln!("{same} of {words} words the same");
     assert!(cpu.len() > 100);
-    assert!(same * 100 >= cpu.len() * 98, "{same} of {}", cpu.len());
+    assert!(same * 100 >= words * 98, "{same} of {words}");
 }
