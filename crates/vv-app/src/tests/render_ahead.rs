@@ -3144,6 +3144,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3223,6 +3224,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3325,6 +3327,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let outcome = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3516,6 +3519,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3575,6 +3579,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
 
     let flow = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
@@ -4564,6 +4569,7 @@ fn paused_context<'a>(
         keyframe_first: true,
         pacing,
         decide_by: None,
+        catch_up_lead: None,
     }
 }
 
@@ -4840,4 +4846,112 @@ fn decode_sizes_divide_the_shown_size_and_leave_a_native_one_alone() {
         shown: HashMap::from([(media, (3840, 2160))]),
     };
     assert_eq!(native.max_size(media, &item), None);
+}
+
+#[test]
+fn playback_gives_up_the_frames_the_playhead_passes_before_they_are_decoded() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late.mp4");
+    let caches = SharedFrameCache::new();
+    let mut open = HashMap::new();
+    let pacing = RefCell::new(Pacing::default());
+    let target = playing_target(60, 1.0);
+
+    // The seek lands on 50: ten frames behind the playhead.
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(!caches.contains(media, 60), "decoded too late to be shown");
+    assert!(caches.covers(media, 64, 130), "0.15 s ahead it is in time");
+    assert!(
+        !outcome.caught_up,
+        "the viewer must wait, not drop the layer"
+    );
+
+    target.frame.store(64, Ordering::Relaxed);
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        64,
+        &target,
+        &pacing,
+    );
+    assert!(caches.covers(media, 64, 138));
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn pausing_decodes_the_frames_playback_gave_up() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-paused.mp4");
+    let caches = SharedFrameCache::new();
+    let mut open = HashMap::new();
+    let pacing = RefCell::new(Pacing::default());
+    let target = playing_target(60, 1.0);
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(!caches.contains(media, 60));
+
+    store_secs(&target.speed, 0.0);
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(caches.covers(media, 60, 134));
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn source_frame_at_inverts_the_clip_rate() {
+    let (media, _) = two_media_ids();
+    let range = |num, den| WantedRange {
+        media_id: media,
+        source_start: 100,
+        source_end: 200,
+        timeline_start: 10,
+        rate: Rational::new(num, den),
+    };
+    assert_eq!(source_frame_at(&range(1, 1), 15), Some(105));
+    assert_eq!(source_frame_at(&range(1, 1), 4), Some(94));
+    assert_eq!(source_frame_at(&range(2, 1), 13), Some(102), "slowed down");
+    assert_eq!(source_frame_at(&range(1, 2), 15), Some(110), "sped up");
+    assert_eq!(source_frame_at(&range(0, 1), 15), None, "freeze frame");
+}
+
+#[test]
+fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
+    let (media, _) = two_media_ids();
+    let mut pacing = Pacing::default();
+    for (from, lead, still_late) in [
+        (60, Some(4), true),
+        (64, Some(4), false),
+        (10, Some(4), false),
+        (60, None, false),
+    ] {
+        pacing.late_until.insert(media, 64);
+        pacing.forget_late(from, lead);
+        assert_eq!(
+            pacing.late_until.contains_key(&media),
+            still_late,
+            "playhead at {from}, lead {lead:?}"
+        );
+    }
 }

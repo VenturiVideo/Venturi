@@ -86,6 +86,10 @@ const SUSTAINED_MISSING: f64 = 0.3;
 /// the first frame of a clip coming late is no sign of anything.
 const SUSTAINED_OVER: Duration = Duration::from_secs(2);
 
+/// Playback at 1x: a decoder behind the playhead skips to this far ahead of
+/// it, so that the frames it hands out next are still in time.
+const CATCH_UP_LEAD_SECS: f64 = 0.15;
+
 /// GOP assumed until the decoder has seen one: the longest it estimates.
 const UNKNOWN_GOP_FRAMES: FrameIdx = MAX_SEEK_THRESHOLD_FRAMES;
 
@@ -1079,6 +1083,46 @@ fn source_stride(timeline_stride: FrameIdx, rate: vv_core::Rational) -> FrameIdx
     (timeline_stride * rate.den as FrameIdx / rate.num as FrameIdx).max(1)
 }
 
+/// The first source frame of `range` shown at `timeline_frame` or later, as if
+/// it went on past its ends; `None` for a freeze frame.
+fn source_frame_at(range: &WantedRange, timeline_frame: FrameIdx) -> Option<FrameIdx> {
+    let (num, den) = (range.rate.num as FrameIdx, range.rate.den as FrameIdx);
+    if num <= 0 || den <= 0 {
+        return None;
+    }
+    // Rounded up.
+    Some(range.source_start - ((range.timeline_start - timeline_frame) * den).div_euclid(num))
+}
+
+/// In playback at 1x, a decoder heading to frames the playhead has already
+/// passed skips ahead of it: decoding them all it would stay behind forever,
+/// every frame ready just too late. Skipping is much faster, nothing is
+/// downloaded from the GPU nor converted.
+fn catch_up(ctx: &FillContext, od: &mut OpenDecoder, segment: &WantedRange) {
+    let Some(lead) = ctx.catch_up_lead else {
+        return;
+    };
+    let live = ctx.target.frame();
+    // `next_frame` is a placeholder right after a seek.
+    let position = od.decoder.landing().unwrap_or(od.next_frame);
+    let (Some(shown), Some(target)) = (
+        source_frame_at(segment, live),
+        source_frame_at(segment, live + lead),
+    ) else {
+        return;
+    };
+    // Already skipping, it keeps its lead on a playhead that moves meanwhile.
+    let late = position < shown || od.decoder.is_skipping();
+    if !late || target <= position.max(segment.source_start) {
+        return;
+    }
+    od.decoder.skip_before(target);
+    ctx.pacing
+        .borrow_mut()
+        .late_until
+        .insert(segment.media_id, live + lead);
+}
+
 /// Outcome of one `walk_and_fill` cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalkOutcome {
@@ -1121,6 +1165,9 @@ struct Pacing {
     keyframe_spans: HashMap<MediaId, std::collections::BTreeMap<FrameIdx, FrameIdx>>,
     /// Media showing a keyframe while paused, until their frames are there.
     scrub_keyframes: HashSet<MediaId>,
+    /// Media that fell behind at 1x: nothing before this timeline frame is
+    /// decoded any more, the playhead gets there first.
+    late_until: HashMap<MediaId, FrameIdx>,
     /// `LiveTarget::jumps` last seen, and when it last changed.
     last_jumps: u64,
     last_jump_at: Option<Instant>,
@@ -1201,6 +1248,23 @@ impl Pacing {
         }
         self.last_jump_at
             .is_some_and(|at| now.duration_since(at) < SCRUBBING_FOR)
+    }
+
+    /// Past a jump what was late no longer is: `until` was at most `lead`
+    /// frames ahead of the playhead. No `lead`, no playback to be late for.
+    fn forget_late(&mut self, from_frame: FrameIdx, lead: Option<FrameIdx>) {
+        self.late_until
+            .retain(|_, until| lead.is_some_and(|l| (1..=l).contains(&(*until - from_frame))));
+    }
+
+    /// `segment` without the frames given up as late; `None` if all are.
+    fn still_in_time(&self, segment: &WantedRange) -> Option<WantedRange> {
+        let start = self
+            .late_until
+            .get(&segment.media_id)
+            .and_then(|&until| source_frame_at(segment, until))
+            .map_or(segment.source_start, |s| s.max(segment.source_start));
+        (start <= segment.source_end).then(|| segment.sub_range(start, segment.source_end))
     }
 
     fn record_throughput(&mut self, media_id: MediaId, stride: FrameIdx, fps: f64) {
@@ -1320,6 +1384,9 @@ fn walk_and_fill_paced(
         .chain(open_keys.iter())
         .filter_map(|(id, o)| Some((*id, o.known_gop()?)))
         .collect();
+    let catch_up_lead = (speed > 0.0 && speed <= 1.0)
+        .then(|| ((CATCH_UP_LEAD_SECS * fps).ceil() as FrameIdx).max(MIN_MARGIN_FRAMES));
+    pacing.borrow_mut().forget_late(from_frame, catch_up_lead);
     let keyframe_media = keyframes_only_media(
         project,
         fps,
@@ -1430,6 +1497,7 @@ fn walk_and_fill_paced(
         hw_priority: vv_media::HwPriority::Normal,
         keyframe_first: paused && target.keyframes_when_behind(),
         pacing,
+        catch_up_lead,
         // In fast playback the decision on keyframes is taken between cycles:
         // a cycle decoding for a GOP would take it a second late.
         decide_by: (speed > 1.0 && target.keyframes_when_behind())
@@ -1453,6 +1521,10 @@ fn walk_and_fill_paced(
     let forward_chunks = chunk_forward_segments_near_to_far(&frame_segments);
     if let ControlFlow::Break(outcome) = fill_segments(&forward_chunks, &ctx, open) {
         return outcome;
+    }
+    // The playhead moved on meanwhile: what is ahead of it now comes first.
+    if catch_up_lead.is_some_and(|lead| target.frame() - from_frame > lead) {
+        return WalkOutcome::UNFINISHED;
     }
     behind_segments.retain(|s| !keyframe_media.contains(&s.media_id));
     // Decoders separate from the forward ones: a single decoder would stay
@@ -1489,6 +1561,7 @@ fn walk_and_fill_paced(
         window: &window,
         hw_priority: vv_media::HwPriority::Low,
         keyframe_first: false,
+        catch_up_lead: None,
         ..ctx
     };
     if let ControlFlow::Break(outcome) = fill_segments(&behind_chunks, &behind_ctx, open_behind) {
@@ -1505,6 +1578,17 @@ fn walk_and_fill_paced(
     if paused {
         // Every frame is there: no keyframe stands in any more.
         pacing.borrow_mut().scrub_keyframes.clear();
+    }
+    let live = target.frame();
+    if pacing
+        .borrow()
+        .late_until
+        .values()
+        .any(|&until| live < until)
+    {
+        // Caught up, the viewer would drop the frames skipped as undecodable
+        // and flash black.
+        return WalkOutcome::UNFINISHED;
     }
     WalkOutcome::SETTLED
 }
@@ -1916,6 +2000,9 @@ struct FillContext<'a> {
     /// keyframe it landed on first.
     keyframe_first: bool,
     pacing: &'a RefCell<Pacing>,
+    /// In playback at 1x, how many timeline frames ahead of the playhead a
+    /// late decoder skips to: see `catch_up`.
+    catch_up_lead: Option<FrameIdx>,
     /// The cycle ends here, interrupted, to decide again.
     decide_by: Option<Instant>,
 }
@@ -1936,6 +2023,13 @@ fn fill_segments(
             });
         }
         let Some(item) = ctx.project.media_pool.get(segment.media_id) else {
+            continue;
+        };
+        let in_time = match ctx.catch_up_lead {
+            Some(_) => ctx.pacing.borrow().still_in_time(segment),
+            None => Some(*segment),
+        };
+        let Some(segment) = &in_time else {
             continue;
         };
         // Already all cached: the position the decoder believes it has is not
@@ -2047,6 +2141,9 @@ fn fill_segments(
                 _ => {}
             }
             let threshold_frames = od.seek_threshold_frames();
+            if !item.meta.is_image() {
+                catch_up(ctx, od, segment);
+            }
             if od.decoder.is_skipping() {
                 match od.decoder.skip_some(SKIP_STEP_FRAMES) {
                     // Where the decoder is, should a jump restart the cycle.
@@ -2134,7 +2231,10 @@ fn fill_segments(
             // Live target: if the playhead moved past the threshold the prefetch is
             // obsolete and it restarts immediately.
             let live = ctx.target.frame();
+            // Paused: the frames skipped as late are wanted again.
+            let paused = ctx.catch_up_lead.is_some() && ctx.target.speed() <= 0.0;
             if ctx.target.interrupted_since(ctx.jumps)
+                || paused
                 || (live - ctx.from_frame).abs() > threshold_frames
                 || ctx.decide_by.is_some_and(|by| Instant::now() >= by)
             {
