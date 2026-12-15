@@ -415,6 +415,13 @@ language keeps Parakeet's times.
   machine, also to place Parakeet's words; Parakeet runs on the GPU and
   falls back to the CPU. Loading the
   model takes a few seconds per call.
+- **It reports its progress.** To a client that asks for it (a
+  `progressToken`), about once a second while it works: the seconds of audio
+  done of the total, and the stage (downloading or loading the model,
+  transcribing, analyzing the speech). The last one covers the whole files
+  and follows the transcription, so a call goes on a little after every word
+  is there. It is about a hundred times faster, and the total counts it so.
+  `find_silences` and `cut_words` report their speech analysis too.
 - **Cut with media frames.** On a media transcript, `delete_ranges` with
   `media_id` takes those frames as they are and finds the material on the
   timeline, even after earlier cuts.

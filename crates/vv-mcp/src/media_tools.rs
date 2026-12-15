@@ -2,6 +2,7 @@
 //! snapshot of the project, so the host keeps answering meanwhile.
 
 use std::collections::HashMap;
+use std::ops::{ControlFlow, Range};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock, mpsc};
 
@@ -17,6 +18,7 @@ use vv_session::word_cuts;
 
 use crate::dispatch::{Dispatch, Pending, SessionStep};
 use crate::ids;
+use crate::progress::{Meter, Progress};
 use crate::tools::*;
 
 const MAX_WINDOWS: i64 = 20_000;
@@ -35,6 +37,84 @@ fn on_worker(session: &Session, work: impl FnOnce() -> ToolResult + Send + 'stat
         waker.wake();
     });
     Dispatch::Deferred(Pending::Worker(rx))
+}
+
+/// Analyzes the speech of `missing` on a thread of its own, then `finish`
+/// runs on the session.
+fn analyze_then(
+    session: &Session,
+    missing: Vec<silence::Need>,
+    finish: SessionStep,
+    progress: Progress,
+) -> Dispatch {
+    let (tx, rx) = mpsc::channel();
+    let waker = session.waker();
+    std::thread::spawn(move || {
+        let total = missing.iter().map(|need| need.secs).sum();
+        let mut meter = Meter::new(progress, total);
+        let analyzed = missing.iter().try_for_each(|need| {
+            silence::stream_speech(&need.path, need.key, |secs| report_speech(&mut meter, secs))
+                .map(|_| meter.finish_stage(need.secs))
+                .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))
+        });
+        let _ = tx.send(analyzed.map(|()| finish));
+        waker.wake();
+    });
+    Dispatch::Deferred(Pending::ThenSession(rx))
+}
+
+fn report_speech(meter: &mut Meter, secs: f64) -> ControlFlow<()> {
+    meter.report(secs, || "Analyzing the speech".into())
+}
+
+fn report_transcript(meter: &mut Meter, progress: transcript::Progress) -> ControlFlow<()> {
+    match progress {
+        transcript::Progress::Downloading { bytes, total } => meter.report(0.0, || {
+            let percent = bytes * 100 / total.max(1);
+            format!("Downloading the transcription model: {percent}%")
+        }),
+        transcript::Progress::Transcribing { secs, .. } => {
+            meter.report(secs, || "Transcribing".into())
+        }
+    }
+}
+
+fn media_secs(item: &vv_core::MediaItem) -> f64 {
+    item.meta.duration_frames as f64 / item.meta.fps.as_f64()
+}
+
+/// Loading the model takes seconds and has no progress of its own.
+fn report_loading(meter: &mut Meter, to_transcribe: f64) {
+    if to_transcribe > 0.0 {
+        let _ = meter.report(0.0, || "Loading the transcription model".into());
+    }
+}
+
+/// The seconds of `range` still to transcribe.
+fn missing_secs(
+    key: StreamKey,
+    engine: transcript::Engine,
+    language: Option<&'static transcript::Language>,
+    range: &Range<f64>,
+) -> f64 {
+    let cache = transcript::cached(key.0, key.1, engine, language);
+    transcript::missing(&cache.spans, range.clone())
+        .iter()
+        .map(|(start, end)| end - start)
+        .sum()
+}
+
+/// What analyzing the speech takes next to transcribing the same audio, about:
+/// counted alike, a transcription would stand at half when nearly done.
+const ANALYSIS_COST: f64 = 0.01;
+
+/// The speech analysis still to do of a stream of `secs`, in seconds of
+/// transcription.
+fn analysis_cost(key: StreamKey, secs: f64) -> f64 {
+    match silence::cached_speech(key) {
+        Some(_) => 0.0,
+        None => secs * ANALYSIS_COST,
+    }
 }
 
 /// Runs `render` on the one compositor, set to `precision`: creating a GPU
@@ -200,18 +280,23 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
     }
 }
 
-pub(crate) fn transcribe(session: &Session, args: TranscribeArgs) -> Dispatch {
+pub(crate) fn transcribe(session: &Session, args: TranscribeArgs, progress: Progress) -> Dispatch {
     if args.pause.is_some_and(|pause| pause < 1) {
         return fail("`pause` must be at least one frame");
     }
     match (args.media_id.clone(), args.timeline_id.clone()) {
-        (Some(media), None) => transcribe_media(session, media, args),
-        (None, Some(timeline)) => transcribe_timeline(session, timeline, args),
+        (Some(media), None) => transcribe_media(session, media, args, progress),
+        (None, Some(timeline)) => transcribe_timeline(session, timeline, args, progress),
         _ => fail("pass either `media_id` or `timeline_id`"),
     }
 }
 
-fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -> Dispatch {
+fn transcribe_media(
+    session: &Session,
+    media_id: String,
+    args: TranscribeArgs,
+    progress: Progress,
+) -> Dispatch {
     let project = &session.project;
     let media = match ids::media_id(project, &media_id) {
         Ok(id) => id,
@@ -241,9 +326,14 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
     let (path, hash, fps) = (item.path.clone(), item.content_hash, item.meta.fps);
     let pause = default_pause(&args, fps);
     let detail = args.detail;
+    let stream_secs = media_secs(item);
     on_worker(session, move || {
         let rate = fps.as_f64();
         let range = start as f64 / rate..end as f64 / rate;
+        let to_transcribe = missing_secs((hash, stream), engine, language, &range);
+        let to_analyze = analysis_cost((hash, stream), stream_secs);
+        let mut meter = Meter::new(progress, to_transcribe + to_analyze);
+        report_loading(&mut meter, to_transcribe);
         let words = vv_session::transcript::media_transcript(
             &path,
             hash,
@@ -251,15 +341,16 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
             engine,
             language,
             range.clone(),
-            |_| std::ops::ControlFlow::Continue(()),
+            |p| report_transcript(&mut meter, p),
         )
         .map_err(ToolError)?;
+        meter.finish_stage(to_transcribe);
         // A failed speech analysis does not lose the transcript: the cached
         // words stand, unmarked. The analysis covers the whole stream:
         // unheard speech outside the asked range goes, as any other word
         // outside it would.
-        let speech = silence::stream_speech(&path, (hash, stream), |_| {
-            std::ops::ControlFlow::Continue(())
+        let speech = silence::stream_speech(&path, (hash, stream), |secs| {
+            report_speech(&mut meter, secs * ANALYSIS_COST)
         })
         .ok();
         let words = match speech {
@@ -292,7 +383,12 @@ fn transcribe_media(session: &Session, media_id: String, args: TranscribeArgs) -
     })
 }
 
-fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeArgs) -> Dispatch {
+fn transcribe_timeline(
+    session: &Session,
+    timeline_id: String,
+    args: TranscribeArgs,
+    progress: Progress,
+) -> Dispatch {
     let project = &session.project;
     let timeline = match ids::timeline_id(project, &timeline_id) {
         Ok(id) => id,
@@ -333,9 +429,27 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
         // those cut there come whole only from a range wider than the window.
         let margin = (transcript::EDGE_WORD_SECS * fps.as_f64()).ceil() as i64;
         let needs = transcript::track_needs(&snapshot, timeline, track, start..end, margin);
+        let to_analyze: HashMap<StreamKey, f64> = snapshot
+            .media_pool
+            .values()
+            .flat_map(|item| {
+                let secs = media_secs(item);
+                (0..item.meta.audio_stream_count()).map(move |s| ((item.content_hash, s), secs))
+            })
+            .filter(|(key, _)| needs.iter().any(|n| n.key == *key))
+            .map(|(key, secs)| (key, analysis_cost(key, secs)))
+            .collect();
+        let to_transcribe: f64 = needs
+            .iter()
+            .flat_map(|n| n.ranges.iter().map(|r| (n.key, r)))
+            .map(|(key, range)| missing_secs(key, engine, language, range))
+            .sum();
+        let mut meter = Meter::new(progress, to_transcribe + to_analyze.values().sum::<f64>());
+        report_loading(&mut meter, to_transcribe);
         for need in &needs {
             for range in &need.ranges {
                 let (hash, stream) = need.key;
+                let secs = missing_secs(need.key, engine, language, range);
                 transcript::media_transcript(
                     &need.path,
                     hash,
@@ -343,9 +457,10 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
                     engine,
                     language,
                     range.clone(),
-                    |_| std::ops::ControlFlow::Continue(()),
+                    |p| report_transcript(&mut meter, p),
                 )
                 .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))?;
+                meter.finish_stage(secs);
             }
         }
         // A failed speech analysis does not lose the transcript: the cached
@@ -354,9 +469,11 @@ fn transcribe_timeline(session: &Session, timeline_id: String, args: TranscribeA
             .iter()
             .map(|n| {
                 let words = transcript::cached(n.key.0, n.key.1, engine, language).words;
-                let speech =
-                    silence::stream_speech(&n.path, n.key, |_| std::ops::ControlFlow::Continue(()))
-                        .ok();
+                let speech = silence::stream_speech(&n.path, n.key, |secs| {
+                    report_speech(&mut meter, secs * ANALYSIS_COST)
+                })
+                .ok();
+                meter.finish_stage(to_analyze.get(&n.key).copied().unwrap_or(0.0));
                 Ok((n.key, (words, speech)))
             })
             .collect::<Result<_, ToolError>>()?;
@@ -417,7 +534,11 @@ fn add_repeats<'a>(
     value["repeats"] = repeats.into();
 }
 
-pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Dispatch {
+pub(crate) fn find_silences(
+    session: &mut Session,
+    args: FindSilencesArgs,
+    progress: Progress,
+) -> Dispatch {
     let (timeline, targets, params, engine, language) = match silence_request(session, &args) {
         Ok(request) => request,
         Err(e) => return Dispatch::Handled(Err(e)),
@@ -449,22 +570,7 @@ pub(crate) fn find_silences(session: &mut Session, args: FindSilencesArgs) -> Di
     if missing.is_empty() {
         return Dispatch::Handled(finish(session));
     }
-    let (tx, rx) = mpsc::channel();
-    let waker = session.waker();
-    std::thread::spawn(move || {
-        let analyzed = missing.iter().try_for_each(|need| {
-            silence::stream_speech(
-                &need.path,
-                need.key,
-                |_| std::ops::ControlFlow::Continue(()),
-            )
-            .map(drop)
-            .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))
-        });
-        let _ = tx.send(analyzed.map(|()| finish));
-        waker.wake();
-    });
-    Dispatch::Deferred(Pending::ThenSession(rx))
+    analyze_then(session, missing, finish, progress)
 }
 
 /// What `silence_request` resolved: the timeline, the clips to analyze, the
@@ -639,7 +745,7 @@ fn compound_media(timeline: TimelineId) -> String {
     )
 }
 
-pub(crate) fn cut_words(session: &mut Session, args: CutWordsArgs) -> Dispatch {
+pub(crate) fn cut_words(session: &mut Session, args: CutWordsArgs, progress: Progress) -> Dispatch {
     let request = match cut_words_request(session, &args) {
         Ok(request) => request,
         Err(e) => return Dispatch::Handled(Err(e)),
@@ -661,22 +767,7 @@ pub(crate) fn cut_words(session: &mut Session, args: CutWordsArgs) -> Dispatch {
     if missing.is_empty() {
         return Dispatch::Handled(finish(session));
     }
-    let (tx, rx) = mpsc::channel();
-    let waker = session.waker();
-    std::thread::spawn(move || {
-        let analyzed = missing.iter().try_for_each(|need| {
-            silence::stream_speech(
-                &need.path,
-                need.key,
-                |_| std::ops::ControlFlow::Continue(()),
-            )
-            .map(drop)
-            .map_err(|e| ToolError(format!("{}: {e}", need.path.display())))
-        });
-        let _ = tx.send(analyzed.map(|()| finish));
-        waker.wake();
-    });
-    Dispatch::Deferred(Pending::ThenSession(rx))
+    analyze_then(session, missing, finish, progress)
 }
 
 /// What `cut_words` resolved from its arguments, before the audio analysis.

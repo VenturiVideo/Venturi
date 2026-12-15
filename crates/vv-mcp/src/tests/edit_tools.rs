@@ -504,7 +504,7 @@ fn unknown_ids_are_reported() {
     });
     assert_eq!(error(&mut session, call), "unknown timeline id \"7\"");
     assert!(matches!(
-        dispatch(&mut Session::default(), ToolCall::Undo),
+        dispatch(&mut Session::default(), ToolCall::Undo, Default::default()),
         crate::Dispatch::Handled(Err(_))
     ));
 }
