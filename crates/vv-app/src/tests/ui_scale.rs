@@ -102,11 +102,22 @@ fn custom_scale_keeps_the_decimal_point_between_keystrokes() {
 
 #[test]
 fn dragging_the_scale_keeps_pointer_coordinates_stable_until_release() {
+    check_drag(1.0, false);
+}
+
+#[test]
+fn reset_cancels_pending_drag_even_at_default_zoom() {
+    check_drag(1.0, true);
+    check_drag(1.5, true);
+}
+
+fn check_drag(zoom: f32, reset_during_drag: bool) {
     let ctx = egui::Context::default();
     configure(&ctx);
+    ctx.set_zoom_factor(zoom);
     let mut output = draw(&ctx, vec![], 1.0);
     output.textures_delta.clear();
-    let start = text_center(&output.shapes, "100");
+    let start = text_center(&output.shapes, &format!("{}", zoom * 100.0));
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -118,11 +129,19 @@ fn dragging_the_scale_keeps_pointer_coordinates_stable_until_release() {
     let end = start + egui::vec2(24.0, 0.0);
     for pos in [start + egui::vec2(12.0, 0.0), end] {
         frame(vec![egui::Event::PointerMoved(pos)]);
-        assert_eq!(ctx.zoom_factor(), 1.0);
+        assert_eq!(ctx.zoom_factor(), zoom);
+    }
+    if reset_during_drag {
+        reset(&ctx);
+        frame(vec![egui::Event::PointerMoved(end + egui::vec2(8.0, 0.0))]);
     }
     frame(vec![button(end, false)]);
     frame(vec![]);
-    assert!(ctx.zoom_factor() > 1.0);
+    if reset_during_drag {
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    } else {
+        assert!(ctx.zoom_factor() > zoom);
+    }
 }
 
 #[derive(Default)]

@@ -244,7 +244,7 @@ impl VenturiApp {
             }
         }
         if reset_ui_scale {
-            ui.ctx().set_zoom_factor(1.0);
+            crate::ui_scale::reset(ui.ctx());
         }
         self.timeline_state.open_selected_compound = open_compound && !pool_focused;
         self.exit_compound_requested = exit_compound;

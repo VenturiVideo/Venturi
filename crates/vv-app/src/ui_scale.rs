@@ -18,10 +18,30 @@ pub(crate) fn configure(ctx: &egui::Context) {
     );
 }
 
+fn drag_id() -> egui::Id {
+    egui::Id::new("settings.ui_scale_drag")
+}
+
+fn take_drag(ctx: &egui::Context) -> Option<(egui::Id, f32)> {
+    ctx.data_mut(|data| {
+        data.remove_temp::<Option<(egui::Id, f32)>>(drag_id())
+            .flatten()
+    })
+}
+
+pub(crate) fn reset(ctx: &egui::Context) {
+    if let Some((id, _)) = take_drag(ctx)
+        && ctx.is_being_dragged(id)
+    {
+        ctx.stop_dragging();
+    }
+    ctx.set_zoom_factor(1.0);
+}
+
 pub(crate) fn show(ui: &mut egui::Ui) {
-    let drag_id = ui.id().with("scale_drag");
-    let mut percent = ui
-        .data_mut(|data| data.remove_temp::<f32>(drag_id))
+    let drag = take_drag(ui.ctx());
+    let mut percent = drag
+        .map(|(_, percent)| percent)
         .unwrap_or_else(|| ui.ctx().zoom_factor() * 100.0);
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
@@ -35,9 +55,9 @@ pub(crate) fn show(ui: &mut egui::Ui) {
         );
         // Changing zoom mid-drag changes the pointer's coordinate system.
         if response.dragged() {
-            ui.data_mut(|data| data.insert_temp(drag_id, percent));
+            ui.data_mut(|data| data.insert_temp(drag_id(), Some((response.id, percent))));
         } else {
-            changed = response.changed() || response.drag_stopped();
+            changed = response.changed() || (drag.is_some() && response.drag_stopped());
         }
     });
     ui.horizontal_wrapped(|ui| {
