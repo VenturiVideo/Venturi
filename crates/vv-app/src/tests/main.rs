@@ -4452,6 +4452,20 @@ fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
 }
 
 #[test]
+fn a_save_requested_with_new_project_does_not_save_the_new_one() {
+    let dir = vv_media::test_support::TempDir::new("vv-save-then-new");
+    let path = dir.join("sample.vvproj");
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 20);
+    app.save_project_to(&path);
+    app.save_requested = true;
+    app.request_project_switch(ProjectSwitch::New);
+    app.save_if_requested();
+    assert!(app.pending_dialog.is_none());
+    assert!(app.session.path().is_none());
+}
+
+#[test]
 fn save_title_with_focus() {
     save_shortcut_with_title_focus(true, false);
 }
