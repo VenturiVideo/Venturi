@@ -37,6 +37,21 @@ fn refuses_the_folder_of_another_cache() {
 }
 
 #[test]
+fn refuses_a_folder_inside_or_around_another_cache() {
+    let inside = default_dir("waveforms").join("vv-test-not-created");
+    assert!(matches!(
+        adopt("proxies", &inside),
+        Err(AdoptError::OtherCache(name)) if name == "waveforms"
+    ));
+    assert!(!inside.exists());
+    let around = default_dir("waveforms").parent().unwrap().to_path_buf();
+    assert!(matches!(
+        adopt("proxies", &around),
+        Err(AdoptError::OtherCache(_))
+    ));
+}
+
+#[test]
 fn clear_empties_the_folder_but_keeps_the_marker() {
     let tmp = TempDir::new("vv-disk-cache");
     adopt("transcripts", &tmp).unwrap();

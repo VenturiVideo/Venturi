@@ -12,6 +12,8 @@ use vv_media::disk_cache::{self, NAMES};
 const STALE_AFTER: Duration = Duration::from_secs(10);
 
 struct Report {
+    /// The folders measured, which may have moved since.
+    dirs: Vec<(&'static str, PathBuf)>,
     sizes: BTreeMap<&'static str, u64>,
     cleared: Vec<&'static str>,
     error: Option<String>,
@@ -82,6 +84,7 @@ impl DiskCaches {
                 .map(|(name, dir)| (*name, disk_cache::size_of(dir)))
                 .collect();
             let _ = tx.send(Report {
+                dirs,
                 sizes,
                 cleared: clear,
                 error,
@@ -100,6 +103,7 @@ impl DiskCaches {
             Ok(report) => report,
             Err(mpsc::TryRecvError::Empty) => return Vec::new(),
             Err(mpsc::TryRecvError::Disconnected) => Report {
+                dirs: Vec::new(),
                 sizes: BTreeMap::new(),
                 cleared: std::mem::take(&mut self.clearing),
                 error: None,
@@ -107,13 +111,35 @@ impl DiskCaches {
         };
         self.job = None;
         self.clearing.clear();
-        self.sizes = report.sizes;
-        self.measured_at = Some(Instant::now());
+        let current = report
+            .dirs
+            .iter()
+            .all(|(name, dir)| *dir == disk_cache::dir(name));
+        if current && !report.dirs.is_empty() {
+            self.sizes = report.sizes;
+            self.measured_at = Some(Instant::now());
+        } else {
+            self.measured_at = None;
+        }
         if report.error.is_some() {
             self.error = report.error;
         }
         report.cleared
     }
+}
+
+pub(crate) fn adopt_error_text(
+    name: &str,
+    dir: &std::path::Path,
+    error: &disk_cache::AdoptError,
+) -> String {
+    use disk_cache::AdoptError;
+    let reason = match error {
+        AdoptError::NotEmpty => t!("settings.cache_not_empty"),
+        AdoptError::OtherCache(other) => t!("settings.cache_taken", cache = label(other)),
+        AdoptError::Io(e) => e.to_string().into(),
+    };
+    format!("{} — {}: {reason}", label(name), dir.display())
 }
 
 pub(crate) fn label(name: &str) -> std::borrow::Cow<'static, str> {

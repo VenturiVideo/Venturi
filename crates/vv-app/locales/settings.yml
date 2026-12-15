@@ -277,8 +277,8 @@ settings.cache_not_empty:
   en: That folder is not empty; choose an empty one.
   it: La cartella non è vuota; scegline una vuota.
 settings.cache_taken:
-  en: "That folder already holds another cache: %{cache}."
-  it: "La cartella contiene già un'altra cache: %{cache}."
+  en: "That folder is, contains or is inside the folder of another cache: %{cache}."
+  it: "La cartella coincide con quella di un'altra cache, la contiene o vi è contenuta: %{cache}."
 settings.section_shortcuts:
   en: Keyboard shortcuts
   it: Scorciatoie da tastiera

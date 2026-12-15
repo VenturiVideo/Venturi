@@ -47,7 +47,9 @@ pub fn set_dir(name: &str, dir: Option<PathBuf>) {
 pub enum AdoptError {
     #[error("the folder is not empty")]
     NotEmpty,
-    #[error("the folder already holds the {0} cache")]
+    /// Is, holds or is inside the folder of that cache: clearing one would
+    /// delete the other.
+    #[error("the folder overlaps the {0} cache")]
     OtherCache(String),
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -59,10 +61,14 @@ pub fn adopt(name: &str, dir: &Path) -> Result<(), AdoptError> {
     if dir == default_dir(name) {
         return Ok(());
     }
-    if let Some(other) = NAMES
-        .into_iter()
-        .find(|&other| other != name && dir == default_dir(other))
-    {
+    let resolved = resolve(dir);
+    let overlaps = |other: &Path| {
+        let other = resolve(other);
+        resolved.starts_with(&other) || other.starts_with(&resolved)
+    };
+    if let Some(other) = NAMES.into_iter().find(|&other| {
+        other != name && (overlaps(&default_dir(other)) || overlaps(&self::dir(other)))
+    }) {
         return Err(AdoptError::OtherCache(other.to_owned()));
     }
     std::fs::create_dir_all(dir)?;
@@ -78,6 +84,26 @@ pub fn adopt(name: &str, dir: &Path) -> Result<(), AdoptError> {
     }
     std::fs::write(dir.join(MARKER), name)?;
     Ok(())
+}
+
+/// Symlinks followed up to the deepest part that exists, so a folder not
+/// made yet compares like the others.
+fn resolve(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            return missing.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(part)) => {
+                missing.push(part);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
 }
 
 fn owner(dir: &Path) -> Option<String> {

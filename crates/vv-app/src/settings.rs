@@ -776,11 +776,21 @@ impl Settings {
             .unwrap_or_else(crate::hw_decode::default_budget_bytes)
     }
 
-    /// Points `vv_media::disk_cache` at the folders chosen.
-    pub fn apply_cache_dirs(&self) {
-        for name in vv_media::disk_cache::NAMES {
-            vv_media::disk_cache::set_dir(name, self.cache_dirs.get(name).cloned());
+    /// Points `vv_media::disk_cache` at the folders chosen. One gone since
+    /// is claimed again; one that can no longer be claimed falls back to the
+    /// default, with the reason returned.
+    pub fn apply_cache_dirs(&self) -> Vec<String> {
+        use vv_media::disk_cache;
+        let mut errors = Vec::new();
+        for name in disk_cache::NAMES {
+            let dir = self.cache_dirs.get(name).filter(|dir| {
+                disk_cache::adopt(name, dir)
+                    .map_err(|e| errors.push(crate::disk_caches::adopt_error_text(name, dir, &e)))
+                    .is_ok()
+            });
+            disk_cache::set_dir(name, dir.cloned());
         }
+        errors
     }
 
     pub fn add_recent_project(&mut self, path: PathBuf) {
