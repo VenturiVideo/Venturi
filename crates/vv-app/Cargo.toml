@@ -32,7 +32,7 @@ vv-session = { path = "../vv-session" }
 # decorations draw the buttons but not the window title.
 winit = { version = "0.30.13", features = ["wayland-csd-adwaita"] }
 raw-window-handle = "0.6.2"
-sctk = { package = "smithay-client-toolkit", version = "0.20.0", default-features = false }
+sctk = { package = "smithay-client-toolkit", version = "0.20.0", default-features = false, features = ["calloop"] }
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 
 [dev-dependencies]

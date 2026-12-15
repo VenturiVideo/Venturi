@@ -17,6 +17,8 @@ use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use sctk::data_device_manager::data_offer::{DataOfferHandler, DragOffer, SelectionOffer};
 use sctk::data_device_manager::data_source::DataSourceHandler;
 use sctk::data_device_manager::{DataDeviceManagerState, ReadPipe, WritePipe};
+use sctk::reexports::calloop::{EventLoop, LoopHandle, PostAction, ping};
+use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::globals::registry_queue_init;
 use sctk::reexports::client::protocol::wl_callback::{self, WlCallback};
 use sctk::reexports::client::protocol::wl_data_device::WlDataDevice;
@@ -173,6 +175,18 @@ pub struct WaylandDnd {
     shared: Arc<Mutex<Shared>>,
     conn: Connection,
     pointer: PointerBridge,
+    stop: ping::Ping,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WaylandDnd {
+    fn drop(&mut self) {
+        // Release all proxies before winit disconnects the borrowed display.
+        self.stop.ping();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 impl WaylandDnd {
@@ -181,10 +195,10 @@ impl WaylandDnd {
         let RawDisplayHandle::Wayland(handle) = cc.display_handle().ok()?.as_raw() else {
             return None;
         };
-        // The display stays valid for the whole process lifetime: it is winit's.
+        // The worker is joined while winit still owns the display.
         let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<State>(&conn).ok()?;
+        let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
         let qh = queue.handle();
         let shared = Arc::new(Mutex::new(Shared::default()));
         let pointer_state = Arc::new(Mutex::new(PointerState::default()));
@@ -207,6 +221,7 @@ impl WaylandDnd {
             devices: Vec::new(),
             pointers: Vec::new(),
             pointer_state,
+            transfers: Vec::new(),
             conn: conn.clone(),
             shared: shared.clone(),
             ctx: cc.egui_ctx.clone(),
@@ -214,16 +229,14 @@ impl WaylandDnd {
         for seat in state.seats.seats() {
             state.add_device(&qh, &seat);
         }
-        std::thread::Builder::new()
+        let (stop, shutdown) = ping::make_ping().ok()?;
+        let worker = std::thread::Builder::new()
             .name("wayland-dnd".into())
             .spawn(move || {
-                loop {
-                    if let Err(e) = queue.blocking_dispatch(&mut state) {
-                        state.pointer_state.lock().unwrap().cancel();
-                        state.ctx.request_repaint();
-                        eprintln!("wayland-dnd: {e}");
-                        return;
-                    }
+                if let Err(e) = state.run(queue, shutdown) {
+                    state.pointer_state.lock().unwrap().cancel();
+                    state.ctx.request_repaint();
+                    eprintln!("wayland-dnd: {e}");
                 }
             })
             .ok()?;
@@ -231,6 +244,8 @@ impl WaylandDnd {
             shared,
             conn,
             pointer,
+            stop,
+            worker: Some(worker),
         })
     }
 
@@ -290,12 +305,43 @@ struct State {
     devices: Vec<DataDevice>,
     pointers: Vec<(WlSeat, WlPointer)>,
     pointer_state: Arc<Mutex<PointerState>>,
+    transfers: Vec<(ReadPipe, DragOffer)>,
     conn: Connection,
     shared: Arc<Mutex<Shared>>,
     ctx: egui::Context,
 }
 
 impl State {
+    fn run(
+        &mut self,
+        queue: sctk::reexports::client::EventQueue<Self>,
+        shutdown: ping::PingSource,
+    ) -> sctk::reexports::calloop::Result<()> {
+        let mut events = EventLoop::try_new()?;
+        let handle = events.handle();
+        let signal = events.get_signal();
+        handle.insert_source(shutdown, move |_, _, _| signal.stop())?;
+        WaylandSource::new(self.conn.clone(), queue).insert(handle.clone())?;
+        events.run(None, self, |state| {
+            for (pipe, offer) in state.transfers.drain(..) {
+                if let Err(e) = read_drop(&handle, pipe, move |state, bytes| {
+                    offer.finish();
+                    offer.destroy();
+                    let _ = state.conn.flush();
+                    state
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .dropped
+                        .extend(parse_uri_list(bytes));
+                    state.ctx.request_repaint();
+                }) {
+                    eprintln!("wayland-dnd: {e}");
+                }
+            }
+        })
+    }
+
     fn add_device(&mut self, qh: &QueueHandle<Self>, seat: &WlSeat) {
         self.devices.push(self.manager.get_data_device(qh, seat));
         self.add_pointer(qh, seat);
@@ -441,29 +487,38 @@ impl DataDeviceHandler for State {
         let Some(offer) = self.drag_offer(device) else {
             return;
         };
-        let Ok(mut pipe) = offer.receive(URI_LIST.to_string()) else {
+        let Ok(pipe) = offer.receive(URI_LIST.to_string()) else {
             offer.destroy();
             return;
         };
         let _ = self.conn.flush();
-        // The read waits for the source client: it must not block the queue.
-        let conn = self.conn.clone();
-        let shared = self.shared.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let mut uri_list = Vec::new();
-            let _ = pipe.read_to_end(&mut uri_list);
-            offer.finish();
-            offer.destroy();
-            let _ = conn.flush();
-            shared
-                .lock()
-                .unwrap()
-                .dropped
-                .extend(parse_uri_list(&uri_list));
-            ctx.request_repaint();
-        });
+        self.transfers.push((pipe, offer));
     }
+}
+
+// A drag source may keep the pipe open while the application exits.
+fn read_drop<D: 'static>(
+    handle: &LoopHandle<'_, D>,
+    pipe: ReadPipe,
+    mut finish: impl FnMut(&mut D, &[u8]) + 'static,
+) -> sctk::reexports::calloop::Result<()> {
+    let mut bytes = Vec::new();
+    handle.insert_source(pipe, move |_, file, state| {
+        let mut buf = [0; 4096];
+        match (&**file).read(&mut buf) {
+            Ok(0) => {
+                finish(state, &bytes);
+                PostAction::Remove
+            }
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                PostAction::Continue
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => PostAction::Continue,
+            Err(_) => PostAction::Remove,
+        }
+    })?;
+    Ok(())
 }
 
 impl DataOfferHandler for State {

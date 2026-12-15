@@ -323,3 +323,64 @@ fn wayland_pointer_binding_handles_late_binding_new_gestures_and_other_seats() {
     state.cancel();
     assert_eq!(state.drop_position(2), PointerDrop::Cancelled);
 }
+
+#[test]
+fn dropped_uris_are_delivered_once_at_eof() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    let mut events = EventLoop::try_new().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let mut received = Vec::<Vec<u8>>::new();
+    read_drop(
+        &events.handle(),
+        ReadPipe::from(OwnedFd::from(reader)),
+        |files: &mut Vec<Vec<u8>>, bytes| {
+            files.push(bytes.to_vec());
+        },
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(1);
+    writer.write_all(b"file:///tmp/one").unwrap();
+    events.dispatch(timeout, &mut received).unwrap();
+    assert!(received.is_empty());
+    writer.write_all(b".mp4\r\n").unwrap();
+    std::mem::drop(writer);
+    for _ in 0..2 {
+        events.dispatch(timeout, &mut received).unwrap();
+    }
+    assert_eq!(received, [b"file:///tmp/one.mp4\r\n".to_vec()]);
+}
+
+#[test]
+fn shutdown_does_not_wait_for_a_drag_source_to_close_its_pipe() {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    let mut events = EventLoop::try_new().unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let (stop, shutdown) = ping::make_ping().unwrap();
+    events
+        .handle()
+        .insert_source(shutdown, |_, _, done: &mut bool| *done = true)
+        .unwrap();
+    read_drop(
+        &events.handle(),
+        ReadPipe::from(OwnedFd::from(reader)),
+        |_, _| {
+            panic!("incomplete transfer delivered");
+        },
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(1);
+    writer.write_all(b"file:///partial").unwrap();
+    let mut done = false;
+    events.dispatch(timeout, &mut done).unwrap();
+    stop.ping();
+    events.dispatch(timeout, &mut done).unwrap();
+    assert!(done);
+    std::mem::drop(events);
+    assert!(writer.write_all(b"more").is_err());
+}
