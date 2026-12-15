@@ -700,6 +700,38 @@ fn the_prefetch_window_shrinks_to_what_the_cache_budget_holds() {
     assert!(behind > 0.0);
 }
 
+/// A still caches one frame however long its clip lasts: two photos over a
+/// video must not shrink the window as if they decoded a frame per frame (#66).
+#[test]
+fn stills_weigh_on_the_prefetch_window_once_not_per_frame() {
+    let mut app = VenturiApp::default();
+    let video = hd_media(&mut app, 1, (1920, 1080));
+    let mut tracks = vec![Track::new(TrackKind::Video)];
+    tracks[0].clips.push(full_track_clip(1, video));
+    for hash in [2, 3] {
+        let photo = hd_media(&mut app, hash, (4000, 3000));
+        app.session.project.media_pool[photo].meta.duration_frames = vv_core::IMAGE_DURATION_FRAMES;
+        let mut track = Track::new(TrackKind::Video);
+        track.clips.push(media_clip_at(hash, photo, 0, 100_000));
+        tracks.push(track);
+    }
+    let timeline_id = app.session.project.timelines.insert(vv_core::Timeline {
+        name: "T".into(),
+        fps: vv_core::Rational::new(25, 1),
+        resolution: (1920, 1080),
+        tracks,
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    app.timeline_id = Some(timeline_id);
+    app.timeline_state.playhead = 1_000;
+
+    let (ahead, behind) = app.effective_window_secs(timeline_id);
+
+    assert_eq!(ahead, app.settings.lookahead_secs);
+    assert_eq!(behind, app.settings.behind_secs);
+}
+
 /// A single small media fits easily: the configured window is untouched.
 #[test]
 fn the_prefetch_window_is_not_shrunk_when_the_media_fits_the_budget() {
@@ -5382,7 +5414,7 @@ fn media_clip_at(id: u64, media: MediaId, start: FrameIdx, len: FrameIdx) -> vv_
 /// compound clip's own size: an ultrawide source nested in a 1080p compound
 /// weighs what it weighs.
 #[test]
-fn window_frame_bytes_counts_the_media_inside_a_compound_clip() {
+fn window_bytes_counts_the_media_inside_a_compound_clip() {
     let mut app = VenturiApp::default();
     let wide = hd_media(&mut app, 1, (4516, 1080));
     let nested = timeline_60_with(&mut app, vec![media_clip_at(1, wide, 0, 1000)]);
@@ -5390,7 +5422,7 @@ fn window_frame_bytes_counts_the_media_inside_a_compound_clip() {
     let root = timeline_60_with(&mut app, vec![media_clip_at(2, compound, 100, 1000)]);
 
     assert_eq!(
-        app.window_frame_bytes(root, 0, 500),
+        app.window_bytes(root, 0, 500).per_frame,
         vv_media::yuv420_frame_bytes(2258, 540),
         "fitted into the 1080p compound clip, not into the root timeline"
     );
@@ -5399,7 +5431,7 @@ fn window_frame_bytes_counts_the_media_inside_a_compound_clip() {
 /// Only the nested clips the window reaches through the compound clip count,
 /// and a media both nested and direct counts once.
 #[test]
-fn window_frame_bytes_maps_the_window_into_the_compound_clip() {
+fn window_bytes_maps_the_window_into_the_compound_clip() {
     let mut app = VenturiApp::default();
     let early = hd_media(&mut app, 1, (1920, 1080));
     let late = hd_media(&mut app, 2, (3840, 2160));
@@ -5417,25 +5449,25 @@ fn window_frame_bytes_maps_the_window_into_the_compound_clip() {
     app.session.project.timelines[root].tracks.push(direct);
 
     assert_eq!(
-        app.window_frame_bytes(root, 1000, 1100),
+        app.window_bytes(root, 1000, 1100).per_frame,
         vv_media::yuv420_frame_bytes(1920, 1080),
         "nested frames 0..100: `late` not reached, `early` once"
     );
     assert_eq!(
-        app.window_frame_bytes(root, 1150, 1300),
+        app.window_bytes(root, 1150, 1300).per_frame,
         vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(1920, 1080)
     );
 }
 
 #[test]
-fn window_frame_bytes_follows_the_preview_resolution() {
+fn window_bytes_follows_the_preview_resolution() {
     let mut app = VenturiApp::default();
     let media = hd_media(&mut app, 1, (1920, 1080));
     let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
     app.settings.preview_resolution = crate::settings::PreviewResolution::Half;
 
     assert_eq!(
-        app.window_frame_bytes(root, 0, 100),
+        app.window_bytes(root, 0, 100).per_frame,
         vv_media::yuv420_frame_bytes(960, 540)
     );
 }
