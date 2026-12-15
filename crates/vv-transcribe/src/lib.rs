@@ -35,7 +35,7 @@ use std::sync::{Mutex, mpsc};
 use serde::{Deserialize, Serialize};
 
 pub use languages::{LANGUAGES, Language, language};
-pub use model::Model;
+pub use model::{Model, inference_failed};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 

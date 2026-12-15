@@ -19,6 +19,15 @@ use tract_onnx::prelude::*;
 
 const GRAPH: &[u8] = include_bytes!("../model/xlsr-53-italian.onnx");
 
+/// Starts the errors of the model itself, as opposed to its input or a
+/// cancel: see `inference_failed`.
+const INFERENCE_FAILED: &str = "the model failed: ";
+
+/// Whether `error`, from `transcribe` or `align`, is the model's own.
+pub fn inference_failed(error: &str) -> bool {
+    error.starts_with(INFERENCE_FAILED)
+}
+
 const HEAD_WEIGHT: &str = "lm_head.weight";
 /// Input samples per output frame: the strides of the feature encoder.
 pub const SAMPLES_PER_FRAME: usize = 320;
@@ -205,7 +214,8 @@ impl Model {
             Runner::Tract(plan) => tract_logits(plan, samples),
             #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
             Runner::Ort(session) => ort_logits(session, samples),
-        }?;
+        }
+        .map_err(|e| format!("{INFERENCE_FAILED}{e}"))?;
         Ok(flat.chunks(width).map(<[f32]>::to_vec).collect())
     }
 }

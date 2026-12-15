@@ -485,7 +485,11 @@ impl Ctc {
         mut work: impl FnMut(&vv_transcribe::Model) -> Result<T, String>,
     ) -> Result<T, String> {
         match work(&self.model) {
-            Err(e) if !cancelled.get() && self.model.device() == vv_transcribe::Device::Gpu => {
+            Err(e)
+                if !cancelled.get()
+                    && self.model.device() == vv_transcribe::Device::Gpu
+                    && vv_transcribe::inference_failed(&e) =>
+            {
                 eprintln!("[ctc] failed on the GPU ({e}); going on on the CPU");
                 self.model = crate::transcript_models::ctc_on_cpu(&self.weights, self.language)?;
                 work(&self.model)
@@ -586,7 +590,6 @@ struct Todo {
     stream: usize,
     cache_file: PathBuf,
     windows: Vec<Window>,
-    error: Option<String>,
 }
 
 impl Todo {
@@ -672,7 +675,6 @@ fn plan(
                 stream: need.key.1,
                 cache_file,
                 windows,
-                error: None,
             });
         }
     }
@@ -701,7 +703,7 @@ pub fn transcribe(
 ) -> Result<(), String> {
     let language = model_language(engine, language);
     let model = model_name(engine, language);
-    let mut todos = plan(needs, engine, language)?;
+    let todos = plan(needs, engine, language)?;
     let total: f64 = todos
         .iter()
         .flat_map(|todo| &todo.windows)
@@ -718,20 +720,21 @@ pub fn transcribe(
         cancelled.set(cancelled.get() || flow.is_break());
         flow
     };
-    // A failure stops nothing but its window: the first one of a stream is
-    // kept, a cancel stops everything.
-    let failed = |todo: &mut Todo, e: String| -> Result<(), String> {
+    // A failure stops nothing but its window: the first one is kept, a
+    // cancel stops everything.
+    let mut first_error = None;
+    let mut failed = |todo: &Todo, e: String| -> Result<(), String> {
         if cancelled.get() {
             return Err(e);
         }
-        todo.error.get_or_insert(e);
+        first_error.get_or_insert_with(|| format!("{}: {e}", todo.path.display()));
         Ok(())
     };
     match files {
         EngineFiles::Ctc(weights, language) => {
             let mut ctc = Ctc::load(weights, language)?;
             let mut done = 0.0;
-            for todo in &mut todos {
+            for todo in &todos {
                 for window in todo.windows.clone() {
                     let words = todo.samples(window).and_then(|samples| {
                         ctc.run(&cancelled, |model| {
@@ -759,7 +762,7 @@ pub fn transcribe(
             )?;
             let mut heard = Vec::new();
             let mut done = 0.0;
-            for (i, todo) in todos.iter_mut().enumerate() {
+            for (i, todo) in todos.iter().enumerate() {
                 for window in todo.windows.clone() {
                     let words = todo.samples(window).and_then(|samples| {
                         vv_transcribe::parakeet::transcribe(
@@ -784,15 +787,21 @@ pub fn transcribe(
             }
             drop(parakeet);
             if let Some((weights, language)) = align {
-                let mut ctc = Ctc::load(weights, language)?;
+                // Without the CTC model the words keep Parakeet's times.
+                let mut ctc = Ctc::load(weights, language)
+                    .inspect_err(|e| eprintln!("[parakeet] words not aligned ({e})"))
+                    .ok();
                 let mut done = 0.0;
                 for (i, window, words) in heard {
-                    let todo = &mut todos[i];
-                    let words = todo.samples(window).and_then(|samples| {
-                        place_words(&mut ctc, &cancelled, &samples, words, |secs| {
-                            report((total + done + window.done(secs)) * share)
-                        })
-                    });
+                    let todo = &todos[i];
+                    let words = match &mut ctc {
+                        Some(ctc) => todo.samples(window).and_then(|samples| {
+                            place_words(ctc, &cancelled, &samples, words, |secs| {
+                                report((total + done + window.done(secs)) * share)
+                            })
+                        }),
+                        None => Ok(words),
+                    };
                     done += window.secs();
                     if let Err(e) = words.and_then(|words| todo.save(&model, window, words)) {
                         failed(todo, e)?;
@@ -801,10 +810,7 @@ pub fn transcribe(
             }
         }
     }
-    match todos.iter().find_map(|t| t.error.as_ref().map(|e| (t, e))) {
-        Some((todo, e)) => Err(format!("{}: {e}", todo.path.display())),
-        None => Ok(()),
-    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// A word where the timeline plays it, in fractional timeline frames.

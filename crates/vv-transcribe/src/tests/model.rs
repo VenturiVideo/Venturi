@@ -66,3 +66,12 @@ fn the_gpu_gives_the_logits_of_the_cpu() {
     eprintln!("largest logit difference: {worst}");
     assert!(worst < 5e-2, "largest logit difference {worst}");
 }
+
+#[test]
+fn only_the_model_s_own_errors_are_inference_failures() {
+    assert!(inference_failed(&format!(
+        "{INFERENCE_FAILED}out of memory"
+    )));
+    assert!(!inference_failed("cancelled"));
+    assert!(!inference_failed("the words do not fit the audio"));
+}
