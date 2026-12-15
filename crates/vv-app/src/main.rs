@@ -2561,7 +2561,9 @@ impl VenturiApp {
             Some(dir) => self.settings.cache_dirs.insert(name.to_owned(), dir),
             None => self.settings.cache_dirs.remove(name),
         };
-        self.disk_caches.error = self.settings.apply_cache_dirs().into_iter().next();
+        // This cache alone: reapplying all could move another under its workers.
+        vv_media::disk_cache::set_dir(name, self.settings.cache_dirs.get(name).cloned());
+        self.disk_caches.error = None;
         if vv_media::disk_cache::dir(name) == old {
             return;
         }

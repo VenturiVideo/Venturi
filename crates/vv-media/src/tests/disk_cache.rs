@@ -52,6 +52,20 @@ fn refuses_a_folder_inside_or_around_another_cache() {
 }
 
 #[test]
+fn refuses_the_speech_models_folder_and_parent_components() {
+    let models = default_dir("models").join("vv-test-not-created");
+    assert!(matches!(
+        adopt("proxies", &models),
+        Err(AdoptError::OtherCache(name)) if name == "models"
+    ));
+    let tmp = TempDir::new("vv-disk-cache");
+    assert!(matches!(
+        adopt("proxies", &tmp.join("a").join("..").join("b")),
+        Err(AdoptError::Io(_))
+    ));
+}
+
+#[test]
 fn clear_empties_the_folder_but_keeps_the_marker() {
     let tmp = TempDir::new("vv-disk-cache");
     adopt("transcripts", &tmp).unwrap();

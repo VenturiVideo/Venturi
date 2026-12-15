@@ -249,6 +249,9 @@ settings.cache_levels:
 settings.cache_transcripts:
   en: Transcripts
   it: Trascrizioni
+settings.cache_models:
+  en: Speech models
+  it: Modelli vocali
 settings.cache_choose:
   en: Choose the folder…
   it: Scegli la cartella…

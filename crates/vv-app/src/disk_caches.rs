@@ -148,6 +148,7 @@ pub(crate) fn label(name: &str) -> std::borrow::Cow<'static, str> {
         "waveforms" => t!("settings.cache_waveforms"),
         "levels" => t!("settings.cache_levels"),
         "transcripts" => t!("settings.cache_transcripts"),
+        "models" => t!("settings.cache_models"),
         _ => name.to_owned().into(),
     }
 }

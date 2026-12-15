@@ -61,12 +61,21 @@ pub fn adopt(name: &str, dir: &Path) -> Result<(), AdoptError> {
     if dir == default_dir(name) {
         return Ok(());
     }
+    // `..` under a folder not made yet would escape the overlap check.
+    if dir
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path contains ..").into());
+    }
     let resolved = resolve(dir);
     let overlaps = |other: &Path| {
         let other = resolve(other);
         resolved.starts_with(&other) || other.starts_with(&resolved)
     };
-    if let Some(other) = NAMES.into_iter().find(|&other| {
+    // The speech models are not cleared here, but clearing a cache must not
+    // reach them either.
+    if let Some(other) = NAMES.into_iter().chain(["models"]).find(|&other| {
         other != name && (overlaps(&default_dir(other)) || overlaps(&self::dir(other)))
     }) {
         return Err(AdoptError::OtherCache(other.to_owned()));
