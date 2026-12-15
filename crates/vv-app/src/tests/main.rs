@@ -5459,6 +5459,22 @@ fn window_bytes_maps_the_window_into_the_compound_clip() {
     );
 }
 
+/// A still keeps its own size in the cache: the preview resolution does not
+/// shrink it.
+#[test]
+fn window_bytes_counts_stills_at_their_own_size() {
+    let mut app = VenturiApp::default();
+    let photo = hd_media(&mut app, 1, (4000, 3000));
+    app.session.project.media_pool[photo].meta.duration_frames = vv_core::IMAGE_DURATION_FRAMES;
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, photo, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Half;
+
+    let bytes = app.window_bytes(root, 0, 100);
+
+    assert_eq!(bytes.stills, vv_media::yuv420_frame_bytes(4000, 3000));
+    assert_eq!(bytes.per_frame, 0);
+}
+
 #[test]
 fn window_bytes_follows_the_preview_resolution() {
     let mut app = VenturiApp::default();

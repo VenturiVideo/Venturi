@@ -120,6 +120,64 @@ fn walk_and_fill_decodes_a_stretched_image_clip_past_its_only_real_frame() {
     }
 }
 
+/// The whole stretched image fits a budget of a single frame of it: every
+/// index holds the same frame, so it is counted once.
+#[test]
+fn walk_and_fill_fits_a_stretched_image_in_the_budget_of_one_frame() {
+    let (_dir_path, path) = make_test_image("vv-app-render-ahead-image-budget", "still.png");
+    let mut project = Project::default();
+    let image = project.media_pool.insert(MediaItem {
+        path,
+        meta: MediaMeta {
+            duration_frames: vv_core::IMAGE_DURATION_FRAMES,
+            fps: vv_media::IMAGE_FPS,
+            width: 320,
+            height: 240,
+            has_video: true,
+            has_audio: false,
+            sample_rate: 0,
+            channels: 0,
+            audio_streams: 0,
+            file: Default::default(),
+        },
+        content_hash: 0,
+        compound: None,
+        folder: None,
+    });
+    let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        kind: TrackKind::Video,
+        clips: vec![media_clip(1, image, 0, 60)],
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }]));
+    let one_frame = vv_media::yuv420_frame_bytes(320, 240);
+    let caches = SharedFrameCache::new();
+
+    let outcome = walk_and_fill(
+        &project,
+        timeline_id,
+        &caches,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        0,
+        one_frame,
+        false,
+        None,
+        1,
+        DEFAULT_LOOKAHEAD_SECS,
+        DEFAULT_BEHIND_SECS,
+        &LiveTarget::still(0),
+    );
+
+    assert!(outcome.caught_up);
+    assert!((0..60).all(|frame| caches.get(image, frame).is_some()));
+    assert_eq!(caches.bytes_used(), one_frame);
+}
+
 /// Like `make_test_clip`, but with a short and explicit GOP: without
 /// this, the keyframe nearest to a target far from the start
 /// is still the initial one (default keyint 250, longer

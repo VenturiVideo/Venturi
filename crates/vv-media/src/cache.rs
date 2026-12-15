@@ -68,7 +68,7 @@ impl WantedRange {
 
 struct SharedInner {
     entries: HashMap<MediaId, BTreeMap<FrameIdx, Arc<FrameYuv420>>>,
-    bytes_used: usize,
+    usage: Usage,
     /// See `set_stride`; absent means 1.
     strides: HashMap<MediaId, FrameIdx>,
     /// See `set_keyframes_only`.
@@ -93,7 +93,7 @@ impl SharedFrameCache {
         Self {
             inner: Mutex::new(SharedInner {
                 entries: HashMap::new(),
-                bytes_used: 0,
+                usage: Usage::default(),
                 strides: HashMap::new(),
                 keyframes_only: Default::default(),
             }),
@@ -203,23 +203,29 @@ impl SharedFrameCache {
 
     /// Bytes used, on the real size of each frame.
     pub fn bytes_used(&self) -> usize {
-        self.inner.lock().unwrap().bytes_used
+        self.inner.lock().unwrap().usage.bytes
+    }
+
+    /// `frame` is already cached at some index: holding it at another costs
+    /// nothing.
+    pub fn holds(&self, frame: &Arc<FrameYuv420>) -> bool {
+        self.inner.lock().unwrap().usage.holds(frame)
     }
 
     /// Does not enforce the budget: the caller inserts in priority order and
     /// stops on its own.
     pub fn insert(&self, media_id: MediaId, idx: FrameIdx, frame: Arc<FrameYuv420>) {
         let mut inner = self.inner.lock().unwrap();
-        let bytes = frame.byte_len();
+        let inner = &mut *inner;
+        inner.usage.hold(&frame);
         if let Some(old) = inner
             .entries
             .entry(media_id)
             .or_default()
             .insert(idx, frame)
         {
-            inner.bytes_used -= old.byte_len();
+            inner.usage.release(&old);
         }
-        inner.bytes_used += bytes;
     }
 
     /// Empties everything: for when the frames come from a wrong source (e.g.
@@ -227,7 +233,7 @@ impl SharedFrameCache {
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.entries.clear();
-        inner.bytes_used = 0;
+        inner.usage = Usage::default();
     }
 
     /// Drops every frame of `media_id`: for when the id now names another
@@ -237,7 +243,7 @@ impl SharedFrameCache {
         inner.strides.remove(&media_id);
         inner.keyframes_only.remove(&media_id);
         if let Some(frames) = inner.entries.remove(&media_id) {
-            inner.bytes_used -= frames.values().map(|f| f.byte_len()).sum::<usize>();
+            frames.values().for_each(|f| inner.usage.release(f));
         }
     }
 
@@ -251,14 +257,14 @@ impl SharedFrameCache {
         let inner = &mut *inner;
 
         // Tier A.
-        let bytes_used = &mut inner.bytes_used;
+        let usage = &mut inner.usage;
         inner.entries.retain(|&media_id, frames| {
             frames.retain(|&idx, frame| {
                 let keep = window
                     .iter()
                     .any(|w| w.media_id == media_id && w.contains(idx));
                 if !keep {
-                    *bytes_used -= frame.byte_len();
+                    usage.release(frame);
                 }
                 keep
             });
@@ -266,7 +272,7 @@ impl SharedFrameCache {
         });
 
         // Tier B.
-        if inner.bytes_used > budget_bytes {
+        if inner.usage.bytes > budget_bytes {
             let mut scored: Vec<((MediaId, FrameIdx), (u8, FrameIdx))> = inner
                 .entries
                 .iter()
@@ -282,12 +288,12 @@ impl SharedFrameCache {
             // Eviction works from the tail.
             scored.sort_unstable_by_key(|&(_, rank)| std::cmp::Reverse(rank));
             for ((media_id, idx), _) in scored {
-                if inner.bytes_used <= budget_bytes {
+                if inner.usage.bytes <= budget_bytes {
                     break;
                 }
                 if let Some(frames) = inner.entries.get_mut(&media_id) {
                     if let Some(frame) = frames.remove(&idx) {
-                        inner.bytes_used -= frame.byte_len();
+                        inner.usage.release(&frame);
                     }
                     if frames.is_empty() {
                         inner.entries.remove(&media_id);
@@ -359,6 +365,44 @@ impl SharedFrameCache {
             }
         }
         ranges
+    }
+}
+
+/// Bytes the cached frames take. A frame held at several indices (a still
+/// image hands out the same one for every frame of its clip) counts once.
+#[derive(Default)]
+struct Usage {
+    bytes: usize,
+    /// Entries holding each frame, by its address.
+    holders: HashMap<usize, usize>,
+}
+
+impl Usage {
+    fn address(frame: &Arc<FrameYuv420>) -> usize {
+        Arc::as_ptr(frame) as usize
+    }
+
+    fn holds(&self, frame: &Arc<FrameYuv420>) -> bool {
+        self.holders.contains_key(&Self::address(frame))
+    }
+
+    fn hold(&mut self, frame: &Arc<FrameYuv420>) {
+        let holders = self.holders.entry(Self::address(frame)).or_default();
+        if *holders == 0 {
+            self.bytes += frame.byte_len();
+        }
+        *holders += 1;
+    }
+
+    fn release(&mut self, frame: &Arc<FrameYuv420>) {
+        let key = Self::address(frame);
+        if let Some(holders) = self.holders.get_mut(&key) {
+            *holders -= 1;
+            if *holders == 0 {
+                self.holders.remove(&key);
+                self.bytes -= frame.byte_len();
+            }
+        }
     }
 }
 

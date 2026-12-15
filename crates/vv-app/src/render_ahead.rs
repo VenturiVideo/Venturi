@@ -1949,10 +1949,13 @@ fn fill_segments(
         // Without room for even one frame it does not start: it would pay the
         // transit for a frame then rejected, cycle after cycle. The transit never
         // counts against the budget of the wanted stretch.
+        // An image has no transit, and its frame may be cached already.
         let max_size = ctx.sizes.max_size(segment.media_id, item);
         let (frame_w, frame_h) = max_size.unwrap_or((item.meta.width, item.meta.height));
         let estimated_frame_bytes = vv_media::yuv420_frame_bytes(frame_w, frame_h);
-        if ctx.caches.bytes_used() + estimated_frame_bytes > ctx.cache_budget_bytes {
+        if !item.meta.is_image()
+            && ctx.caches.bytes_used() + estimated_frame_bytes > ctx.cache_budget_bytes
+        {
             if debug_enabled() {
                 eprintln!(
                     "[render_ahead] BUDGET-ALREADY-FULL media={:?} segment=[{},{}] bytes_used={} budget={}",
@@ -2064,6 +2067,7 @@ fn fill_segments(
                         if idx >= segment.source_start {
                             if ctx.caches.bytes_used().saturating_sub(transit_bytes)
                                 >= ctx.cache_budget_bytes
+                                && !ctx.caches.holds(&frame)
                             {
                                 if debug_enabled() {
                                     eprintln!(

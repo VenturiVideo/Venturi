@@ -1834,16 +1834,16 @@ impl VenturiApp {
                 let (start, end) = (a.min(b), a.max(b) + 1);
                 self.add_window_bytes(nested_id, start, end, shown, seen, depth + 1, bytes);
             } else if seen.insert(media_id) {
-                let (w, h) = shown
-                    .get(&media_id)
-                    .copied()
-                    .unwrap_or((item.meta.width, item.meta.height));
-                let frame =
-                    vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
                 if item.meta.is_image() {
-                    bytes.stills += frame;
+                    // Decoded once at its own size, whatever the preview resolution.
+                    bytes.stills += vv_media::yuv420_frame_bytes(item.meta.width, item.meta.height);
                 } else {
-                    bytes.per_frame += frame;
+                    let (w, h) = shown
+                        .get(&media_id)
+                        .copied()
+                        .unwrap_or((item.meta.width, item.meta.height));
+                    bytes.per_frame +=
+                        vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
                 }
             }
         }
