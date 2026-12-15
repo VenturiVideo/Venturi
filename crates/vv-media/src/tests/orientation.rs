@@ -230,3 +230,43 @@ fn rotation_preserves_odd_nv12_chroma_and_alpha() {
     assert_eq!(rotated.matrix, ColorMatrix::Bt709);
     assert!(rotated.full_range);
 }
+
+#[test]
+fn every_orientation_moves_each_sample_to_its_place_across_tiles() {
+    for axes in [
+        [1, 0, 0, 1],
+        [-1, 0, 0, 1],
+        [1, 0, 0, -1],
+        [-1, 0, 0, -1],
+        [0, 1, 1, 0],
+        [0, 1, -1, 0],
+        [0, -1, 1, 0],
+        [0, -1, -1, 0],
+    ] {
+        for (width, height) in [(1, 1), (33, 5), (32, 64), (71, 45)] {
+            let source: Vec<u8> = (0..width * height)
+                .flat_map(|i| (i as u16).to_le_bytes())
+                .collect();
+            let oriented = Orientation(axes).plane::<2>(&source, width, height);
+            let out_width = Orientation(axes).dimensions(width, height).0;
+            let [a, b, c, d] = axes.map(i32::from);
+            let start = |x: i32, y: i32| {
+                (if x < 0 { width as i32 - 1 } else { 0 })
+                    + (if y < 0 { height as i32 - 1 } else { 0 })
+            };
+            for y in 0..height as i32 {
+                for x in 0..width as i32 {
+                    let to_x = start(a, c) + a * x + c * y;
+                    let to_y = start(b, d) + b * x + d * y;
+                    let from = (y as u32 * width + x as u32) as usize * 2;
+                    let to = (to_y as u32 * out_width + to_x as u32) as usize * 2;
+                    assert_eq!(
+                        oriented[to..to + 2],
+                        source[from..from + 2],
+                        "{axes:?}, {width}x{height}, sample {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+}

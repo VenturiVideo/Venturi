@@ -56,32 +56,28 @@ impl Orientation {
         }
     }
 
-    fn plane(self, source: &[u8], width: u32, height: u32, channels: usize) -> Vec<u8> {
-        let (out_width, _) = self.dimensions(width, height);
+    /// `N`: bytes per sample, 2 for interleaved chroma.
+    fn plane<const N: usize>(self, source: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let (width, height) = (width as usize, height as usize);
+        let (source, _) = source.as_chunks::<N>();
+        let mut result = vec![[0; N]; source.len()];
         let [a, b, c, d] = self.0;
-        let mut result = vec![0; source.len()];
-        for y in 0..height {
-            for x in 0..width {
-                let dx = if a != 0 {
-                    if a > 0 { x } else { width - 1 - x }
-                } else if c > 0 {
-                    y
+        if a == 0 {
+            transpose(source, &mut result, width, height, b < 0, c < 0);
+        } else {
+            for (y, out) in result.chunks_exact_mut(width).enumerate() {
+                let y = if d < 0 { height - 1 - y } else { y };
+                let row = &source[y * width..][..width];
+                if a < 0 {
+                    for (to, from) in out.iter_mut().zip(row.iter().rev()) {
+                        *to = *from;
+                    }
                 } else {
-                    height - 1 - y
-                };
-                let dy = if b != 0 {
-                    if b > 0 { x } else { width - 1 - x }
-                } else if d > 0 {
-                    y
-                } else {
-                    height - 1 - y
-                };
-                let from = (y as usize * width as usize + x as usize) * channels;
-                let to = (dy as usize * out_width as usize + dx as usize) * channels;
-                result[to..to + channels].copy_from_slice(&source[from..from + channels]);
+                    out.copy_from_slice(row);
+                }
             }
         }
-        result
+        result.into_flattened()
     }
 
     pub(crate) fn apply(self, mut frame: FrameYuv420) -> FrameYuv420 {
@@ -90,19 +86,78 @@ impl Orientation {
         }
         let (w, h) = (frame.width, frame.height);
         let (cw, ch) = (frame.chroma_width, frame.chroma_height);
-        frame.y = self.plane(&frame.y, w, h, 1);
+        frame.y = self.plane::<1>(&frame.y, w, h);
         frame.chroma = match frame.chroma {
             Chroma::Planar { u, v } => Chroma::Planar {
-                u: self.plane(&u, cw, ch, 1),
-                v: self.plane(&v, cw, ch, 1),
+                u: self.plane::<1>(&u, cw, ch),
+                v: self.plane::<1>(&v, cw, ch),
             },
-            Chroma::Interleaved(uv) => Chroma::Interleaved(self.plane(&uv, cw, ch, 2)),
+            Chroma::Interleaved(uv) => Chroma::Interleaved(self.plane::<2>(&uv, cw, ch)),
         };
-        frame.alpha = frame.alpha.map(|alpha| self.plane(&alpha, w, h, 1));
+        frame.alpha = frame.alpha.map(|alpha| self.plane::<1>(&alpha, w, h));
         (frame.width, frame.height) = self.dimensions(w, h);
         (frame.chroma_width, frame.chroma_height) = self.dimensions(cw, ch);
         frame
     }
+}
+
+const TILE: usize = 16;
+type Tile<const N: usize> = [[[u8; N]; TILE]; TILE];
+
+/// Output row `i` is source column `i`, counted from the right with `from_right`;
+/// its samples go down the column, or up with `from_bottom`.
+fn transpose<const N: usize>(
+    source: &[[u8; N]],
+    result: &mut [[u8; N]],
+    width: usize,
+    height: usize,
+    from_right: bool,
+    from_bottom: bool,
+) {
+    let column = |y: usize| if from_right { width - 1 - y } else { y };
+    let row = |x: usize| if from_bottom { height - 1 - x } else { x };
+    for tile_y in (0..width).step_by(TILE) {
+        for tile_x in (0..height).step_by(TILE) {
+            if tile_y + TILE > width || tile_x + TILE > height {
+                for y in tile_y..(tile_y + TILE).min(width) {
+                    for x in tile_x..(tile_x + TILE).min(height) {
+                        result[y * height + x] = source[row(x) * width + column(y)];
+                    }
+                }
+                continue;
+            }
+            let left = column(tile_y).min(column(tile_y + TILE - 1));
+            let mut tile: Tile<N> = [[[0; N]; TILE]; TILE];
+            for (i, samples) in tile.iter_mut().enumerate() {
+                samples.copy_from_slice(&source[row(tile_x + i) * width + left..][..TILE]);
+            }
+            let tile = transpose_tile(tile);
+            for i in 0..TILE {
+                let samples = &tile[column(tile_y + i) - left];
+                result[(tile_y + i) * height + tile_x..][..TILE].copy_from_slice(samples);
+            }
+        }
+    }
+}
+
+/// By interleaving the two halves log2(TILE) times: the compiler turns it
+/// into SIMD, unlike a copy sample by sample.
+#[inline(always)]
+fn transpose_tile<const N: usize>(mut tile: Tile<N>) -> Tile<N> {
+    const HALF: usize = TILE / 2;
+    for _ in 0..TILE.ilog2() {
+        let mut next = [[[0; N]; TILE]; TILE];
+        for i in 0..HALF {
+            for j in 0..HALF {
+                next[2 * i][2 * j] = tile[i][j];
+                next[2 * i][2 * j + 1] = tile[i + HALF][j];
+                next[2 * i + 1][2 * j] = tile[i][j + HALF];
+                next[2 * i + 1][2 * j + 1] = tile[i + HALF][j + HALF];
+            }
+        }
+        tile = next;
+    }
+    tile
 }
 
 #[cfg(test)]
