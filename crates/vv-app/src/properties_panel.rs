@@ -690,6 +690,7 @@ struct FilterDrag {
 struct FilterHeader {
     reset: bool,
     remove: bool,
+    open: bool,
 }
 
 fn filter_header(
@@ -700,9 +701,15 @@ fn filter_header(
     enabled: &mut bool,
     trailing: impl FnOnce(&mut egui::Ui),
 ) -> FilterHeader {
-    let mut out = FilterHeader::default();
+    let open_id = egui::Id::new(("properties_filter", kind));
+    let mut out = FilterHeader {
+        open: ui.data_mut(|d| *d.get_persisted_mut_or(open_id, true)),
+        ..Default::default()
+    };
     ui.horizontal(|ui| {
         toggle_switch(ui, enabled);
+        let (chevron, chevron_response) =
+            ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
         let label = ui
             .add(
                 egui::Label::new(egui::RichText::new(title).strong())
@@ -712,6 +719,20 @@ fn filter_header(
                     .sense(egui::Sense::click_and_drag()),
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
+        let mut open = out.open;
+        if label.clicked() || chevron_response.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_persisted(open_id, open));
+            // Folded from the next frame: the parameters still get this one
+            // to apply a typed hex color or revert a dropdown preview.
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+        paint_chevron(
+            ui.painter(),
+            chevron.center(),
+            open,
+            ui.visuals().text_color(),
+        );
         if label.drag_started() {
             label.dnd_set_drag_payload(FilterDrag { index, kind });
         }
@@ -2653,7 +2674,7 @@ impl VenturiApp {
                                                     let mut new_color = None;
                                                     let mut keyframes: Vec<(KeyframeEdit, vv_core::KeyframeTarget)> = Vec::new();
                                                     let mut goto = None;
-                                                    if kind.has_amount() {
+                                                    if header.open && kind.has_amount() {
                                                         let mut amount = filter.amount;
                                                         let row = param_row(
                                                             ui,
@@ -2671,7 +2692,7 @@ impl VenturiApp {
                                                         reset_amount |= row.reset;
                                                         goto = row.goto;
                                                     }
-                                                    if kind.is_blur() {
+                                                    if header.open && kind.is_blur() {
                                                         let mut radius = filter.radius;
                                                         let row = param_row(
                                                             ui,
@@ -2720,7 +2741,7 @@ impl VenturiApp {
                                                         reset_direction |= row.reset;
                                                         goto = goto.or(row.goto);
                                                     }
-                                                    if kind == vv_core::FilterKind::DropShadow {
+                                                    if header.open && kind == vv_core::FilterKind::DropShadow {
                                                         let mut color = filter.color;
                                                         let row = color_row(ui, &t!("props.color"), &mut color);
                                                         if row.changed {
@@ -2766,7 +2787,7 @@ impl VenturiApp {
                                                             goto = goto.or(row.goto);
                                                         }
                                                     }
-                                                    if kind == vv_core::FilterKind::ChromaKey {
+                                                    if header.open && kind == vv_core::FilterKind::ChromaKey {
                                                         let mut color = filter.color;
                                                         let mut picking = self.eyedropper == Some(primary.clip_id);
                                                         let row = param_row(ui, &t!("key.color"), None, |ui| key_color_field(ui, primary.clip_id, &mut color, &mut picking));
@@ -2795,7 +2816,7 @@ impl VenturiApp {
                                                             goto = goto.or(row.goto);
                                                         }
                                                     }
-                                                    if kind.has_grade() {
+                                                    if header.open && kind.has_grade() {
                                                         if self.settings.panels.color_window_open {
                                                             ui.label(egui::RichText::new(t!("color.in_window")).weak());
                                                         } else {
