@@ -75,6 +75,51 @@ fn encodes_video_and_audio_streams_together() {
     assert!(peak > 0.1, "peak={peak}, expected a non-silent signal");
 }
 
+#[test]
+fn mp4_playback_preserves_the_last_video_frame_with_audio() {
+    let dir = crate::test_support::TempDir::new("vv-media-encode-duration");
+    let fps = vv_core::Rational::new(30, 1);
+    let frame = solid_i420(256, 256, [63, 102, 240]);
+    let samples = vec![0.1_f32; 3 * 48000 * 2];
+    for codec in [VideoCodec::X264, VideoCodec::Vulkan] {
+        if codec == VideoCodec::Vulkan && !codec.is_available() {
+            eprintln!("Vulkan H.264 playback case requires a working Vulkan Video encoder");
+            continue;
+        }
+        let path = dir.join(format!("{codec:?}.mp4"));
+        let mut encoder = Encoder::new(
+            &path,
+            256,
+            256,
+            fps,
+            &VideoSettings::for_codec(codec),
+            Some((48000, 2, &AudioSettings::default())),
+        )
+        .unwrap();
+        for _ in 0..90 {
+            encoder.write_video_frame(&frame).unwrap();
+        }
+        encoder.write_audio_samples(&samples).unwrap();
+        encoder.finish().unwrap();
+
+        let mut decoder = crate::decode::Decoder::open(&path).unwrap();
+        let mut indices = Vec::new();
+        while let Some((index, _)) = decoder.next_frame().unwrap() {
+            indices.push(index);
+        }
+        assert_eq!(indices, (0..90).collect::<Vec<_>>(), "{codec:?}");
+
+        let input = format::input(&path).unwrap();
+        let video = input.streams().best(ffmpeg::media::Type::Video).unwrap();
+        let time_base = video.time_base();
+        assert_eq!(
+            video.duration() * i64::from(time_base.numerator()),
+            3 * i64::from(time_base.denominator()),
+            "{codec:?}"
+        );
+    }
+}
+
 /// Every encoder combination available on this machine must produce a
 /// file with both streams.
 #[test]
