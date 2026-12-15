@@ -100,6 +100,31 @@ fn custom_scale_keeps_the_decimal_point_between_keystrokes() {
     );
 }
 
+#[test]
+fn dragging_the_scale_keeps_pointer_coordinates_stable_until_release() {
+    let ctx = egui::Context::default();
+    configure(&ctx);
+    let mut output = draw(&ctx, vec![], 1.0);
+    output.textures_delta.clear();
+    let start = text_center(&output.shapes, "100");
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let frame = |events| draw(&ctx, events, 1.0).textures_delta.clear();
+    frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let end = start + egui::vec2(24.0, 0.0);
+    for pos in [start + egui::vec2(12.0, 0.0), end] {
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+    frame(vec![button(end, false)]);
+    frame(vec![]);
+    assert!(ctx.zoom_factor() > 1.0);
+}
+
 #[derive(Default)]
 struct Storage(std::collections::HashMap<String, String>);
 

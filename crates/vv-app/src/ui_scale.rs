@@ -19,19 +19,26 @@ pub(crate) fn configure(ctx: &egui::Context) {
 }
 
 pub(crate) fn show(ui: &mut egui::Ui) {
-    let mut percent = ui.ctx().zoom_factor() * 100.0;
+    let drag_id = ui.id().with("scale_drag");
+    let mut percent = ui
+        .data_mut(|data| data.remove_temp::<f32>(drag_id))
+        .unwrap_or_else(|| ui.ctx().zoom_factor() * 100.0);
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         ui.label(t!("settings.ui_scale"));
-        changed |= ui
-            .add(
-                egui::DragValue::new(&mut percent)
-                    .update_while_editing(false)
-                    .range(*SCALE_RANGE.start() * 100.0..=*SCALE_RANGE.end() * 100.0)
-                    .speed(1.0)
-                    .suffix("%"),
-            )
-            .changed();
+        let response = ui.add(
+            egui::DragValue::new(&mut percent)
+                .update_while_editing(false)
+                .range(*SCALE_RANGE.start() * 100.0..=*SCALE_RANGE.end() * 100.0)
+                .speed(1.0)
+                .suffix("%"),
+        );
+        // Changing zoom mid-drag changes the pointer's coordinate system.
+        if response.dragged() {
+            ui.data_mut(|data| data.insert_temp(drag_id, percent));
+        } else {
+            changed = response.changed() || response.drag_stopped();
+        }
     });
     ui.horizontal_wrapped(|ui| {
         for preset in PRESETS {
