@@ -72,12 +72,11 @@ impl ProxyQuality {
 }
 
 pub fn proxies_dir() -> PathBuf {
-    // Older proxies contain unrotated pixels and no display matrix.
-    crate::cache_dir("proxies").join("oriented-v1")
+    crate::cache_dir("proxies")
 }
 
-/// Path of the proxy file for this `content_hash`, whether the file exists
-/// yet or not — see `proxy_exists`.
+/// Path of the proxy file for this `MediaItem::picture_hash`, whether the file
+/// exists yet or not — see `proxy_exists`.
 pub fn proxy_path_for(content_hash: u64, quality: ProxyQuality) -> PathBuf {
     proxies_dir().join(format!("{content_hash:016x}{}.mp4", quality.file_suffix()))
 }
@@ -94,6 +93,7 @@ pub fn proxy_exists(content_hash: u64, quality: ProxyQuality) -> bool {
 /// leaving files on disk.
 pub fn generate_proxy(
     source_path: &Path,
+    meta: &vv_core::MediaMeta,
     content_hash: u64,
     quality: ProxyQuality,
     hw: &[crate::hw::HwDevice],
@@ -102,7 +102,7 @@ pub fn generate_proxy(
     crate::probe::ensure_init();
 
     // Low: runs alongside the playback, whose decoders come first.
-    let mut decoder = Decoder::open_with(source_path, hw, crate::hw::HwPriority::Low)?;
+    let mut decoder = Decoder::open_media(source_path, meta, hw, crate::hw::HwPriority::Low)?;
     // Real dimensions and color metadata from the first decoded frame, as
     // in the preview path.
     let Some((_, first_frame)) = decoder.next_frame()? else {

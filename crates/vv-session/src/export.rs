@@ -220,16 +220,12 @@ impl ActiveClipDecoder {
     fn open_for(
         path: &Path,
         target_source_frame: FrameIdx,
-        is_image: bool,
+        meta: &vv_core::MediaMeta,
         hw: &[vv_media::HwDevice],
     ) -> Result<Self, ExportError> {
-        // `Decoder::open` on an image would hit EOF after the first frame.
-        let mut decoder = if is_image {
-            vv_media::Decoder::open_image(path)
-        } else {
-            vv_media::Decoder::open_with(path, hw, vv_media::HwPriority::Normal)
-        }
-        .map_err(ExportError::failed)?;
+        let mut decoder =
+            vv_media::Decoder::open_media(path, meta, hw, vv_media::HwPriority::Normal)
+                .map_err(ExportError::failed)?;
         let secs = target_source_frame as f64 / decoder.fps().as_f64().max(1e-9);
         decoder.seek_to_time(secs).map_err(ExportError::failed)?;
         let mut me = Self {
@@ -312,21 +308,18 @@ impl FrameProvider for StreamingFrameProvider {
             return Ok(None);
         }
 
-        let path = item.path.clone();
-        let is_image = item.meta.is_image();
-
         let decoder = match self.active.entry(clip.id) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(ActiveClipDecoder::open_for(
-                &path,
+                &item.path,
                 source_frame,
-                is_image,
+                &item.meta,
                 &self.hw,
             )?),
         };
         let frame = decoder.advance_to(source_frame)?;
         let device = decoder.decoder.hw_device();
-        if !is_image && !self.used.iter().any(|used| used.as_ref() == device) {
+        if !item.meta.is_image() && !self.used.iter().any(|used| used.as_ref() == device) {
             self.used.push(device.cloned());
         }
         Ok(frame)

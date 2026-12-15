@@ -25,6 +25,22 @@ fn make_test_clip(
     (dir, path)
 }
 
+/// What `make_test_clip` makes, 3 seconds long.
+fn clip_meta() -> MediaMeta {
+    MediaMeta {
+        duration_frames: 75,
+        fps: Rational::new(25, 1),
+        width: 320,
+        height: 240,
+        has_video: true,
+        has_audio: false,
+        sample_rate: 0,
+        channels: 0,
+        audio_streams: 0,
+        file: Default::default(),
+    }
+}
+
 fn make_test_image(
     dir_name: &str,
     file_name: &str,
@@ -1190,7 +1206,7 @@ fn position_decoder_reuses_the_open_decoder_for_a_real_seek_instead_of_reopening
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1206,7 +1222,7 @@ fn position_decoder_reuses_the_open_decoder_for_a_real_seek_instead_of_reopening
             1000,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1239,7 +1255,7 @@ fn position_decoder_reopens_when_the_resolved_path_changes_even_without_a_seek()
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1260,7 +1276,7 @@ fn position_decoder_reopens_when_the_resolved_path_changes_even_without_a_seek()
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1296,7 +1312,7 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1354,7 +1370,7 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1387,7 +1403,7 @@ fn position_decoder_does_not_reseek_when_already_usefully_ahead_of_the_segment_s
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -1425,7 +1441,7 @@ fn position_decoder_does_not_reseek_when_already_usefully_ahead_of_the_segment_s
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -2251,7 +2267,7 @@ fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in
             10,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -2266,7 +2282,7 @@ fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in
             25,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -2287,7 +2303,7 @@ fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in
             10,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -2303,7 +2319,7 @@ fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in
             25,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -3731,7 +3747,7 @@ fn opened_media(
             0,
             false,
             false,
-            false,
+            &clip_meta(),
             HwPriority::Normal,
             None,
         ),
@@ -3888,7 +3904,7 @@ fn bench_backward_scrub_with_proxy() {
     let quality = vv_media::proxy::ProxyQuality::Medium;
     let proxy = vv_media::proxy::proxy_path_for(hash, quality);
     if !proxy.is_file() {
-        vv_media::proxy::generate_proxy(&path, hash, quality, &[], |_| true).unwrap();
+        vv_media::proxy::generate_proxy(&path, &meta, hash, quality, &[], |_| true).unwrap();
     }
     let pmeta = vv_media::probe(&proxy).unwrap();
     let mut project = Project::default();
@@ -4708,7 +4724,7 @@ fn position_decoder_sees_no_hole_in_the_frames_a_stride_skips() {
         39,
         false,
         false,
-        false,
+        &clip_meta(),
         HwPriority::Normal,
         None,
     );

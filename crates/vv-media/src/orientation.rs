@@ -48,6 +48,23 @@ impl Orientation {
         (a * c + b * d == 0).then_some(Self(axes))
     }
 
+    /// The one a decoded frame declares itself: the EXIF tag of a photo.
+    pub(crate) fn from_frame(frame: &ffmpeg_next::frame::Video) -> Option<Self> {
+        frame
+            .side_data(ffmpeg_next::util::frame::side_data::Type::DisplayMatrix)
+            .and_then(|side| Self::from_bytes(side.data()))
+    }
+
+    pub(crate) fn turn(self) -> vv_core::Turn {
+        if self == Self::default() {
+            vv_core::Turn::None
+        } else if self.0[0] == 0 {
+            vv_core::Turn::SwapsSides
+        } else {
+            vv_core::Turn::SameSize
+        }
+    }
+
     pub(crate) fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
         if self.0[0] == 0 {
             (height, width)

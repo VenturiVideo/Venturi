@@ -166,11 +166,12 @@ fn oriented_decoding_matches_ffmpeg_before_and_after_seeks() {
 fn thumbnail_and_proxy_keep_the_display_orientation_once() {
     let fixture = Fixture::new();
     let path = fixture.clip(90, false);
-    let thumbnail = generate_thumbnail(&path, 1.0, 100).unwrap();
+    let thumbnail = generate_thumbnail(&path, &probe(&path).unwrap(), 100).unwrap();
     assert_eq!((thumbnail.width, thumbnail.height), (48, 64));
     let hash = 0x8200_0000 ^ u64::from(std::process::id());
     let quality = proxy::ProxyQuality::High;
-    let proxy = proxy::generate_proxy(&path, hash, quality, &[], |_| true).unwrap();
+    let proxy =
+        proxy::generate_proxy(&path, &probe(&path).unwrap(), hash, quality, &[], |_| true).unwrap();
     let meta = probe(&proxy).unwrap();
     assert_eq!((meta.width, meta.height), (48, 64));
     let mut decoder = Decoder::open(&proxy).unwrap();
@@ -268,5 +269,51 @@ fn every_orientation_moves_each_sample_to_its_place_across_tiles() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn media_of_older_projects_keep_the_picture_as_stored() {
+    let fixture = Fixture::new();
+    for (angle, turn) in [
+        (90, vv_core::Turn::SwapsSides),
+        (180, vv_core::Turn::SameSize),
+    ] {
+        let path = fixture.clip(angle, false);
+        let turned = probe(&path).unwrap();
+        assert_eq!(turned.file.turn, Some(turn));
+        let older = turned.as_stored();
+        assert_eq!((older.width, older.height), (64, 48));
+        let mut decoder = Decoder::open_media(&path, &older, &[], HwPriority::Normal).unwrap();
+        let (_, frame) = decoder.next_frame().unwrap().unwrap();
+        let stored = fixture.reference(&fixture.0.join("source.mp4"), "0");
+        assert_eq!(planar(&frame), stored, "rotation {angle}");
+        let thumbnail = generate_thumbnail(&path, &older, 100).unwrap();
+        assert_eq!((thumbnail.width, thumbnail.height), (64, 48));
+    }
+}
+
+#[test]
+fn a_photo_is_as_large_as_its_exif_orientation_shows_it() {
+    let fixture = Fixture::new();
+    let plain = fixture.0.join("plain.jpg");
+    test_support::ffmpeg(
+        &["-f", "lavfi", "-i", "testsrc2=size=64x48", "-frames:v", "1"],
+        &plain,
+    );
+    let path = fixture.0.join("turned.jpg");
+    let mut bytes = std::fs::read(&plain).unwrap();
+    // APP1 right after the SOI: a TIFF directory with Orientation = 6 alone.
+    let exif = b"\xff\xe1\x00\x22Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    bytes.splice(2..2, exif.iter().copied());
+    std::fs::write(&path, bytes).unwrap();
+
+    let meta = probe_image(&path).unwrap();
+    assert_eq!((meta.width, meta.height), (48, 64));
+    for (meta, size) in [(meta.clone(), (48, 64)), (meta.as_stored(), (64, 48))] {
+        let mut decoder = Decoder::open_media(&path, &meta, &[], HwPriority::Normal).unwrap();
+        assert_eq!((decoder.width(), decoder.height()), size);
+        let (_, frame) = decoder.next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), size);
     }
 }

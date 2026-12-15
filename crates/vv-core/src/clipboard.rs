@@ -152,6 +152,9 @@ impl ClipboardPayload {
             clips,
             ..
         } = self;
+        let same_picture = |m: &MediaItem, item: &MediaItem| {
+            m.compound.is_none() && m.meta.is_turned() == item.meta.is_turned()
+        };
         let mut reuse: HashMap<MediaId, MediaId> = fragment
             .media_pool
             .iter()
@@ -160,11 +163,11 @@ impl ClipboardPayload {
                 let existing = project
                     .media_pool
                     .iter()
-                    .filter(|(_, m)| m.compound.is_none())
+                    .filter(|(_, m)| same_picture(m, item))
                     .find(|(_, m)| m.path == item.path)
                     .or_else(|| {
                         project.media_pool.iter().find(|(_, m)| {
-                            m.compound.is_none()
+                            same_picture(m, item)
                                 && item.content_hash != 0
                                 && m.content_hash == item.content_hash
                         })

@@ -241,3 +241,25 @@ fn the_files_of_a_payload_include_those_inside_compound_clips() {
         .collect();
     assert_eq!(paths, vec![std::path::PathBuf::from("/library/inner.mp4")]);
 }
+
+/// Edits made on the picture as stored must not land on the turned one.
+#[test]
+fn a_turned_media_does_not_stand_in_for_the_same_file_as_stored() {
+    let mut source = Project::default();
+    let stored = source.media_pool.insert(file("/footage/a.mov", 10));
+    let clip = media_clip(&mut source, stored, 0);
+    let payload = ClipboardPayload::new(ORIGIN, &source, &[], &[entry(clip)]);
+
+    let mut dest = Project::default();
+    let mut turned = file("/footage/a.mov", 10);
+    turned.meta.file.turn = Some(crate::Turn::SwapsSides);
+    assert_ne!(
+        turned.picture_hash(),
+        source.media_pool[stored].picture_hash()
+    );
+    let turned = dest.media_pool.insert(turned);
+    let pasted = paste(payload, &mut dest);
+
+    assert_ne!(source_of(&pasted.clips[0]), turned);
+    assert_eq!(dest.media_pool.len(), 2);
+}

@@ -2616,3 +2616,36 @@ fn splitting_a_title_keeps_the_text_of_each_half() {
     assert_eq!(text(&clips[1], clips[1].source_in()), "Two");
     assert_eq!(text(&clips[1], clips[1].source_out() - 1), "Two");
 }
+
+/// The edits of an older project are on the picture as stored: finding its
+/// file again must not turn it.
+#[test]
+fn relinking_a_media_of_an_older_project_keeps_its_picture_as_stored() {
+    let mut project = make_project_with_two_tracks().0;
+    let media = insert_media(&mut project);
+    let older = project.media_pool[media].meta.clone();
+    assert_eq!(older.file.turn, None);
+    let mut probed = older.clone();
+    (probed.width, probed.height) = (older.height, older.width);
+    probed.file.turn = Some(Turn::SwapsSides);
+    let relink = |project: &mut Project| {
+        History::default().do_command(
+            project,
+            Box::new(command::SetMediaPath::new(
+                media,
+                "/found/clip.mov".into(),
+                1,
+                Some(probed.clone()),
+            )),
+        );
+        let meta = &project.media_pool[media].meta;
+        (meta.width, meta.height, meta.file.turn)
+    };
+    assert_eq!(relink(&mut project), (older.width, older.height, None));
+
+    project.media_pool[media].meta.file.turn = Some(Turn::None);
+    assert_eq!(
+        relink(&mut project),
+        (older.height, older.width, Some(Turn::SwapsSides))
+    );
+}

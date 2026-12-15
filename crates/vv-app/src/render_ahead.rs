@@ -664,7 +664,7 @@ fn forget_changed_media(
         let same_file = new
             .media_pool
             .get(media_id)
-            .is_some_and(|n| n.path == item.path && n.content_hash == item.content_hash);
+            .is_some_and(|n| n.path == item.path && n.picture_hash() == item.picture_hash());
         if !same_file {
             caches.remove_media(media_id);
             for map in decoders.iter_mut() {
@@ -977,7 +977,7 @@ fn position_decoder(
     segment_start: FrameIdx,
     went_backward: bool,
     is_all_intra: bool,
-    is_image: bool,
+    meta: &vv_core::MediaMeta,
     hw_priority: vv_media::HwPriority,
     max_size: Option<(u32, u32)>,
 ) -> Positioned {
@@ -1010,7 +1010,7 @@ fn position_decoder(
     // No decoder open for this media: here the real open is
     // unavoidable (first time, or a media different from the one open so far).
     let debug_start = debug_enabled().then(std::time::Instant::now);
-    let Some(mut decoder) = open_decoder(path, is_image, hw_priority, max_size) else {
+    let Some(mut decoder) = open_decoder(path, meta, hw_priority, max_size) else {
         return Positioned::Failed;
     };
     let secs = segment_start as f64 / decoder.fps().as_f64().max(1e-9);
@@ -1032,18 +1032,12 @@ fn position_decoder(
 
 fn open_decoder(
     path: &Path,
-    is_image: bool,
+    meta: &vv_core::MediaMeta,
     hw_priority: vv_media::HwPriority,
     max_size: Option<(u32, u32)>,
 ) -> Option<Decoder> {
-    // An image must be opened with `open_image`, or it would hit EOF after the
-    // first frame.
-    let opened = if is_image {
-        Decoder::open_image(path)
-    } else {
-        Decoder::open_with(path, &crate::hw_decode::devices(), hw_priority)
-    };
-    let mut decoder = opened.ok()?;
+    let mut decoder =
+        Decoder::open_media(path, meta, &crate::hw_decode::devices(), hw_priority).ok()?;
     decoder.set_max_size(max_size);
     Some(decoder)
 }
@@ -1648,8 +1642,11 @@ fn decode_path(
     item: &vv_core::MediaItem,
     proxy: Option<ProxyQuality>,
 ) -> (std::path::PathBuf, bool) {
-    match proxy.filter(|&q| vv_media::proxy::proxy_exists(item.content_hash, q)) {
-        Some(q) => (vv_media::proxy::proxy_path_for(item.content_hash, q), true),
+    match proxy.filter(|&q| vv_media::proxy::proxy_exists(item.picture_hash(), q)) {
+        Some(q) => (
+            vv_media::proxy::proxy_path_for(item.picture_hash(), q),
+            true,
+        ),
         None => (item.path.clone(), false),
     }
 }
@@ -1849,8 +1846,7 @@ fn fill_keyframes(
             let od = match open.entry(media_id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    let Some(decoder) =
-                        open_decoder(&path, item.meta.is_image(), ctx.hw_priority, max_size)
+                    let Some(decoder) = open_decoder(&path, &item.meta, ctx.hw_priority, max_size)
                     else {
                         break;
                     };
@@ -1976,7 +1972,7 @@ fn fill_segments(
             segment.source_start,
             ctx.went_backward,
             is_proxy,
-            item.meta.is_image(),
+            &item.meta,
             ctx.hw_priority,
             max_size,
         ) {

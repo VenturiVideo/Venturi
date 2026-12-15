@@ -2905,6 +2905,10 @@ impl Command for SetMediaPath {
         let Some(meta) = &self.new_meta else {
             return;
         };
+        let mut meta = meta.clone();
+        if old_meta.file.turn.is_none() {
+            meta = meta.as_stored();
+        }
         item.meta = meta.clone();
         project.conform_clips_of(self.media);
         let mut old_effects = self.old_effects.borrow_mut();
