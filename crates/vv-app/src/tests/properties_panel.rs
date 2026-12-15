@@ -68,11 +68,11 @@ fn drag(index: usize, kind: vv_core::FilterKind) -> FilterDrag {
 
 #[test]
 fn a_filter_is_found_at_its_place_or_by_kind() {
-    let filters: Vec<_> = [Exposure, BoxBlur].map(vv_core::ClipFilter::new).into();
-    assert_eq!(filter_position(&filters, 1, BoxBlur), Some(1));
-    assert_eq!(filter_position(&filters, 0, BoxBlur), Some(1));
-    assert_eq!(filter_position(&filters, 5, Exposure), Some(0));
-    assert_eq!(filter_position(&filters, 0, ChromaKey), None);
+    let stack = || [Exposure, BoxBlur].into_iter();
+    assert_eq!(filter_position(stack(), 1, BoxBlur), Some(1));
+    assert_eq!(filter_position(stack(), 0, BoxBlur), Some(1));
+    assert_eq!(filter_position(stack(), 5, Exposure), Some(0));
+    assert_eq!(filter_position(stack(), 0, ChromaKey), None);
 }
 
 #[test]

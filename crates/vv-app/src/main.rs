@@ -2879,7 +2879,18 @@ impl VenturiApp {
         let target = video_targets
             .first()
             .copied()
-            .filter(|t| t.clip_id == clip_id && self.browsing.is_none());
+            .filter(|t| t.clip_id == clip_id && self.browsing.is_none())
+            .filter(|t| {
+                // The key may be gone (removed, undone) while picking.
+                let tl = self
+                    .timeline_id
+                    .map(|id| &self.session.project.timelines[id]);
+                target_effects(tl, t).is_some_and(|e| {
+                    e.filters
+                        .iter()
+                        .any(|f| f.kind == vv_core::FilterKind::ChromaKey)
+                })
+            });
         let Some((timeline_id, info)) = self
             .timeline_id
             .zip(target)

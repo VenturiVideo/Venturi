@@ -692,8 +692,6 @@ struct FilterHeader {
     remove: bool,
 }
 
-/// Header of a filter: the name is the handle to drag it onto a drop slot,
-/// the context menu removes or resets it.
 fn filter_header(
     ui: &mut egui::Ui,
     index: usize,
@@ -738,7 +736,6 @@ fn filter_header(
 
 /// Gap before the filter at `slot` (the stack length for the end): always
 /// allocated, so the layout does not move when a drag shows its drop line.
-/// The dragged filter if it is released here.
 fn filter_drop_slot(
     ui: &mut egui::Ui,
     drag: Option<FilterDrag>,
@@ -760,18 +757,21 @@ fn filter_drop_slot(
 /// The filter shown at `index` in the panel, on a clip whose stack may
 /// differ: that place if it holds `kind`, else the filter of that kind.
 fn filter_position(
-    filters: &[vv_core::ClipFilter],
+    mut kinds: impl Iterator<Item = vv_core::FilterKind> + Clone,
     index: usize,
     kind: vv_core::FilterKind,
 ) -> Option<usize> {
-    if filters.get(index).is_some_and(|f| f.kind == kind) {
+    if kinds.clone().nth(index) == Some(kind) {
         Some(index)
     } else {
-        filters.iter().position(|f| f.kind == kind)
+        kinds.position(|k| k == kind)
     }
 }
 
-/// Removes the filter shown at `index` from each target.
+fn kinds(filters: &[vv_core::ClipFilter]) -> impl Iterator<Item = vv_core::FilterKind> + Clone {
+    filters.iter().map(|f| f.kind)
+}
+
 fn remove_filter_commands(
     tl: Option<&vv_core::Timeline>,
     targets: &[PanelTarget],
@@ -782,7 +782,7 @@ fn remove_filter_commands(
         .iter()
         .filter_map(|t| {
             let mut filters = target_effects(tl, t)?.filters.clone();
-            filters.remove(filter_position(&filters, index, kind)?);
+            filters.remove(filter_position(kinds(&filters), index, kind)?);
             Some(set_filters((t.timeline, t.track_index, t.clip_id), filters))
         })
         .collect()
@@ -800,9 +800,9 @@ fn move_filter_commands(
         .iter()
         .filter_map(|t| {
             let filters = &target_effects(tl, t)?.filters;
-            let from = filter_position(filters, drag.index, drag.kind)?;
+            let from = filter_position(kinds(filters), drag.index, drag.kind)?;
             let slot = match before {
-                Some((index, kind)) => filter_position(filters, index, kind)?,
+                Some((index, kind)) => filter_position(kinds(filters), index, kind)?,
                 None => filters.len(),
             };
             let to = crate::mixer_panel::moved_to(from, slot)?;
@@ -2615,7 +2615,11 @@ impl VenturiApp {
                                             if !info.filters.is_empty() {
                                                 ui.add_space(6.0);
                                                 let (open, _) = section_header(ui, &t!("props.filters"), false);
-                                                let dragging = egui::DragAndDrop::payload::<FilterDrag>(ui.ctx()).map(|d| *d);
+                                                // Where the dragged filter is now: an undo during the drag may move it.
+                                                let dragging = egui::DragAndDrop::payload::<FilterDrag>(ui.ctx()).and_then(|d| {
+                                                    let index = filter_position(info.filters.iter().map(|f| f.kind), d.index, d.kind)?;
+                                                    Some(FilterDrag { index, ..*d })
+                                                });
                                                 let mut filter_move = None;
                                                 for (index, filter) in info.filters.iter().enumerate().filter(|_| open) {
                                                     let kind = filter.kind;
@@ -2837,7 +2841,7 @@ impl VenturiApp {
                                                         let Some(effects) = target_effects(tl, t) else {
                                                             continue;
                                                         };
-                                                        let Some(pos) = filter_position(&effects.filters, index, kind) else {
+                                                        let Some(pos) = filter_position(kinds(&effects.filters), index, kind) else {
                                                             continue;
                                                         };
                                                         let clip_ref = (t.timeline, t.track_index, t.clip_id);
