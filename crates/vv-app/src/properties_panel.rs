@@ -690,14 +690,10 @@ struct FilterDrag {
 struct FilterHeader {
     reset: bool,
     remove: bool,
-    /// The filter dropped on this header (its place and kind): it takes this
-    /// filter's place.
-    moved: Option<(usize, vv_core::FilterKind)>,
 }
 
-/// Header of a filter: the name is the handle to drag it over the name of
-/// another filter (the drop area is the name with some margin), the context
-/// menu removes or resets it. `index` is the filter's place in the stack.
+/// Header of a filter: the name is the handle to drag it onto a drop slot,
+/// the context menu removes or resets it.
 fn filter_header(
     ui: &mut egui::Ui,
     index: usize,
@@ -707,7 +703,7 @@ fn filter_header(
     trailing: impl FnOnce(&mut egui::Ui),
 ) -> FilterHeader {
     let mut out = FilterHeader::default();
-    let row = ui.horizontal(|ui| {
+    ui.horizontal(|ui| {
         toggle_switch(ui, enabled);
         let label = ui
             .add(
@@ -735,30 +731,70 @@ fn filter_header(
                 ui.close();
             }
         });
-        // Only hovered: it does not take clicks or drags from the name.
-        let target = ui.interact(
-            label.rect.expand2(egui::vec2(10.0, 4.0)),
-            label.id.with("filter_drop"),
-            egui::Sense::hover(),
-        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
-        target
     });
-    let target = row.inner;
-    if let Some(drag) = target.dnd_hover_payload::<FilterDrag>()
-        && drag.index != index
-    {
-        ui.painter().rect_stroke(
-            target.rect,
-            3.0,
-            egui::Stroke::new(2.0, crate::theme::ACCENT),
-            egui::StrokeKind::Inside,
-        );
-        if target.dnd_release_payload::<FilterDrag>().is_some() {
-            out.moved = Some((drag.index, drag.kind));
-        }
-    }
     out
+}
+
+/// Gap before the filter at `slot` (the stack length for the end): always
+/// allocated, so the layout does not move when a drag shows its drop line.
+/// The dragged filter if it is released here.
+fn filter_drop_slot(
+    ui: &mut egui::Ui,
+    drag: Option<FilterDrag>,
+    slot: usize,
+) -> Option<FilterDrag> {
+    let size = egui::vec2(ui.available_width(), 12.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let drag = drag?;
+    crate::mixer_panel::moved_to(drag.index, slot)?;
+    let stroke = if response.dnd_hover_payload::<FilterDrag>().is_some() {
+        egui::Stroke::new(2.0, crate::theme::ACCENT)
+    } else {
+        egui::Stroke::new(1.0, ui.visuals().weak_text_color())
+    };
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    response.dnd_release_payload::<FilterDrag>().map(|d| *d)
+}
+
+/// The filter shown at `index` in the panel, on a clip whose stack may
+/// differ: that place if it holds `kind`, else the filter of that kind.
+fn filter_position(
+    filters: &[vv_core::ClipFilter],
+    index: usize,
+    kind: vv_core::FilterKind,
+) -> Option<usize> {
+    if filters.get(index).is_some_and(|f| f.kind == kind) {
+        Some(index)
+    } else {
+        filters.iter().position(|f| f.kind == kind)
+    }
+}
+
+/// Moves the dragged filter before `before` (place and kind in the panel,
+/// `None` for the end) on each target.
+fn move_filter_commands(
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+    drag: FilterDrag,
+    before: Option<(usize, vv_core::FilterKind)>,
+) -> Vec<BoxedCommand> {
+    targets
+        .iter()
+        .filter_map(|t| {
+            let filters = &target_effects(tl, t)?.filters;
+            let from = filter_position(filters, drag.index, drag.kind)?;
+            let slot = match before {
+                Some((index, kind)) => filter_position(filters, index, kind)?,
+                None => filters.len(),
+            };
+            let to = crate::mixer_panel::moved_to(from, slot)?;
+            let mut moved = filters.clone();
+            let filter = moved.remove(from);
+            moved.insert(to, filter);
+            Some(set_filters((t.timeline, t.track_index, t.clip_id), moved))
+        })
+        .collect()
 }
 
 fn paint_filter_drag_ghost(ui: &egui::Ui, title: &str) {
@@ -770,7 +806,11 @@ fn paint_filter_drag_ghost(ui: &egui::Ui, title: &str) {
         egui::Id::new("filter_drag"),
     ));
     let rect = egui::Rect::from_center_size(pointer, egui::vec2(120.0, 22.0));
-    painter.rect_filled(rect, 3.0, ui.visuals().widgets.active.bg_fill.gamma_multiply(0.85));
+    painter.rect_filled(
+        rect,
+        3.0,
+        ui.visuals().widgets.active.bg_fill.gamma_multiply(0.85),
+    );
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -2558,8 +2598,13 @@ impl VenturiApp {
                                             if !info.filters.is_empty() {
                                                 ui.add_space(6.0);
                                                 let (open, _) = section_header(ui, &t!("props.filters"), false);
+                                                let dragging = egui::DragAndDrop::payload::<FilterDrag>(ui.ctx()).map(|d| *d);
+                                                let mut filter_move = None;
                                                 for (index, filter) in info.filters.iter().enumerate().filter(|_| open) {
                                                     let kind = filter.kind;
+                                                    if let Some(dropped) = filter_drop_slot(ui, dragging, index) {
+                                                        filter_move = Some((dropped, Some((index, kind))));
+                                                    }
                                                     let mut enabled = filter.enabled;
                                                     let mut color_window_open = self.settings.panels.color_window_open;
                                                     let header = filter_header(
@@ -2578,7 +2623,6 @@ impl VenturiApp {
                                                     self.settings.panels.color_window_open = color_window_open;
                                                     let reset = header.reset;
                                                     let remove = header.remove;
-                                                    let moved = header.moved;
                                                     let mut reset_radius = reset;
                                                     let mut reset_direction = reset;
                                                     let mut reset_amount = reset;
@@ -2764,7 +2808,6 @@ impl VenturiApp {
                                                         && keyframes.is_empty()
                                                         && enabled == filter.enabled
                                                         && !remove
-                                                        && moved.is_none()
                                                     {
                                                         continue;
                                                     }
@@ -2773,30 +2816,14 @@ impl VenturiApp {
                                                         let Some(effects) = target_effects(tl, t) else {
                                                             continue;
                                                         };
-                                                        // The place shown in the panel; on another selected
-                                                        // clip with a different stack, the filter of that kind.
-                                                        let find = |index: usize, kind: vv_core::FilterKind| {
-                                                            if effects.filters.get(index).is_some_and(|f| f.kind == kind) {
-                                                                Some(index)
-                                                            } else {
-                                                                effects.filters.iter().position(|f| f.kind == kind)
-                                                            }
-                                                        };
-                                                        let Some(pos) = find(index, kind) else {
+                                                        let Some(pos) = filter_position(&effects.filters, index, kind) else {
                                                             continue;
                                                         };
                                                         let clip_ref = (t.timeline, t.track_index, t.clip_id);
                                                         let mut new_filters = effects.filters.clone();
-                                                        if remove || moved.is_some() {
-                                                            if remove {
-                                                                new_filters.remove(pos);
-                                                            } else if let Some(from) = moved.and_then(|(from, dragged)| find(from, dragged)) {
-                                                                let dragged = new_filters.remove(from);
-                                                                new_filters.insert(pos, dragged);
-                                                            }
-                                                            if new_filters != effects.filters {
-                                                                pending_effects.push(set_filters(clip_ref, new_filters));
-                                                            }
+                                                        if remove {
+                                                            new_filters.remove(pos);
+                                                            pending_effects.push(set_filters(clip_ref, new_filters));
                                                             continue;
                                                         }
                                                         let defaults = vv_core::ClipFilter::new(kind);
@@ -2879,6 +2906,15 @@ impl VenturiApp {
                                                         }
                                                         pending_effects.append(&mut pending_keyframes);
                                                     }
+                                                }
+                                                if open
+                                                    && let Some(dropped) = filter_drop_slot(ui, dragging, info.filters.len())
+                                                {
+                                                    filter_move = Some((dropped, None));
+                                                }
+                                                if let Some((dropped, before)) = filter_move {
+                                                    let tl = self.timeline_id.map(|id| &self.session.project.timelines[id]);
+                                                    pending_effects.extend(move_filter_commands(tl, targets, dropped, before));
                                                 }
                                             }
 
