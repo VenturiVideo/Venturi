@@ -684,6 +684,8 @@ pub struct Settings {
     pub recording_dir: Option<PathBuf>,
     /// Serve MCP on a local socket for `vv-app mcp --attach`.
     pub mcp_enabled: bool,
+    /// Caches moved out of their default folder, by `vv_media::disk_cache` name.
+    pub cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 /// Largest size the editor composes at, as a fraction of the timeline's
@@ -758,6 +760,7 @@ impl Default for Settings {
             recording_format: None,
             recording_dir: None,
             mcp_enabled: false,
+            cache_dirs: BTreeMap::new(),
         }
     }
 }
@@ -771,6 +774,13 @@ impl Settings {
     pub fn hw_decode_budget_bytes(&self) -> usize {
         self.hw_decode_budget_bytes
             .unwrap_or_else(crate::hw_decode::default_budget_bytes)
+    }
+
+    /// Points `vv_media::disk_cache` at the folders chosen.
+    pub fn apply_cache_dirs(&self) {
+        for name in vv_media::disk_cache::NAMES {
+            vv_media::disk_cache::set_dir(name, self.cache_dirs.get(name).cloned());
+        }
     }
 
     pub fn add_recent_project(&mut self, path: PathBuf) {
@@ -844,6 +854,8 @@ struct SettingsFile {
     recording_dir: Option<PathBuf>,
     #[serde(default)]
     mcp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1046,6 +1058,7 @@ impl Settings {
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
         settings.vst3_blocklist = readable_entries(file.vst3_blocklist);
         settings.mcp_enabled = file.mcp_enabled.unwrap_or(false);
+        settings.cache_dirs = file.cache_dirs;
         let defaults = PanelLayout::default();
         settings.panels = PanelLayout {
             media_pool_open: file
@@ -1178,6 +1191,7 @@ impl Settings {
             recording_format: self.recording_format.map(|f| f.id().to_owned()),
             recording_dir: self.recording_dir.clone(),
             mcp_enabled: Some(self.mcp_enabled),
+            cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {

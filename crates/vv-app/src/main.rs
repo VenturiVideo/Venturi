@@ -9,6 +9,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod app_menu;
 mod color_window;
 mod compressor_panel;
+mod disk_caches;
 mod eq_panel;
 mod export_dialog;
 mod eyedropper;
@@ -460,6 +461,7 @@ struct VenturiApp {
     silence_params: vv_session::silence::SilenceParams,
     transcript_panel: transcript_panel::TranscriptPanel,
     langpacks: langpacks::Langpacks,
+    disk_caches: disk_caches::DiskCaches,
     /// Attributes ticked in the last "paste attributes": proposed again the
     /// next time, as in the other NLEs.
     paste_attributes_selection: std::collections::HashSet<paste_attributes::Attribute>,
@@ -610,6 +612,7 @@ impl Default for VenturiApp {
             silence_params: Default::default(),
             transcript_panel: Default::default(),
             langpacks: Default::default(),
+            disk_caches: Default::default(),
             paste_attributes_selection: Default::default(),
             paste_attributes_keyframe_mode: paste_attributes::KeyframeMode::MaintainTiming,
             last_export_settings: None,
@@ -2488,7 +2491,12 @@ impl VenturiApp {
             return;
         };
         let before = self.settings.clone();
-        let response = dialog.show(ctx, &mut self.settings, &mut self.langpacks);
+        let response = dialog.show(
+            ctx,
+            &mut self.settings,
+            &mut self.langpacks,
+            &mut self.disk_caches,
+        );
         if self.settings.mcp_enabled != before.mcp_enabled {
             self.apply_mcp_setting(ctx);
         }
@@ -2504,6 +2512,18 @@ impl VenturiApp {
                 };
                 dlg.pick_folder()
             });
+        }
+        if let Some(name) = response.cache.pick_dir {
+            let start = vv_media::disk_cache::dir(name);
+            self.spawn_file_dialog(project_io::DialogKind::CacheFolder(name), move |dlg| {
+                dlg.set_directory(start).pick_folder()
+            });
+        }
+        if let Some(name) = response.cache.reset_dir {
+            self.set_cache_dir(name, None);
+        }
+        if !response.cache.clear.is_empty() {
+            self.clear_disk_caches(ctx, response.cache.clear);
         }
         if !response.changed {
             return;
@@ -2525,6 +2545,62 @@ impl VenturiApp {
             render_ahead.set_cache_budget_bytes(self.settings.cache_budget_bytes);
         }
         self.persist_settings();
+    }
+
+    /// `None` is the default folder. A cache moves empty: what the old folder
+    /// holds stays there.
+    pub(crate) fn set_cache_dir(&mut self, name: &'static str, dir: Option<PathBuf>) {
+        let old = vv_media::disk_cache::dir(name);
+        if let Some(dir) = &dir
+            && let Err(e) = vv_media::disk_cache::adopt(name, dir)
+        {
+            use vv_media::disk_cache::AdoptError;
+            self.disk_caches.error = Some(match e {
+                AdoptError::NotEmpty => t!("settings.cache_not_empty").into_owned(),
+                AdoptError::OtherCache(other) => {
+                    t!("settings.cache_taken", cache = disk_caches::label(&other)).into_owned()
+                }
+                AdoptError::Io(e) => format!("{}: {e}", dir.display()),
+            });
+            return;
+        }
+        self.disk_caches.error = None;
+        match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
+            Some(dir) => self.settings.cache_dirs.insert(name.to_owned(), dir),
+            None => self.settings.cache_dirs.remove(name),
+        };
+        self.settings.apply_cache_dirs();
+        if vv_media::disk_cache::dir(name) == old {
+            return;
+        }
+        self.disk_caches.invalidate();
+        self.after_disk_cache_change(&[name]);
+        self.persist_settings();
+    }
+
+    fn clear_disk_caches(&mut self, ctx: &egui::Context, names: Vec<&'static str>) {
+        // Its encode would land in the folder being emptied.
+        if names.contains(&"proxies") {
+            self.proxy_worker = None;
+            self.proxy_paused_for_export = false;
+        }
+        self.disk_caches.clear(ctx, names);
+    }
+
+    fn poll_disk_caches(&mut self) {
+        let cleared = self.disk_caches.poll();
+        if !cleared.is_empty() {
+            self.after_disk_cache_change(&cleared);
+        }
+    }
+
+    /// The proxies are made again where they now belong.
+    fn after_disk_cache_change(&mut self, names: &[&'static str]) {
+        if names.contains(&"proxies") {
+            self.proxy_worker = None;
+            self.proxy_paused_for_export = false;
+            self.apply_proxy_settings();
+        }
     }
 
     /// A GPU decoder chosen explicitly that cannot open: the setting moves
@@ -4308,6 +4384,7 @@ impl VenturiApp {
         self.poll_clipboard_image();
         self.poll_plugin_scan();
         self.langpacks.poll();
+        self.poll_disk_caches();
         self.poll_transcription();
         self.langpacks.in_use = self.transcript_panel.job_language();
         self.follow_hw_decode_fallback();
@@ -5204,6 +5281,7 @@ fn main() -> eframe::Result<()> {
         .as_deref()
         .map(settings::Settings::load)
         .unwrap_or_default();
+    settings.apply_cache_dirs();
     if settings.intel_experimental_decode {
         // SAFETY: no other thread started yet.
         unsafe { hw_decode::enable_intel_experimental_decode() };
@@ -5350,7 +5428,12 @@ fn run_mcp_server(project: Option<PathBuf>) -> ! {
             std::process::exit(1);
         }
     };
-    seed_installed_from_settings(settings::Settings::default_path().as_deref());
+    let settings_path = settings::Settings::default_path();
+    seed_installed_from_settings(settings_path.as_deref());
+    // Its transcripts are where the app keeps them.
+    if let Some(path) = &settings_path {
+        settings::Settings::load(path).apply_cache_dirs();
+    }
     let mut session = vv_session::Session::default();
     if let Some(path) = project
         && let Err(e) = session.open(&path)

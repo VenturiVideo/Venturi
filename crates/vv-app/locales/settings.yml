@@ -231,6 +231,54 @@ settings.hw_decode_memory_hint:
 settings.hw_decode_memory_reset:
   en: "Default"
   it: "Predefinita"
+settings.section_cache:
+  en: Cache
+  it: Cache
+settings.cache_intro:
+  en: "Files the app can make again, kept on disk to save time. A folder you choose must be empty; what the old folder holds stays there."
+  it: "File che l'app può rigenerare, tenuti su disco per risparmiare tempo. La cartella scelta deve essere vuota; il contenuto di quella precedente resta lì."
+settings.cache_proxies:
+  en: Proxies
+  it: Proxy
+settings.cache_waveforms:
+  en: Waveforms
+  it: Forme d'onda
+settings.cache_levels:
+  en: Audio levels
+  it: Livelli audio
+settings.cache_transcripts:
+  en: Transcripts
+  it: Trascrizioni
+settings.cache_choose:
+  en: Choose the folder…
+  it: Scegli la cartella…
+settings.cache_reset:
+  en: Back to the default folder
+  it: Torna alla cartella predefinita
+settings.cache_clear:
+  en: Clear
+  it: Svuota
+settings.cache_clear_all:
+  en: "🗑 Clear all %{size}"
+  it: "🗑 Svuota tutto %{size}"
+settings.cache_confirm:
+  en: "Delete %{size}?"
+  it: "Eliminare %{size}?"
+settings.cache_clearing:
+  en: Clearing…
+  it: Svuotamento…
+settings.cache_busy:
+  en: Wait for the clearing going on.
+  it: Attendi lo svuotamento in corso.
+settings.cache_in_use:
+  en: In use by a transcription or a download.
+  it: In uso da una trascrizione o da un download.
+settings.cache_not_empty:
+  en: That folder is not empty; choose an empty one.
+  it: La cartella non è vuota; scegline una vuota.
+settings.cache_taken:
+  en: "That folder already holds another cache: %{cache}."
+  it: "La cartella contiene già un'altra cache: %{cache}."
 settings.section_shortcuts:
   en: Keyboard shortcuts
   it: Scorciatoie da tastiera
