@@ -41,7 +41,19 @@ impl VenturiApp {
             arrow_input.1 = i.time;
             // Mouse "back" button, as in a web browser.
             exit_compound = i.pointer.button_pressed(egui::PointerButton::Extra1);
-            if typing || capturing_shortcut || menu_open {
+            if capturing_shortcut || menu_open {
+                return;
+            }
+            // Keep plain keys available for typing, including remapped save shortcuts.
+            if !typing || i.modifiers.command {
+                if keymap.pressed(Action::SaveProject, i) {
+                    self.save_project();
+                }
+                if keymap.pressed(Action::SaveProjectAs, i) {
+                    self.save_project_as();
+                }
+            }
+            if typing {
                 return;
             }
             let pressed = |action| keymap.pressed(action, i);
@@ -142,12 +154,6 @@ impl VenturiApp {
             }
             if pressed(Action::ImportMedia) {
                 self.import_media_dialog();
-            }
-            if pressed(Action::SaveProject) {
-                self.save_project();
-            }
-            if pressed(Action::SaveProjectAs) {
-                self.save_project_as();
             }
             if pressed(Action::NewProject) {
                 self.request_project_switch(ProjectSwitch::New);
