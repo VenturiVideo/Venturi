@@ -185,15 +185,29 @@ pub struct VideoSettings {
     pub preset: String,
     /// CRF for x264, CQ for NVENC: lower = higher quality.
     pub quality: u8,
+    /// Average bitrate in place of `quality`; `None` = constant quality.
+    pub bitrate_kbps: Option<u32>,
 }
 
 impl VideoSettings {
+    pub const DEFAULT_BITRATE_KBPS: u32 = 8000;
+
     pub fn for_codec(codec: VideoCodec) -> Self {
         Self {
             codec,
             preset: codec.default_preset().into(),
             quality: codec.default_quality(),
+            bitrate_kbps: None,
         }
+    }
+
+    /// `codec` with its own preset and quality scale; a bitrate target
+    /// means the same for every encoder, so it stays.
+    pub fn switch_codec(&mut self, codec: VideoCodec) {
+        *self = Self {
+            bitrate_kbps: self.bitrate_kbps,
+            ..Self::for_codec(codec)
+        };
     }
 }
 
@@ -579,27 +593,46 @@ fn open_video_encoder(
     if !settings.codec.presets().is_empty() {
         opts.set("preset", &settings.preset);
     }
-    let quality = settings.quality.to_string();
+    let quality = match settings.bitrate_kbps {
+        Some(kbps) => {
+            ctx.set_bit_rate(kbps as usize * 1000);
+            None
+        }
+        None => Some(settings.quality.to_string()),
+    };
     let mut nv12 = None;
     match settings.codec {
-        VideoCodec::X264 => opts.set("crf", &quality),
+        VideoCodec::X264 => {
+            if let Some(quality) = &quality {
+                opts.set("crf", quality);
+            }
+        }
         VideoCodec::Nvenc => {
-            // Without bit_rate at 0, NVENC ignores `cq` and stays on the
-            // context's default bitrate.
-            ctx.set_bit_rate(0);
             opts.set("rc", "vbr");
-            opts.set("cq", &quality);
+            if let Some(quality) = &quality {
+                // Without bit_rate at 0, NVENC ignores `cq` and stays on the
+                // context's default bitrate.
+                ctx.set_bit_rate(0);
+                opts.set("cq", quality);
+            }
         }
         VideoCodec::VideoToolbox => {
-            // `-q:v`: constant quality, Apple Silicon only.
-            flags |= codec::Flags::QSCALE;
-            ctx.set_global_quality(settings.quality as i32 * ffmpeg::ffi::FF_QP2LAMBDA);
+            if quality.is_some() {
+                // `-q:v`: constant quality, Apple Silicon only.
+                flags |= codec::Flags::QSCALE;
+                ctx.set_global_quality(settings.quality as i32 * ffmpeg::ffi::FF_QP2LAMBDA);
+            }
         }
         VideoCodec::Vulkan => {
             // SAFETY: a context not opened yet.
             unsafe { attach_vulkan_frames(ctx.as_mut_ptr())? };
-            opts.set("rc_mode", "cqp");
-            opts.set("qp", &quality);
+            match &quality {
+                Some(quality) => {
+                    opts.set("rc_mode", "cqp");
+                    opts.set("qp", quality);
+                }
+                None => opts.set("rc_mode", "vbr"),
+            }
             nv12 = Some(ffmpeg::frame::Video::new(Pixel::NV12, width, height));
         }
     }
