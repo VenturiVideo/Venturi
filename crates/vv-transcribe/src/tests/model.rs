@@ -75,3 +75,46 @@ fn only_the_model_s_own_errors_are_inference_failures() {
     assert!(!inference_failed("cancelled"));
     assert!(!inference_failed("the words do not fit the audio"));
 }
+
+/// The GPU transcribes what the CPU does, but for a near tie between two
+/// letters now and then (a garbled word spelled or split another way).
+/// Needs the Italian weights, a GPU and the bench recording; run as
+/// `the_gpu_gives_the_logits_of_the_cpu`.
+#[test]
+#[ignore]
+fn the_gpu_transcribes_as_the_cpu() {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap();
+    let language = crate::languages::language("it").unwrap();
+    let weights = home
+        .join(".cache/venturi/models")
+        .join(language.weights_file_name());
+    let wav =
+        std::fs::read(home.join(".cache/venturi/bench-audio/a-2026-09-24_09-22-47.wav")).unwrap();
+    // 16-bit mono 16 kHz.
+    let data = &wav[wav.windows(4).position(|w| w == b"data").unwrap() + 8..];
+    let samples: Vec<f32> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
+        .collect();
+    let words = |device| {
+        let model = Model::load(&weights, language, device).unwrap();
+        crate::transcribe(&model, &samples, |_| std::ops::ControlFlow::Continue(())).unwrap()
+    };
+    let (cpu, gpu) = (words(Device::Cpu), words(Device::Gpu));
+    let same = cpu
+        .iter()
+        .filter(|c| {
+            gpu.iter().any(|g| {
+                (g.start, g.end, &g.text) == (c.start, c.end, &c.text)
+                    && (g.confidence - c.confidence).abs() < 1e-3
+            })
+        })
+        .count();
+    eprintln!("{same} of {} words the same", cpu.len());
+    assert!(cpu.len() > 100);
+    assert!(same * 100 >= cpu.len() * 98, "{same} of {}", cpu.len());
+}
