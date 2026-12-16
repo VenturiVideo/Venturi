@@ -835,11 +835,15 @@ fn move_filter_commands(
         .collect()
 }
 
+fn filter_drag_active(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<FilterDrag>(ctx)
+}
+
 /// egui ignores the wheel over a scroll area while any widget is dragged, so
 /// a filter drag scrolls the panel itself: by wheel, or held near an edge
 /// (the only way on a touchscreen).
 fn filter_drag_scroll(ui: &egui::Ui) {
-    if egui::DragAndDrop::payload::<FilterDrag>(ui.ctx()).is_none() {
+    if !filter_drag_active(ui.ctx()) {
         return;
     }
     let Some(pointer) = ui.ctx().pointer_interact_pos() else {
@@ -1466,7 +1470,9 @@ where
         })
         .response;
 
-    if !was_open && response.contains_pointer() {
+    // During a filter drag the wheel belongs to the panel, which scrolls to
+    // the drop slot: a combo passed over must neither step nor swallow it.
+    if !was_open && response.contains_pointer() && !filter_drag_active(ui.ctx()) {
         let notches: i32 = ui.input(|i| {
             i.raw
                 .events

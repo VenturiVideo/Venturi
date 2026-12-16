@@ -186,3 +186,59 @@ fn a_short_panel_keeps_a_still_middle() {
     assert_eq!(edge_scroll_speed(30.0, view), 0.0);
     assert_eq!(edge_scroll_speed(0.0, egui::Rangef::new(0.0, 0.0)), 0.0);
 }
+
+/// Wheels once over a closed `preview_combo` and returns its value and the
+/// vertical scroll left for the panel.
+fn wheel_over_combo(filter_dragged: bool) -> (u8, f32) {
+    let ctx = egui::Context::default();
+    let items = [
+        (0u8, "a".to_owned(), true),
+        (1, "b".to_owned(), true),
+        (2, "c".to_owned(), true),
+    ];
+    let mut value = 1u8;
+    let combo_rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let left = std::cell::Cell::new(0.0);
+    let mut frame = |events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            if filter_dragged {
+                egui::DragAndDrop::set_payload(ui.ctx(), drag(0, Exposure));
+            }
+            preview_combo(ui, "combo", &mut value, &items, None, None, None);
+            combo_rect.set(ui.min_rect());
+            left.set(ui.input(|i| i.smooth_scroll_delta().y));
+        });
+        output.textures_delta.clear();
+    };
+    frame(vec![]);
+    let pointer = combo_rect.get().center();
+    frame(vec![egui::Event::PointerMoved(pointer)]);
+    frame(vec![
+        egui::Event::PointerMoved(pointer),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -40.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    (value, left.get())
+}
+
+#[test]
+fn the_wheel_steps_a_closed_combo_and_does_not_scroll_the_panel() {
+    let (value, left) = wheel_over_combo(false);
+    assert_eq!(value, 2);
+    assert_eq!(left, 0.0);
+}
+
+#[test]
+fn during_a_filter_drag_the_wheel_passes_over_a_combo_to_the_panel() {
+    let (value, left) = wheel_over_combo(true);
+    assert_eq!(value, 1);
+    assert_ne!(left, 0.0);
+}
