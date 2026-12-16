@@ -153,3 +153,36 @@ fn remove_takes_the_filter_off_every_clip_that_has_it() {
     assert_eq!(kinds(&project, tl, 1), [Exposure]);
     assert_eq!(kinds(&project, tl, 2), [DropShadow]);
 }
+
+#[test]
+fn a_filter_drag_scrolls_only_near_an_edge_and_faster_past_it() {
+    let view = egui::Rangef::new(100.0, 500.0);
+    assert_eq!(edge_scroll_speed(300.0, view), 0.0);
+    assert_eq!(edge_scroll_speed(140.0, view), 0.0, "band edge");
+    assert!(
+        edge_scroll_speed(120.0, view) > 0.0,
+        "reveals what is above"
+    );
+    assert!(
+        edge_scroll_speed(480.0, view) < 0.0,
+        "reveals what is below"
+    );
+    assert!(edge_scroll_speed(101.0, view) > edge_scroll_speed(130.0, view));
+    assert_eq!(
+        edge_scroll_speed(0.0, view),
+        edge_scroll_speed(100.0, view),
+        "capped past the edge"
+    );
+    assert_eq!(
+        edge_scroll_speed(600.0, view),
+        -edge_scroll_speed(0.0, view),
+        "symmetric"
+    );
+}
+
+#[test]
+fn a_short_panel_keeps_a_still_middle() {
+    let view = egui::Rangef::new(0.0, 60.0);
+    assert_eq!(edge_scroll_speed(30.0, view), 0.0);
+    assert_eq!(edge_scroll_speed(0.0, egui::Rangef::new(0.0, 0.0)), 0.0);
+}
