@@ -179,7 +179,7 @@ pub fn show_transport(
         );
         let level = shuttle.level;
         // Only the speed buttons pulse, never the play button.
-        let fast = level > 1.0 || level < 0.0;
+        let fast = !(0.0..=1.0).contains(&level);
         let pulse = if fast {
             let id = ui.id().with("transport_pulse");
             let dt = ui.input(|i| i.stable_dt);

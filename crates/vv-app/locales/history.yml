@@ -60,6 +60,10 @@ history.remove_silences:
   en: "Remove silences"
   it: "Rimuovi silenzi"
 
+history.cut_words:
+  en: "Cut words"
+  it: "Taglia parole"
+
 history.duplicate_clips:
   en: "Duplicate clips"
   it: "Duplica clip"

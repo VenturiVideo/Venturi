@@ -100,10 +100,12 @@ pub fn resolve(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo], macos: bool) -> V
                 // Hybrid laptop: decoding on the discrete GPU would wake it.
                 return vec![vulkan_on(integrated)];
             }
-            has_nvidia
-                .then_some(HwDevice::Cuda)
+            // Vulkan first: its frames can stay on the GPU up to the
+            // encoder (#133), NVDEC's cannot.
+            real.first()
+                .map(vulkan_on)
                 .into_iter()
-                .chain(real.first().map(vulkan_on))
+                .chain(has_nvidia.then_some(HwDevice::Cuda))
                 .collect()
         }
     }
@@ -165,6 +167,7 @@ pub fn device_label(device: &HwDevice) -> String {
         HwDevice::Cuda => "NVDEC".into(),
         HwDevice::Vulkan(Some(gpu)) => format!("Vulkan, {gpu}"),
         HwDevice::Vulkan(None) => "Vulkan".into(),
+        HwDevice::VulkanShared(_) => "Vulkan, zero-copy".into(),
     }
 }
 

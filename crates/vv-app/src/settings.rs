@@ -589,6 +589,19 @@ impl Keymap {
 
 const MAX_RECENT_PROJECTS: usize = 10;
 
+/// How the transcript shows where playback is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptProgress {
+    /// Only the word playing is underlined.
+    Word,
+    /// What was played is underlined too, fainter.
+    UnderlinePlayed,
+    /// What is still to play is dimmed.
+    #[default]
+    DimUpcoming,
+}
+
 /// State of the UI panels (size, open/closed): saved to find the interface
 /// as it was left on reopening.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -599,6 +612,9 @@ pub struct PanelLayout {
     pub keyframe_editor_open: bool,
     pub mixer_open: bool,
     pub color_window_open: bool,
+    pub transcript_font_size: f32,
+    /// `None` until the user picks one: the default may still change.
+    pub transcript_progress: Option<TranscriptProgress>,
     /// What the Color window's two scope slots show.
     pub color_scopes: [vv_render::ScopeKind; 2],
     pub left_column_width: f32,
@@ -620,6 +636,8 @@ impl Default for PanelLayout {
             keyframe_editor_open: false,
             mixer_open: false,
             color_window_open: false,
+            transcript_font_size: 15.0,
+            transcript_progress: None,
             color_scopes: [
                 vv_render::ScopeKind::Waveform,
                 vv_render::ScopeKind::Vectorscope,
@@ -691,6 +709,8 @@ pub struct Settings {
     pub recording_dir: Option<PathBuf>,
     /// Serve MCP on a local socket for `vv-app mcp --attach`.
     pub mcp_enabled: bool,
+    /// Caches moved out of their default folder, by `vv_media::disk_cache` name.
+    pub cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 /// Largest size the editor composes at, as a fraction of the timeline's
@@ -765,6 +785,7 @@ impl Default for Settings {
             recording_format: None,
             recording_dir: None,
             mcp_enabled: false,
+            cache_dirs: BTreeMap::new(),
         }
     }
 }
@@ -778,6 +799,23 @@ impl Settings {
     pub fn hw_decode_budget_bytes(&self) -> usize {
         self.hw_decode_budget_bytes
             .unwrap_or_else(crate::hw_decode::default_budget_bytes)
+    }
+
+    /// Points `vv_media::disk_cache` at the folders chosen. One gone since
+    /// is claimed again; one that can no longer be claimed falls back to the
+    /// default, with the reason returned.
+    pub fn apply_cache_dirs(&self) -> Vec<String> {
+        use vv_media::disk_cache;
+        let mut errors = Vec::new();
+        for name in disk_cache::NAMES {
+            let dir = self.cache_dirs.get(name).filter(|dir| {
+                disk_cache::adopt(name, dir)
+                    .map_err(|e| errors.push(crate::disk_caches::adopt_error_text(name, dir, &e)))
+                    .is_ok()
+            });
+            disk_cache::set_dir(name, dir.cloned());
+        }
+        errors
     }
 
     pub fn add_recent_project(&mut self, path: PathBuf) {
@@ -851,6 +889,8 @@ struct SettingsFile {
     recording_dir: Option<PathBuf>,
     #[serde(default)]
     mcp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -867,6 +907,12 @@ struct PanelLayoutFile {
     mixer_open: Option<bool>,
     #[serde(default)]
     color_window_open: Option<bool>,
+    #[serde(default)]
+    transcript_font_size: Option<f32>,
+    // Not `transcript_progress`: development builds saved the old default
+    // under that key without the user picking it.
+    #[serde(default)]
+    transcript_style: Option<TranscriptProgress>,
     #[serde(default)]
     color_scopes: Option<[vv_render::ScopeKind; 2]>,
     #[serde(default)]
@@ -1047,6 +1093,7 @@ impl Settings {
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
         settings.vst3_blocklist = readable_entries(file.vst3_blocklist);
         settings.mcp_enabled = file.mcp_enabled.unwrap_or(false);
+        settings.cache_dirs = file.cache_dirs;
         let defaults = PanelLayout::default();
         settings.panels = PanelLayout {
             media_pool_open: file
@@ -1067,6 +1114,11 @@ impl Settings {
                 .panels
                 .color_window_open
                 .unwrap_or(defaults.color_window_open),
+            transcript_font_size: file
+                .panels
+                .transcript_font_size
+                .unwrap_or(defaults.transcript_font_size),
+            transcript_progress: file.panels.transcript_style,
             color_scopes: file.panels.color_scopes.unwrap_or(defaults.color_scopes),
             left_column_width: file
                 .panels
@@ -1153,6 +1205,8 @@ impl Settings {
                 keyframe_editor_open: Some(self.panels.keyframe_editor_open),
                 mixer_open: Some(self.panels.mixer_open),
                 color_window_open: Some(self.panels.color_window_open),
+                transcript_font_size: Some(self.panels.transcript_font_size),
+                transcript_style: self.panels.transcript_progress,
                 color_scopes: Some(self.panels.color_scopes),
                 left_column_width: Some(self.panels.left_column_width),
                 media_pool_fraction: Some(self.panels.media_pool_fraction),
@@ -1172,6 +1226,7 @@ impl Settings {
             recording_format: self.recording_format.map(|f| f.id().to_owned()),
             recording_dir: self.recording_dir.clone(),
             mcp_enabled: Some(self.mcp_enabled),
+            cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {

@@ -6,13 +6,18 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+parakeet-webgpu = ["vv-transcribe/parakeet-webgpu"]
+
 [dependencies]
 vv-audio = { path = "../vv-audio" }
 vv-core = { path = "../vv-core" }
 vv-media = { path = "../vv-media" }
 vv-plugin = { path = "../vv-plugin" }
 vv-render = { path = "../vv-render" }
+vv-transcribe = { path = "../vv-transcribe" }
 vv-vad = { path = "../vv-vad" }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 
 [dev-dependencies]

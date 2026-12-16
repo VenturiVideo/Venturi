@@ -198,6 +198,8 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
         keyframe_editor_open: true,
         mixer_open: true,
         color_window_open: true,
+        transcript_font_size: 18.0,
+        transcript_progress: Some(TranscriptProgress::Word),
         color_scopes: [
             vv_render::ScopeKind::Histogram,
             vv_render::ScopeKind::Parade,
@@ -278,6 +280,9 @@ fn effect_presets_are_saved_and_a_broken_one_is_dropped_alone() {
     settings.input_device = Some("USB Microphone".into());
     settings.recording_format = Some(vv_media::audio_file::AudioFileFormat::Flac);
     settings.recording_dir = Some("/tmp/takes".into());
+    settings
+        .cache_dirs
+        .insert("proxies".into(), "/mnt/fast/proxies".into());
     settings.save(&path).unwrap();
     assert_eq!(Settings::load(&path), settings);
 

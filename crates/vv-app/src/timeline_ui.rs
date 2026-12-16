@@ -712,7 +712,6 @@ enum PendingAction {
     MakeCompound(Vec<ClipKey>),
     /// Timeline color of the listed clips; `None` goes back to the default one.
     SetDisplayColor(Vec<ClipKey>, Option<vv_core::ClipColor>),
-    /// Constant speed of the listed clips (see `vv_core::SetClipSpeed`).
     /// Cuts at `frame` the listed clips, or every unlocked track if `None`.
     Razor {
         frame: FrameIdx,
@@ -728,6 +727,7 @@ enum PendingAction {
         clips: Vec<ClipKey>,
         at: Option<FrameIdx>,
     },
+    /// Constant speed of the listed clips (see `vv_core::SetClipSpeed`).
     SetSpeed {
         clips: Vec<ClipKey>,
         speed: vv_core::Rational,
@@ -2757,7 +2757,7 @@ pub fn show_timeline(
                 // position.
                 let mut gesture_finished = false;
                 let mut edge_cursor: Option<(egui::Pos2, EdgeCursor)> = None;
-                let mut razor_hover: Option<FrameIdx> = None;
+                let mut razor_hover: Option<(FrameIdx, BTreeSet<ClipKey>)> = None;
                 // The mirror marker on the neighbor must be drawn after the whole loop,
                 // not during the iteration of the clip under the pointer: if the
                 // neighbor comes later in `draw_order` (the common case, more recent
@@ -3339,7 +3339,19 @@ pub fn show_timeline(
                         && !visual.locked
                         && let Some(pos) = resp.hover_pos()
                     {
-                        razor_hover = Some(razor_frame(pos));
+                        let clips = if ui.input(|i| i.modifiers.shift) {
+                            visuals
+                                .iter()
+                                .filter(|v| !v.locked)
+                                .map(|v| (v.track_index, v.clip.id))
+                                .collect()
+                        } else {
+                            expand_to_linked_groups(
+                                &visuals,
+                                [(visual.track_index, visual.clip.id)],
+                            )
+                        };
+                        razor_hover = Some((razor_frame(pos), clips));
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                     } else if idle_hover
                         && slip_tool
@@ -3392,27 +3404,9 @@ pub fn show_timeline(
                                     == TransitionSelection::Crossing(d.track_index, d.left_clip)
                             })
                     };
-                    if razor_tool {
-                        if resp.clicked()
-                            && !visual.locked
-                            && let Some(pos) = resp.interact_pointer_pos()
-                        {
-                            let clips = (!ui.input(|i| i.modifiers.shift)).then(|| {
-                                expand_to_linked_groups(
-                                    &visuals,
-                                    [(visual.track_index, visual.clip.id)],
-                                )
-                                .into_iter()
-                                .collect()
-                            });
-                            pending = Some(PendingAction::Razor {
-                                frame: razor_frame(pos),
-                                clips,
-                            });
-                        }
-                    } else if resp.drag_started() && slip_tool {
+                    if resp.drag_started() && slip_tool && !razor_tool {
                         begin_slip(state, &visuals, project, &track_kinds, visual);
-                    } else if resp.drag_started() {
+                    } else if resp.drag_started() && !razor_tool {
                         // `press_origin` and not the current position: egui declares the drag after a
                         // small movement, and towards the inside one would already have left the zone
                         // of the edge.
@@ -3619,6 +3613,23 @@ pub fn show_timeline(
                             }
                             _ => gesture_finished = false,
                         }
+                    } else if razor_tool
+                        && resp.clicked()
+                        && !visual.locked
+                        && let Some(pos) = resp.interact_pointer_pos()
+                    {
+                        let clips = (!ui.input(|i| i.modifiers.shift)).then(|| {
+                            expand_to_linked_groups(
+                                &visuals,
+                                [(visual.track_index, visual.clip.id)],
+                            )
+                            .into_iter()
+                            .collect()
+                        });
+                        pending = Some(PendingAction::Razor {
+                            frame: razor_frame(pos),
+                            clips,
+                        });
                     } else if resp.double_clicked() {
                         enter_compound = compound_entry(project, &visual.clip, state.playhead);
                     } else if resp.clicked() {
@@ -3897,19 +3908,13 @@ pub fn show_timeline(
                         );
                     }
                 }
-                if let Some(frame) = razor_hover {
-                    let shift = ui.input(|i| i.modifiers.shift);
+                if let Some((frame, clips)) = razor_hover {
                     let x = origin.x + frame as f32 * px_per_frame;
-                    let hovered = ui.input(|i| i.pointer.latest_pos());
                     for v in visuals.iter().filter(|v| {
                         !v.locked
+                            && clips.contains(&(v.track_index, v.clip.id))
                             && frame > v.clip.timeline_start
                             && frame < v.clip.timeline_end()
-                            && (shift
-                                || hovered.is_some_and(|p| {
-                                    let top = origin.y + row_y[v.track_index];
-                                    p.y >= top && p.y < top + row_height
-                                }))
                     }) {
                         let y = origin.y + row_y[v.track_index];
                         painter.line_segment(
