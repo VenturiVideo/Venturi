@@ -27,6 +27,9 @@ pub struct VideoDevice {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
+    /// `FrameImporter::import` stages semaphores for its next submit: with
+    /// it, submit only through vv-render, whose submits take the same lock.
+    /// Other submitters need `import_now`.
     pub queue: wgpu::Queue,
     pub handles: VulkanHandles,
 }
@@ -60,19 +63,25 @@ pub struct FeatureChain {
     v11: vk::PhysicalDeviceVulkan11Features<'static>,
     v12: vk::PhysicalDeviceVulkan12Features<'static>,
     v13: vk::PhysicalDeviceVulkan13Features<'static>,
+    maintenance1: vk::PhysicalDeviceVideoMaintenance1FeaturesKHR<'static>,
 }
 
 // SAFETY: its pointers only point into the box itself.
 unsafe impl Send for FeatureChain {}
 
 impl FeatureChain {
-    fn new() -> Box<Self> {
+    fn new(maintenance1: bool) -> Box<Self> {
         let mut chain = Box::new(Self {
             features: vk::PhysicalDeviceFeatures2::default(),
             v11: vk::PhysicalDeviceVulkan11Features::default(),
             v12: vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true),
             v13: vk::PhysicalDeviceVulkan13Features::default().synchronization2(true),
+            maintenance1: vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default()
+                .video_maintenance1(true),
         });
+        if maintenance1 {
+            chain.v13.p_next = &mut chain.maintenance1 as *mut _ as *mut c_void;
+        }
         chain.v12.p_next = &mut chain.v13 as *mut _ as *mut c_void;
         chain.v11.p_next = &mut chain.v12 as *mut _ as *mut c_void;
         chain.features.p_next = &mut chain.v11 as *mut _ as *mut c_void;
@@ -206,9 +215,19 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     // wgpu always creates its queue on family 0.
     let graphics_family = 0;
 
+    // FFmpeg uses the extension's image flags when the extension is there,
+    // which are invalid without the feature.
+    let maintenance1 = supports(ash::khr::video_maintenance1::NAME) && {
+        let mut feature = vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut feature);
+        // SAFETY: a physical device of this instance.
+        unsafe { raw_instance.get_physical_device_features2(physical, &mut features) };
+        feature.video_maintenance1 == vk::TRUE
+    };
     let extra: Vec<&'static CStr> = VIDEO_EXTENSIONS
         .into_iter()
         .filter(|e| supports(e))
+        .filter(|&e| maintenance1 || e != ash::khr::video_maintenance1::NAME)
         .collect();
     let extra_families: Vec<u32> = [Some(decode_family), encode_family]
         .into_iter()
@@ -216,6 +235,8 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         .collect();
 
     let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+    let mut maintenance1_feature =
+        vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default().video_maintenance1(true);
     let mut enabled: Vec<&'static CStr> = Vec::new();
     let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback> = Box::new(|args| {
         for ext in &extra {
@@ -236,7 +257,12 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
                 );
             }
         }
-        sync2.p_next = args.create_info.p_next as *mut c_void;
+        let mut next = args.create_info.p_next as *mut c_void;
+        if maintenance1 {
+            maintenance1_feature.p_next = next;
+            next = &mut maintenance1_feature as *mut _ as *mut c_void;
+        }
+        sync2.p_next = next;
         args.create_info.p_next = &sync2 as *const _ as *const c_void;
         enabled = args.extensions.clone();
     });
@@ -289,7 +315,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
             device: device_handle,
             instance_extensions,
             device_extensions: enabled,
-            features: FeatureChain::new(),
+            features: FeatureChain::new(maintenance1),
             graphics_family,
             decode_family,
             encode_family,
@@ -817,8 +843,9 @@ impl FrameImporter {
     /// before whatever is submitted after it.
     ///
     /// # Safety
-    /// `image` must be such an image of this device, its state as given, and
-    /// stay alive until the copy is done (its semaphore says when).
+    /// `image` must be such an image of this device, shared by its queue
+    /// families or owned by this one (no release is done), its state as
+    /// given, and stay alive until the copy is done (its semaphore says when).
     pub unsafe fn import(
         &self,
         mut image: ExternalImage,
