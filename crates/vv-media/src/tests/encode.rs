@@ -144,7 +144,7 @@ fn vulkan_upload_keeps_its_picture_when_the_next_one_is_written() {
         return;
     };
     let fill = |nv12: &mut ffmpeg::frame::Video, value: u8| {
-        detach_from_upload(nv12);
+        detach_from_upload(nv12).unwrap();
         nv12.data_mut(0).fill(value);
         nv12.data_mut(1).fill(value);
     };

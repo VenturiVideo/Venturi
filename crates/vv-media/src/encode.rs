@@ -498,7 +498,7 @@ impl Encoder {
         let (u, v) = chroma.split_at(chroma.len() / 2);
         let frame = match &mut video.nv12 {
             Some(nv12) => {
-                detach_from_upload(nv12);
+                detach_from_upload(nv12)?;
                 fill_plane(nv12, 0, luma, width);
                 interleave_chroma(nv12, u, v, chroma_width);
                 let start = std::time::Instant::now();
@@ -784,11 +784,20 @@ fn vulkan_frames(
 /// FFmpeg's Vulkan upload may map `nv12`'s memory and read it after
 /// `upload` returns, holding a reference to it: then the next picture
 /// goes into a frame of its own.
-fn detach_from_upload(nv12: &mut ffmpeg::frame::Video) {
+fn detach_from_upload(nv12: &mut ffmpeg::frame::Video) -> Result<(), crate::MediaError> {
     // SAFETY: a valid frame.
     if unsafe { ffmpeg::ffi::av_frame_is_writable(nv12.as_mut_ptr()) } == 0 {
-        *nv12 = ffmpeg::frame::Video::new(Pixel::NV12, nv12.width(), nv12.height());
+        let fresh = ffmpeg::frame::Video::new(Pixel::NV12, nv12.width(), nv12.height());
+        // `Video::new` hides a failed allocation behind a frame without planes.
+        if fresh.planes() == 0 {
+            return Err(ffmpeg::Error::Other {
+                errno: ffmpeg::error::ENOMEM,
+            }
+            .into());
+        }
+        *nv12 = fresh;
     }
+    Ok(())
 }
 
 /// `nv12` copied into a frame of the GPU pool `frames`.
