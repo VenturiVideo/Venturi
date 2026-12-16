@@ -1447,6 +1447,12 @@ fn bench_clips() -> Vec<std::path::PathBuf> {
     if clips.is_empty() {
         let path = std::env::temp_dir().join("vv-precision-bench-1080p.mkv");
         if !path.exists() {
+            // Renamed when complete: tests running at once must not read it half-written.
+            let partial = std::env::temp_dir().join(format!(
+                "vv-precision-bench-1080p-{}-{:?}.mkv",
+                std::process::id(),
+                std::thread::current().id(),
+            ));
             vv_media::test_support::ffmpeg(
                 &[
                     "-f",
@@ -1458,8 +1464,9 @@ fn bench_clips() -> Vec<std::path::PathBuf> {
                     "-pix_fmt",
                     "yuv420p",
                 ],
-                &path,
+                &partial,
             );
+            std::fs::rename(&partial, &path).unwrap();
         }
         vec![path]
     } else {
