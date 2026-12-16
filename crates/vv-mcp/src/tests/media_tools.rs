@@ -222,7 +222,7 @@ fn timeline_audio_levels_wait_for_the_plugin_scan() {
     };
 
     vv_plugin::set_scanning(true);
-    let Dispatch::Handled(refused) = dispatch(&mut session, levels()) else {
+    let Dispatch::Handled(refused) = dispatch(&mut session, levels(), Progress::default()) else {
         panic!("levels must be refused before rendering");
     };
     assert_eq!(
@@ -294,7 +294,7 @@ fn export_runs_in_the_background_and_reports_its_state() {
         "no export \"999\""
     );
     assert!(matches!(
-        dispatch(&mut session, ToolCall::GetProject),
+        dispatch(&mut session, ToolCall::GetProject, Progress::default()),
         crate::Dispatch::Handled(Ok(_))
     ));
 }
@@ -725,4 +725,27 @@ fn cut_words_refuses_bad_arguments() {
         "no audio clip of a media file to analyze"
     );
     assert!(call(cut_words(&timeline)).mutates());
+}
+
+#[test]
+fn repeats_come_as_frame_pairs_and_text() {
+    let mut value = json!({});
+    let words = [
+        (0.4, 10.2, "then"),
+        (10.2, 20.6, "then"),
+        (30.0, 40.0, "go"),
+    ];
+    add_repeats(&mut value, words, 25.0);
+    assert_eq!(value["repeat_fields"], json!(["earlier", "later", "text"]));
+    assert_eq!(value["repeats"], json!([[[0, 11], [10, 21], "then"]]));
+
+    let mut none = json!({});
+    add_repeats(&mut none, [(0.0, 10.0, "go")], 25.0);
+    assert_eq!(none["repeats"], json!([]));
+}
+
+#[test]
+fn analyzing_the_speech_hardly_weighs_on_a_transcription() {
+    let never_analyzed = (u64::MAX, 0);
+    assert_eq!(analysis_cost(never_analyzed, 3600.0), 36.0);
 }

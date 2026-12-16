@@ -663,6 +663,9 @@ struct WorkPipelines {
     /// Like `normal`, but in REPLACE: used by the compositing methods
     /// other than Normal (see `blend_shader_id`).
     blend: wgpu::RenderPipeline,
+    /// `normal` and `blend` with the chroma key compiled in (`CHROMA_KEY`).
+    normal_keyed: wgpu::RenderPipeline,
+    blend_keyed: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     /// The two passes of `Compositor::grown`.
@@ -672,6 +675,20 @@ struct WorkPipelines {
 }
 
 impl WorkPipelines {
+    /// The transform pipeline for a pass applying `filters`: `replace` picks
+    /// `blend` over `normal`.
+    fn transform(&self, replace: bool, filters: &[vv_core::FilterValue]) -> &wgpu::RenderPipeline {
+        let keyed = filters
+            .iter()
+            .any(|f| f.kind == vv_core::FilterKind::ChromaKey);
+        match (replace, keyed) {
+            (false, false) => &self.normal,
+            (true, false) => &self.blend,
+            (false, true) => &self.normal_keyed,
+            (true, true) => &self.blend_keyed,
+        }
+    }
+
     fn new(
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
@@ -694,7 +711,12 @@ impl WorkPipelines {
             immediate_size: 0,
         });
 
-        let transform_pipeline = |label, blend, format| {
+        let transform_pipeline = |label, blend, format, keyed: bool| {
+            let constants = [("CHROMA_KEY", f64::from(u8::from(keyed)))];
+            let compilation_options = wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -702,7 +724,7 @@ impl WorkPipelines {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     buffers: &[],
-                    compilation_options: Default::default(),
+                    compilation_options: compilation_options.clone(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -712,7 +734,7 @@ impl WorkPipelines {
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
-                    compilation_options: Default::default(),
+                    compilation_options,
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -729,11 +751,25 @@ impl WorkPipelines {
             "vv-render transform pipeline",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             format,
+            false,
         );
         let blend = transform_pipeline(
             "vv-render blend pipeline",
             Some(wgpu::BlendState::REPLACE),
             format,
+            false,
+        );
+        let normal_keyed = transform_pipeline(
+            "vv-render keyed transform pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            format,
+            true,
+        );
+        let blend_keyed = transform_pipeline(
+            "vv-render keyed blend pipeline",
+            Some(wgpu::BlendState::REPLACE),
+            format,
+            true,
         );
 
         let module = |label, source: &str| {
@@ -823,6 +859,8 @@ impl WorkPipelines {
             format,
             normal,
             blend,
+            normal_keyed,
+            blend_keyed,
             blur,
             shadow,
             grow_rows,
@@ -1736,11 +1774,7 @@ impl Compositor {
             backdrops.push(texture);
             view
         };
-        let pipeline = if blend == BlendMode::Normal && !is_adjustment {
-            &self.work.normal
-        } else {
-            &self.work.blend
-        };
+        let replace = blend != BlendMode::Normal || is_adjustment;
         let chain = FilterChain::new(filters, matches!(content, LayerContent::Solid(_)));
         // An adjustment has no shape of its own to cast.
         if let Some(shadow) = chain.shadow.filter(|_| !is_adjustment) {
@@ -1869,12 +1903,13 @@ impl Compositor {
                 &mut rec.encoder,
                 target_view,
                 wgpu::LoadOp::Load,
-                Some((&bind_group, pipeline)),
+                Some((&bind_group, self.work.transform(replace, trailing))),
             );
             rec.scratch.extend([backdrop, Some(blurred)]);
             return;
         }
         let filters = &chain.leading;
+        let pipeline = self.work.transform(replace, filters);
         let backdrop_start = rec.scratch.len();
         let bind_groups = match content {
             LayerContent::Video { frame, source_size } => vec![self.layer_bind_group(
@@ -2171,7 +2206,7 @@ impl Compositor {
                 &mut rec.encoder,
                 &current_view,
                 load,
-                Some((group, &self.work.normal)),
+                Some((group, self.work.transform(false, leading))),
             );
             load = wgpu::LoadOp::Load;
         }
@@ -2202,7 +2237,7 @@ impl Compositor {
                     &mut rec.encoder,
                     &target.create_view(&wgpu::TextureViewDescriptor::default()),
                     wgpu::LoadOp::Clear(TRANSPARENT),
-                    Some((&group, &self.work.normal)),
+                    Some((&group, self.work.transform(false, run))),
                 );
                 rec.scratch
                     .push(Some(std::mem::replace(&mut current, target)));

@@ -454,6 +454,48 @@ fn each_uncovered_stretch_gets_its_own_mark() {
     );
 }
 
+/// "yes" heard as "Yeah": the word's bounds miss its end, which sounds on
+/// from it with no quiet between. It is the word's, not a "[?]".
+#[test]
+fn a_short_uncovered_tail_sounding_on_from_a_word_is_part_of_it() {
+    let speech = analysis(&[(0.9, -20.0, 28), (0.0, -60.0, 60)]);
+    let marked = with_unheard_words(&[word(0.0, 0.45, "Yeah")], &speech);
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert_spans(
+        &[(marked[0].start, marked[0].end)],
+        &[(0.0, 28.0 * W)],
+        1e-9,
+    );
+}
+
+/// The same before a word: its missed start.
+#[test]
+fn a_short_uncovered_head_sounding_on_into_a_word_is_part_of_it() {
+    let speech = analysis(&[(0.0, -60.0, 3), (0.9, -20.0, 22), (0.0, -60.0, 60)]);
+    let marked = with_unheard_words(&[word(0.5, 0.8, "me")], &speech);
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert_spans(&[(marked[0].start, marked[0].end)], &[(3.0 * W, 0.8)], 1e-9);
+}
+
+/// A stumble after a quiet gap, or one too long to be part of a word, stays
+/// a "[?]" of its own.
+#[test]
+fn uncovered_speech_apart_from_a_word_or_long_stays_unheard() {
+    let after_a_gap = analysis(&[
+        (0.9, -20.0, 12),
+        (0.9, -60.0, 3),
+        (0.9, -20.0, 10),
+        (0.0, -60.0, 60),
+    ]);
+    let long = analysis(&[(0.9, -20.0, 31), (0.0, -60.0, 60)]);
+    for speech in [after_a_gap, long] {
+        let marked = with_unheard_words(&[word(0.0, 0.3, "uno")], &speech);
+        let texts: Vec<_> = marked.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, ["uno", "[?]"], "{marked:?}");
+        assert_eq!(marked[0].end, 0.3);
+    }
+}
+
 #[test]
 fn caching_an_analysis_bumps_the_speech_generation() {
     let before = speech_generation();
