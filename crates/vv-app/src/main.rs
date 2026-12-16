@@ -4850,11 +4850,11 @@ impl VenturiApp {
                 r.is_changing_divisor()
                     || (r.is_filling() && r.get_frame(*media, self.browse_playhead).is_none())
             });
-        if self
-            .render_ahead
-            .as_ref()
-            .is_some_and(|r| r.is_filling() || r.is_changing_divisor())
-            || (self.browsing.is_some() && browse_frame_missing)
+        if self.render_ahead.as_ref().is_some_and(|r| {
+            // In this order: a change applied meanwhile has already reset
+            // `caught_up`.
+            r.is_changing_divisor() || r.is_filling()
+        }) || (self.browsing.is_some() && browse_frame_missing)
         {
             ui.ctx().request_repaint();
         }
