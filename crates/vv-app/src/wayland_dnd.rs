@@ -48,6 +48,7 @@ struct SurfacePoint {
 #[derive(Default)]
 struct PointerState {
     generation: u64,
+    ui_press: u64,
     owner: Option<u32>,
     origin: Option<u32>,
     focus: Option<SurfacePoint>,
@@ -55,6 +56,7 @@ struct PointerState {
     cancelled: bool,
     binding: Option<(u64, u64)>,
     released: Option<Option<SurfacePoint>>,
+    destination: Option<SurfacePoint>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,10 +75,15 @@ impl PointerState {
         self.held = true;
         self.cancelled = false;
         self.released = None;
+        self.destination = None;
     }
 
     fn enter(&mut self, pointer: u32, position: SurfacePoint) {
         if self.owner == Some(pointer) {
+            if !self.held && self.released.is_none() && self.origin != Some(position.surface) {
+                // The first enter after the implicit grab is the release point.
+                self.destination.get_or_insert(position);
+            }
             self.focus = Some(position);
         }
     }
@@ -84,7 +91,8 @@ impl PointerState {
     fn leave(&mut self, pointer: u32, surface: u32) {
         if self.owner == Some(pointer) && self.focus.is_some_and(|p| p.surface == surface) {
             self.focus = None;
-            if self.released.is_some() {
+            if self.destination.is_some() {
+                self.destination = None;
                 self.released = Some(None);
             }
         }
@@ -95,17 +103,26 @@ impl PointerState {
             return None;
         }
         self.held = false;
+        self.destination = self.focus.filter(|p| Some(p.surface) != self.origin);
         Some(self.generation)
     }
 
     fn finish_release(&mut self, generation: u64) {
         if generation == self.generation && !self.held {
-            self.released = Some(self.focus.filter(|p| Some(p.surface) != self.origin));
+            self.released = Some(self.destination);
         }
     }
 
     fn bind(&mut self, token: u64, generation: u64) {
-        self.binding = Some((token, generation));
+        if self.generation == generation {
+            self.binding = Some((token, generation));
+        } else {
+            // Reject a missed press and resync only if no newer UI press is pending.
+            self.binding = Some((token, 0));
+            if self.ui_press == generation {
+                self.ui_press = self.generation;
+            }
+        }
     }
 
     fn cancel(&mut self) {
@@ -145,9 +162,16 @@ pub(crate) struct PointerBridge {
 }
 
 impl PointerBridge {
+    pub(crate) fn observe_press(&self) {
+        let mut state = self.state.lock().unwrap();
+        // Both queues see the press, in either order. Bind to the UI press
+        // before a later motion starts the drag, even if release already ran.
+        state.ui_press = state.ui_press.wrapping_add(1);
+    }
+
     pub(crate) fn begin_drag(&self) -> u64 {
         let token = self.token.fetch_add(1, Ordering::Relaxed);
-        let generation = self.state.lock().unwrap().generation;
+        let generation = self.state.lock().unwrap().ui_press;
         (self.bind)(token, generation);
         token
     }

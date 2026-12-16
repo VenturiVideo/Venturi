@@ -148,6 +148,21 @@ impl Plugin for NativeDrag {
 
     fn input_hook(&mut self, ctx: &Context, raw: &mut RawInput) {
         let zoom = ctx.zoom_factor();
+        #[cfg(target_os = "linux")]
+        if let Some(pointer) = &self.pointer {
+            for event in &raw.events {
+                if matches!(
+                    event,
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    }
+                ) {
+                    pointer.observe_press();
+                }
+            }
+        }
         if raw.events.iter().any(|event| {
             matches!(
                 event,

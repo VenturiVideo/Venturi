@@ -387,15 +387,117 @@ fn shutdown_does_not_wait_for_a_drag_source_to_close_its_pipe() {
 
 #[test]
 fn delayed_bind_does_not_adopt_a_new_gesture() {
-    let mut state = PointerState::default();
-    state.press(1, surface(10, egui::Pos2::ZERO));
-    let first = state.generation;
+    let (bridge, queued) = delayed_bridge();
+    bridge
+        .state
+        .lock()
+        .unwrap()
+        .press(1, surface(10, egui::Pos2::ZERO));
+    bridge.observe_press();
+    let token = bridge.begin_drag();
+    let mut state = bridge.state.lock().unwrap();
     state.cancel();
     state.press(1, surface(10, egui::Pos2::ZERO));
-    state.bind(7, first);
-    state.enter(1, surface(11, egui::pos2(5.0, 7.0)));
+    let (bound, generation) = queued.recv().unwrap();
+    state.bind(bound, generation);
     let second = state.release(1).unwrap();
-    assert_ne!(first, second);
+    state.enter(1, surface(11, egui::pos2(5.0, 7.0)));
     state.finish_release(second);
-    assert_eq!(state.drop_position(7), PointerDrop::Cancelled);
+    assert_eq!(state.drop_position(token), PointerDrop::Cancelled);
+}
+
+fn delayed_bridge() -> (PointerBridge, std::sync::mpsc::Receiver<(u64, u64)>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (
+        PointerBridge {
+            state: Default::default(),
+            bind: Arc::new(move |token, generation| tx.send((token, generation)).unwrap()),
+            token: Arc::new(AtomicU64::new(1)),
+        },
+        rx,
+    )
+}
+
+#[test]
+fn the_ui_can_begin_the_drag_before_the_pointer_queue_dispatches_the_press() {
+    let (bridge, queued) = delayed_bridge();
+    bridge.observe_press();
+    let token = bridge.begin_drag();
+    let mut state = bridge.state.lock().unwrap();
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    let (bound, generation) = queued.recv().unwrap();
+    state.bind(bound, generation);
+    let release = state.release(1).unwrap();
+    state.leave(1, 10);
+    let point = egui::pos2(5.0, 7.0);
+    state.enter(1, surface(11, point));
+    state.finish_release(release);
+    assert_eq!(state.drop_position(token), PointerDrop::Dropped(point));
+}
+
+#[test]
+fn motion_after_release_does_not_change_the_drop_point() {
+    let mut state = PointerState::default();
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    state.bind(1, state.generation);
+    let release = state.release(1).unwrap();
+    state.leave(1, 10);
+    let point = egui::pos2(5.0, 7.0);
+    state.enter(1, surface(11, point));
+    state.enter(1, surface(11, egui::pos2(15.0, 17.0)));
+    state.finish_release(release);
+    assert_eq!(state.drop_position(1), PointerDrop::Dropped(point));
+}
+
+#[test]
+fn a_missing_press_at_the_sync_barrier_cannot_bind_a_future_gesture() {
+    let (bridge, queued) = delayed_bridge();
+    bridge.observe_press();
+    let token = bridge.begin_drag();
+    let (bound, generation) = queued.recv().unwrap();
+    let mut state = bridge.state.lock().unwrap();
+    state.bind(bound, generation);
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    assert_eq!(state.drop_position(token), PointerDrop::Cancelled);
+}
+
+#[test]
+fn a_release_already_seen_by_the_worker_cannot_bind_the_next_press() {
+    let (bridge, queued) = delayed_bridge();
+    {
+        let mut state = bridge.state.lock().unwrap();
+        state.press(1, surface(10, egui::Pos2::ZERO));
+        state.release(1).unwrap();
+    }
+    bridge.observe_press();
+    let token = bridge.begin_drag();
+    let (bound, generation) = queued.recv().unwrap();
+    let mut state = bridge.state.lock().unwrap();
+    state.press(1, surface(10, egui::Pos2::ZERO));
+    state.bind(bound, generation);
+    assert_eq!(state.drop_position(token), PointerDrop::Cancelled);
+}
+
+#[test]
+fn a_missed_press_cancels_only_its_own_drag() {
+    let (bridge, queued) = delayed_bridge();
+    bridge.observe_press();
+    let missed = bridge.begin_drag();
+    let (bound, generation) = queued.recv().unwrap();
+    bridge.state.lock().unwrap().bind(bound, generation);
+    assert_eq!(bridge.drop_position(missed), PointerDrop::Cancelled);
+    bridge
+        .state
+        .lock()
+        .unwrap()
+        .press(7, surface(10, egui::Pos2::ZERO));
+    bridge.observe_press();
+    let token = bridge.begin_drag();
+    let (bound, generation) = queued.recv().unwrap();
+    bridge.state.lock().unwrap().bind(bound, generation);
+    release(&bridge.state, Some(20));
+    assert_eq!(
+        bridge.drop_position(token),
+        PointerDrop::Dropped(egui::pos2(80.0, 120.0))
+    );
 }
