@@ -2,11 +2,16 @@
 //! reach the compositor without a round trip through system memory (#124).
 //! The decoded image is copied on the GPU into two plane textures the
 //! compositor samples like uploaded ones.
+//!
+//! wgpu has no Vulkan backend on macOS: there `open` finds no device, and
+//! everything that needs one is unreachable.
+#![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
 use ash::vk;
 use ash::vk::Handle;
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "macos"))]
 use wgpu::hal::api::Vulkan;
 
 const VIDEO_EXTENSIONS: [&CStr; 8] = [
@@ -163,6 +168,7 @@ impl QueueLocks {
 /// Opens the adapter whose name contains `adapter_name` (else the default
 /// one) with Vulkan video decode. `None`, saying why on stderr, where it
 /// has none.
+#[cfg(not(target_os = "macos"))]
 pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
@@ -525,6 +531,7 @@ impl Scaler {
 }
 
 impl FrameImporter {
+    #[cfg(not(target_os = "macos"))]
     pub fn new(video: &VideoDevice) -> Self {
         // SAFETY: only reading handles.
         let hal_device = unsafe { video.device.as_hal::<Vulkan>() }.unwrap();
@@ -581,6 +588,7 @@ impl FrameImporter {
     ///
     /// # Safety
     /// As `import`.
+    #[cfg(not(target_os = "macos"))]
     pub unsafe fn import_now(
         &self,
         image: ExternalImage,
@@ -846,6 +854,7 @@ impl FrameImporter {
     /// `image` must be such an image of this device, shared by its queue
     /// families or owned by this one (no release is done), its state as
     /// given, and stay alive until the copy is done (its semaphore says when).
+    #[cfg(not(target_os = "macos"))]
     pub unsafe fn import(
         &self,
         mut image: ExternalImage,
@@ -982,6 +991,7 @@ impl Nv12Writer {
     /// `image` must be an 8-bit NV12 image of one memory plane of this
     /// device, `width` x `height` with even sizes, its state as given, and
     /// stay alive until the copy is done.
+    #[cfg(not(target_os = "macos"))]
     pub unsafe fn write(
         &self,
         nv12: &wgpu::Buffer,
@@ -1086,5 +1096,59 @@ impl Nv12Writer {
             hal_queue.add_signal_semaphore(semaphore, Some(*image.semaphore_value));
         }
         self.queue.submit(buffers);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn open(_adapter_name: Option<&str>) -> Option<VideoDevice> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+impl FrameImporter {
+    pub fn new(_video: &VideoDevice) -> Self {
+        unreachable!("no VideoDevice on macOS")
+    }
+
+    /// # Safety
+    /// Never called: there is no `FrameImporter` on macOS.
+    pub unsafe fn import_now(
+        &self,
+        _image: ExternalImage,
+        _size: (u32, u32),
+        _target: (u32, u32),
+        _matrix: vv_core::ColorMatrix,
+        _full_range: bool,
+        _keepalive: Box<dyn Send>,
+    ) -> Result<GpuYuvFrame, vk::Result> {
+        unreachable!("no FrameImporter on macOS")
+    }
+
+    /// # Safety
+    /// Never called: there is no `FrameImporter` on macOS.
+    pub unsafe fn import(
+        &self,
+        _image: ExternalImage,
+        _width: u32,
+        _height: u32,
+        _matrix: vv_core::ColorMatrix,
+        _full_range: bool,
+    ) -> GpuYuvFrame {
+        unreachable!("no FrameImporter on macOS")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Nv12Writer {
+    /// # Safety
+    /// Never called: there is no `FrameImporter` on macOS.
+    pub unsafe fn write(
+        &self,
+        _nv12: &wgpu::Buffer,
+        _image: ExternalImage,
+        _width: u32,
+        _height: u32,
+    ) {
+        unreachable!("no FrameImporter on macOS")
     }
 }
