@@ -433,6 +433,12 @@ fn zero_copy_setup(
     FrameImporter,
     Vec<vv_media::HwDevice>,
 )> {
+    // Another device's shared decoder would hand its images to this importer.
+    let mut hw: Vec<_> = hw
+        .iter()
+        .filter(|d| !matches!(d, vv_media::HwDevice::VulkanShared(_)))
+        .cloned()
+        .collect();
     let position = hw
         .iter()
         .position(|d| matches!(d, vv_media::HwDevice::Vulkan(_)))?;
@@ -446,7 +452,6 @@ fn zero_copy_setup(
         Arc::new(zero_copy.queue),
         precision,
     );
-    let mut hw = hw.to_vec();
     hw[position] = zero_copy.decoder;
     Some((compositor, zero_copy.importer, hw))
 }

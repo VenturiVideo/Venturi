@@ -1731,6 +1731,22 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     }
 }
 
+/// A shared decoder of another device already in the list is dropped: its
+/// frames are not this importer's to copy.
+#[test]
+fn zero_copy_setup_drops_another_devices_shared_decoder() {
+    let Some(other) = open_zero_copy(None) else {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    };
+    let foreign = other.decoder.clone();
+    let hw = [foreign.clone(), vv_media::HwDevice::Vulkan(None)];
+    let (_, _, hw) = zero_copy_setup(&hw, vv_core::ProcessingPrecision::Standard).unwrap();
+    assert_eq!(hw.len(), 1);
+    assert!(matches!(hw[0], vv_media::HwDevice::VulkanShared(_)));
+    assert_ne!(hw[0], foreign);
+}
+
 /// The whole export, its threads included, writes the same video with
 /// zero-copy decode as without. Skipped as the test above.
 #[test]
