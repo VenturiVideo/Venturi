@@ -2489,6 +2489,12 @@ fn the_auto_balance_needs_one_clip_under_the_playhead() {
     );
     assert!(!app.can_auto_balance(&[target(clip_a), target(clip_b)]));
     assert!(!app.can_auto_balance(&[]));
+
+    app.preview_paused_for_export = true;
+    assert!(
+        !app.can_auto_balance(&[target(clip_a)]),
+        "its render would replace the frozen viewer's frame"
+    );
 }
 
 /// Bug: "playback starts only if I select the clip".
