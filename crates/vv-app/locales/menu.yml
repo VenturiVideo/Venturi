@@ -132,6 +132,14 @@ menu.split:
   en: "Split"
   it: "Dividi"
 
+menu.split_all:
+  en: "Split all tracks"
+  it: "Dividi tutte le tracce"
+
+menu.split_all_hint:
+  en: "Cuts every clip under the playhead on the unlocked tracks, selected or not"
+  it: "Taglia al playhead tutte le clip sulle tracce non bloccate, selezionate o no"
+
 menu.split_hint:
   en: "Cuts the selected clips at the playhead, or all of them if nothing is selected"
   it: "Taglia al playhead le clip selezionate, o tutte se non c'è selezione"

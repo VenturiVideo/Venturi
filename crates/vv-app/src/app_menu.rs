@@ -89,6 +89,9 @@ impl VenturiApp {
             if pressed(Action::Split) {
                 self.split_at_playhead();
             }
+            if pressed(Action::SplitAll) {
+                self.split_all_at_playhead();
+            }
             if pressed(Action::SelectTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Select;
             }
@@ -97,6 +100,9 @@ impl VenturiApp {
             exit_compound |= pressed(Action::ExitCompound);
             if pressed(Action::SlipTool) {
                 self.timeline_state.tool = timeline_ui::TimelineTool::Slip;
+            }
+            if pressed(Action::RazorTool) {
+                self.timeline_state.tool = timeline_ui::TimelineTool::Razor;
             }
             if pressed(Action::ToggleDisabled) {
                 self.toggle_disabled_selected();
@@ -130,6 +136,34 @@ impl VenturiApp {
             }
             if pressed(Action::FastPlayback) {
                 self.handle_fast_playback_key();
+            }
+            // "k" held turns "j" / "l" into frame steps, repeating with the key.
+            let k_held = keymap.down(Action::ShuttlePause, i);
+            // The modifiers of a "k" bound with one (Shift+K) are held too:
+            // the step keys are matched by key alone then.
+            let step_pressed = |action| {
+                keymap
+                    .shortcuts(action)
+                    .iter()
+                    .any(|s| i.key_pressed(s.key))
+            };
+            if k_held {
+                if step_pressed(Action::ShuttleReverse) {
+                    self.step_frames(-1);
+                }
+                if step_pressed(Action::ShuttleForward) {
+                    self.step_frames(1);
+                }
+            } else {
+                if pressed(Action::ShuttleReverse) {
+                    self.handle_shuttle(false);
+                }
+                if pressed(Action::ShuttleForward) {
+                    self.handle_shuttle(true);
+                }
+            }
+            if pressed(Action::ShuttlePause) {
+                self.handle_pause_key();
             }
             if pressed(Action::SelectAll) && !transcript_text {
                 // Same rule as Del: the panel with the last click
@@ -473,6 +507,14 @@ impl VenturiApp {
                             .clicked()
                         {
                             self.split_at_playhead();
+                            ui.close();
+                        }
+                        if ui
+                            .button(keymap.menu_label(&t!("menu.split_all"), Action::SplitAll))
+                            .on_hover_text(t!("menu.split_all_hint"))
+                            .clicked()
+                        {
+                            self.split_all_at_playhead();
                             ui.close();
                         }
                     })

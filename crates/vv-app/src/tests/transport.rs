@@ -71,3 +71,18 @@ fn clearing_both_marks_restores_the_full_content_range() {
     assert_eq!(marks.mark_out, None);
     assert_eq!(marks.resolve(100), (0, 100));
 }
+
+#[test]
+fn the_pulse_quickens_with_the_speed_either_way() {
+    assert_eq!(pulse_hz(1.0), 1.0);
+    assert_eq!(pulse_hz(-1.0), 1.0);
+    assert!(pulse_hz(2.0) > pulse_hz(1.0));
+    assert!(pulse_hz(-8.0) > pulse_hz(4.0));
+    assert!(pulse_hz(32.0) > pulse_hz(16.0));
+}
+
+#[test]
+fn the_multiplier_label_hides_the_direction() {
+    assert_eq!(multiplier_label(-4.0), "4×");
+    assert_eq!(multiplier_label(16.0), "16×");
+}
