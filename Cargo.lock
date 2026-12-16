@@ -4919,7 +4919,7 @@ dependencies = [
 
 [[package]]
 name = "vv-app"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "arboard",
  "eframe",
@@ -4948,7 +4948,7 @@ dependencies = [
 
 [[package]]
 name = "vv-audio"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -4957,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "vv-core"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "ron",
@@ -4968,7 +4968,7 @@ dependencies = [
 
 [[package]]
 name = "vv-mcp"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -4987,7 +4987,7 @@ dependencies = [
 
 [[package]]
 name = "vv-media"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ffmpeg-next",
  "thiserror 2.0.20",
@@ -4996,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "vv-plugin"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "libc",
  "libloading",
@@ -5014,14 +5014,14 @@ dependencies = [
 
 [[package]]
 name = "vv-plugin-fixture"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "vst3",
 ]
 
 [[package]]
 name = "vv-render"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ash",
  "bytemuck",
@@ -5034,7 +5034,7 @@ dependencies = [
 
 [[package]]
 name = "vv-session"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "vv-transcribe"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "ash",
  "ndarray",
@@ -5064,7 +5064,7 @@ dependencies = [
 
 [[package]]
 name = "vv-vad"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "tract-onnx",
 ]
