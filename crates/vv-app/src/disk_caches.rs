@@ -53,6 +53,7 @@ impl DiskCaches {
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.sizes.clear();
         self.measured_at = None;
     }
 

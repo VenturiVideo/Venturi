@@ -2557,19 +2557,22 @@ impl VenturiApp {
             self.disk_caches.error = Some(disk_caches::adopt_error_text(name, dir, &e));
             return;
         }
-        match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
+        let previous = match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
             Some(dir) => self.settings.cache_dirs.insert(name.to_owned(), dir),
             None => self.settings.cache_dirs.remove(name),
         };
         // This cache alone: reapplying all could move another under its workers.
         vv_media::disk_cache::set_dir(name, self.settings.cache_dirs.get(name).cloned());
         self.disk_caches.error = None;
-        if vv_media::disk_cache::dir(name) == old {
-            return;
+        let moved = vv_media::disk_cache::dir(name) != old;
+        if moved {
+            self.disk_caches.invalidate();
+            self.after_disk_cache_change(&[name]);
         }
-        self.disk_caches.invalidate();
-        self.after_disk_cache_change(&[name]);
-        self.persist_settings();
+        // A rejected override may already be using the default at runtime.
+        if moved || previous.as_ref() != self.settings.cache_dirs.get(name) {
+            self.persist_settings();
+        }
     }
 
     fn clear_disk_caches(&mut self, ctx: &egui::Context, names: Vec<&'static str>) {
