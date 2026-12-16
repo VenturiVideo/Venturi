@@ -1908,18 +1908,25 @@ fn shown_sizes_within(
         let fit = (tw / sw as f64).min(th / sh as f64);
         // Adjustments above zoom into the composite: per track the largest
         // over the clip's span, nested ones multiply.
+        let shown = visible_span(&timeline.tracks[track_index], clip);
         let mut above: HashMap<usize, (f64, FrameIdx)> = HashMap::new();
         for (adj_track, adj) in &adjustments {
-            let covered = adj.timeline_end().min(clip.timeline_end())
-                - adj.timeline_start.max(clip.timeline_start);
+            let covered = adj.timeline_end().min(shown.end) - adj.timeline_start.max(shown.start);
             if *adj_track > track_index && covered > 0 {
                 let (zoom, frames) = above.entry(*adj_track).or_insert((f64::MIN_POSITIVE, 0));
-                *zoom = zoom.max(max_zoom(&adj.effects.transform));
+                let adj_zoom = max_zoom(&adj.effects.transform);
+                // Showing the clip through it too, it also needs it unzoomed.
+                let adj_zoom = if hides_below(adj) {
+                    adj_zoom
+                } else {
+                    adj_zoom.max(1.0)
+                };
+                *zoom = zoom.max(adj_zoom);
                 *frames += covered;
             }
         }
         // Where a track's adjustments leave the clip uncovered, it shows unzoomed.
-        let span = clip.timeline_end() - clip.timeline_start;
+        let span = shown.end - shown.start;
         let adjustment_zoom: f64 = above
             .values()
             .map(|&(zoom, frames)| if frames < span { zoom.max(1.0) } else { zoom })
@@ -1937,6 +1944,43 @@ fn shown_sizes_within(
         let entry = sizes.entry(media_id).or_insert(size);
         *entry = (entry.0.max(size.0), entry.1.max(size.1));
     }
+}
+
+/// The frames `clip` shows, those a crossing borrows from it included.
+fn visible_span(track: &vv_core::Track, clip: &vv_core::Clip) -> std::ops::Range<FrameIdx> {
+    let valid = |left: &vv_core::Clip, right: &vv_core::Clip| {
+        left.timeline_end() == right.timeline_start
+            && !left.is_adjustment()
+            && !right.is_adjustment()
+    };
+    let start = track
+        .crossing_into(clip.id)
+        .and_then(|c| {
+            let left = track.clip(c.left_clip)?;
+            valid(left, clip).then(|| c.window(left, clip).start)
+        })
+        .map_or(clip.timeline_start, |s| s.min(clip.timeline_start));
+    let end = track
+        .crossing_from(clip.id)
+        .and_then(|c| {
+            let right = track.clip(c.right_clip)?;
+            valid(clip, right).then(|| c.window(clip, right).end)
+        })
+        .map_or(clip.timeline_end(), |e| e.max(clip.timeline_end()));
+    start..end
+}
+
+/// Whether an adjustment leaves nothing of the stack below it showing.
+fn hides_below(adjustment: &vv_core::Clip) -> bool {
+    let effects = &adjustment.effects;
+    let opacity = effects.transform.track(vv_core::TransformParam::Opacity);
+    std::iter::once(opacity.default)
+        .chain(opacity.keyframes().iter().map(|(_, v, _)| *v))
+        .all(|o| o >= 100.0)
+        && effects.masks.is_empty()
+        && effects.blend_mode == vv_core::BlendMode::Normal
+        && effects.transition_in.is_none()
+        && effects.transition_out.is_none()
 }
 
 fn max_zoom(transform: &vv_core::TransformTracks) -> f64 {

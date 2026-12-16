@@ -3171,6 +3171,87 @@ fn a_title_under_a_zoomed_adjustment_is_rasterized_larger() {
         ..Transform::default()
     });
     assert_eq!(compositor.title_raster_size(stretched), (640, 360));
+    let squash = |output: OutputFrame, x: f32| {
+        output.through(&Transform {
+            zoom: [x, 0.125],
+            ..Transform::default()
+        })
+    };
+    let nested = squash(squash(squash(squash(output, 2.0), 1.0), 1.0), 1.0);
+    assert_eq!(compositor.title_raster_size(nested), (320, 180));
+}
+
+#[test]
+fn a_blur_below_folded_adjustments_charges_each_fold_once() {
+    let compositor = Compositor::new_headless();
+    let output = OutputFrame::exact(64, 64);
+    let blur = [vv_core::FilterValue {
+        radius: 4.0,
+        ..vv_core::FilterValue::new(vv_core::FilterKind::GaussianBlur)
+    }];
+    let zoom = Transform {
+        zoom: [1.2, 1.2],
+        ..Transform::default()
+    };
+    let layers = [
+        Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+        red_box([16.0, 16.0, 16.0, 16.0]),
+        adjustment(Transform::default(), 1.0, &blur),
+        adjustment(zoom, 1.0, &[]),
+        adjustment(zoom, 1.0, &[]),
+        adjustment(zoom, 1.0, &[]),
+    ];
+    let render = |limit| {
+        FOLD_LIMIT.set(limit);
+        FOLDS_DONE.set(0);
+        let frame = compositor.render_layers(&layers, output);
+        FOLD_LIMIT.set(MAX_FOLDS);
+        (frame, FOLDS_DONE.get())
+    };
+    let (unbounded, folds) = render(u32::MAX);
+    assert_eq!(folds, 3);
+    let (exact, _) = render(3);
+    assert!(exact == unbounded, "a budget of 3 folds all 3");
+}
+
+#[test]
+fn a_blurred_title_under_a_zoomed_adjustment_is_rasterized_larger_too() {
+    let compositor = Compositor::new_headless();
+    let title = vv_core::TitleParams {
+        content: vv_core::Keyframed::constant("II".into()),
+        color: RED,
+        size: 20.0,
+        ..Default::default()
+    };
+    let faint_blur = [vv_core::FilterValue {
+        radius: 0.5,
+        ..vv_core::FilterValue::new(vv_core::FilterKind::GaussianBlur)
+    }];
+    let zoom = Transform {
+        zoom: [3.0, 3.0],
+        ..Transform::default()
+    };
+    let render = |filters| {
+        compositor.render_layers(
+            &[
+                Layer {
+                    filters,
+                    ..Layer::new(LayerContent::Text(&title), Transform::default())
+                },
+                adjustment(zoom, 1.0, &[]),
+            ],
+            OutputFrame::exact(160, 90),
+        )
+    };
+    let (sharp, blurred) = (render(&[]), render(&faint_blur));
+    let error = sharp
+        .iter()
+        .zip(&blurred)
+        .map(|(a, b)| u32::from(a.abs_diff(*b)))
+        .sum::<u32>() as f64
+        / sharp.len() as f64;
+    // 0.77 from a raster at the output size.
+    assert!(error < 0.4, "mean difference {error}");
 }
 
 #[test]

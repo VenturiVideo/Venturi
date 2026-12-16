@@ -481,11 +481,14 @@ impl View {
         let aspect = output.width as f32 / output.height.max(1) as f32;
         let [a, b] = self.linear;
         // In pixels, where uv is stretched by the aspect ratio.
-        let m = [a[0], a[1] * aspect, b[0] / aspect, b[1]];
-        let squares: f32 = m.iter().map(|v| v * v).sum();
-        let det = m[0] * m[3] - m[1] * m[2];
-        let smallest = (squares - (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0;
-        1.0 / smallest.max(0.0).sqrt().max(1e-6)
+        let m = [a[0], a[1] * aspect, b[0] / aspect, b[1]].map(f64::from);
+        let squares: f64 = m.iter().map(|v| v * v).sum();
+        let det = (m[0] * m[3] - m[1] * m[2]).abs();
+        // The smallest singular value from the largest: subtracting the two
+        // terms cancels out when they differ by orders of magnitude.
+        let largest =
+            ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+        (largest / det.max(1e-12)) as f32
     }
 
     fn uniform(&self) -> [[f32; 4]; 2] {
@@ -1881,14 +1884,18 @@ impl Compositor {
                 folds(l) && l.opacity >= 1.0 && l.masks.is_empty() && l.blend == BlendMode::Normal
             })
             .unwrap_or(0);
-        let fold = budget.take(layers[hidden..].iter().filter(|l| folds(l)).count() as u32);
+        let blurring = layers
+            .iter()
+            .rposition(|l| matches!(l.content, LayerContent::Adjustment) && blurs(l));
+        // Flattened below a blur, reserved by the composition of the rest.
+        let fold = (output.view != View::default() && blurring.is_some())
+            || budget.take(layers[hidden..].iter().filter(|l| folds(l)).count() as u32);
         // A blurring adjustment reads the whole frame of its stack, and so
         // does one drawn over it unfolded: below a folded one, it is
         // composed in that frame and drawn through it.
         if output.view != View::default()
-            && let Some(last) = layers.iter().rposition(|l| {
-                matches!(l.content, LayerContent::Adjustment) && blurs(l) || !fold && folds(l)
-            })
+            && let Some(last) =
+                blurring.or_else(|| (!fold).then(|| layers.iter().rposition(folds)).flatten())
         {
             let flat = self.compose(&layers[..=last], output.unviewed(), clear);
             let flattened = Layer::new(
@@ -2391,6 +2398,7 @@ impl Compositor {
                 texture,
                 source_size,
             } => ((texture.width(), texture.height()), *source_size),
+            LayerContent::Text(_) => (self.title_raster_size(output), output.timeline_size),
             _ => ((output.width, output.height), output.timeline_size),
         };
         let mut space = WorkSpace::of_source(texture_size, transform, output);
@@ -2471,11 +2479,7 @@ impl Compositor {
                 &[],
             )],
             LayerContent::Text(title) => {
-                let render = crate::text::render_title(
-                    title,
-                    output.timeline_size,
-                    (output.width, output.height),
-                );
+                let render = crate::text::render_title(title, output.timeline_size, texture_size);
                 render
                     .layers
                     .iter()
