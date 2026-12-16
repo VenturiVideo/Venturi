@@ -834,6 +834,111 @@ fn a_kept_word_placed_wholly_in_silence_does_not_split_the_pause() {
     assert_eq!(plan.cuts, [(29, 71)]);
 }
 
+/// Whether `track_words` still lists `word` after `plan` on a clip spanning
+/// `0..length` at `FPS`: one piece between cuts plays its middle or
+/// `MIN_PLAYED_SECS` of it.
+fn listed(plan: &CutPlan, word: &TimelineWord, length: FrameIdx) -> bool {
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for &(start, end) in &plan.cuts {
+        pieces.push((at, start));
+        at = end;
+    }
+    pieces.push((at, length));
+    pieces.iter().any(|&(start, end)| {
+        let (start, end) = (start as f64, end as f64);
+        let played = end.min(word.end) - start.max(word.start);
+        (start..end).contains(&middle(word)) || played + 1e-9 >= MIN_PLAYED_SECS * FPS
+    })
+}
+
+/// No piece left between two cuts is shorter than `MIN_PAUSE_CUT_SECS`.
+fn assert_no_sliver(plan: &CutPlan) {
+    for pair in plan.cuts.windows(2) {
+        assert!(
+            (pair[1].0 - pair[0].1) as f64 >= MIN_PAUSE_CUT_SECS * FPS,
+            "sliver between {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// Parakeet put a short kept word in the quiet just before the sound it
+/// belongs to. The default trim would cut its middle and `transcribe` would
+/// stop listing it: the quiet kept moves to that side instead, the pause
+/// staying within `max_pause`.
+#[test]
+fn a_kept_word_in_the_quiet_before_its_sound_stays_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    // Quiet runs 24.8..75.2: 2.2 frames kept after "uno", 5.2 before "due".
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// The same word placed in the quiet right after the sound before it.
+#[test]
+fn a_kept_word_in_the_quiet_after_its_sound_stays_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(27.0, 32.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(30, 73)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// Showing the word would leave more than `max_pause` of quiet: the pause is
+/// trimmed as usual and the word is given up.
+#[test]
+fn a_kept_word_too_far_into_the_quiet_does_not_grow_the_pause() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(60.0, 64.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A dropped item before the quiet: it stays removed while the kept word
+/// before the next sound stays listed, and no sliver is left.
+#[test]
+fn a_kept_word_after_a_dropped_item_stays_listed_and_the_item_removed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(30.0, 45.0, "brutto"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.2, 1.8, -20.0, 0.9),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[[30, 45]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"]);
+    assert!(plan.not_removed.is_empty());
+    assert!(listed(&plan, &items[2], 100), "{:?}", plan.cuts);
+    assert_no_sliver(&plan);
+}
+
 /// A clip's levels stop at the stream's last whole window, a fraction of a
 /// frame before the clip's end: the pause running on into the next clip is
 /// still one pause.
@@ -862,4 +967,269 @@ fn a_pause_across_a_clip_edge_is_one_pause() {
     ];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A short kept word right after the sound before a dropped item: the quiet
+/// given back to list it must come off the removal's own cut too.
+#[test]
+fn quiet_given_back_from_a_removal_stays_given_back() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(28.0, 29.0, "e"),
+        item(30.0, 45.0, "brutto"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.152, 1.8, -20.0, 0.9),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[[30, 45]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"]);
+    assert!(listed(&plan, &items[1], 100), "{:?}", plan.cuts);
+}
+
+/// Two short kept words in one pause, one at each end, with room to list
+/// only one: the one the default trim lists is not traded for the other.
+#[test]
+fn listing_one_word_never_hides_a_listed_one() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(27.0, 30.0, "a"),
+        item(68.0, 72.0, "b"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert!(listed(&plan, &items[1], 100), "{:?}", plan.cuts);
+}
+
+/// Two hidden words in one pause, one too far into the quiet to list: the
+/// other is still listed.
+#[test]
+fn a_word_out_of_reach_does_not_stop_listing_another() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(60.0, 64.0, "far"),
+        item(68.0, 72.0, "near"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[2], 100));
+}
+
+/// The cut moved to list a kept word fails the final check against the next
+/// kept core: the dropped item's own removal still takes it out.
+#[test]
+fn a_rejected_listing_move_still_removes_the_dropped_item() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(31.0, 33.0, "e"),
+        item(40.0, 55.0, "brutto"),
+        item(70.3, 100.0, "due"),
+    ];
+    let levels_db = levels(125, 32..91, -60.0);
+    let clips = [ClipAudio {
+        span: (0, 100),
+        media_at_start: 0.0,
+        frames_per_media_sec: FPS,
+        levels_db: &levels_db,
+        speech_probs: &[],
+    }];
+    let plan = plan_word_cuts(&items, &[[40, 55]], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.dropped, ["brutto"], "{:?}", plan.cuts);
+    assert!(plan.not_removed.is_empty());
+}
+
+/// The first clip's stream ends a little before the clip does: the frames
+/// past its audio play nothing, and the pause running into the next clip is
+/// still trimmed as one.
+#[test]
+fn a_pause_past_the_end_of_a_streams_audio_is_one_pause() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (mut first_levels, mut first_probs) = audio(2.0, &[(0.0, 1.0, -20.0, 0.9)]);
+    // 0.18 s of the clip has no audio.
+    first_levels.truncate(57);
+    first_probs.truncate(57);
+    let (second_levels, second_probs) = audio(2.0, &[(1.0, 2.0, -20.0, 0.9)]);
+    let clips = [
+        ClipAudio {
+            span: (0, 50),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &first_levels,
+            speech_probs: &first_probs,
+        },
+        ClipAudio {
+            span: (50, 100),
+            media_at_start: 0.0,
+            frames_per_media_sec: FPS,
+            levels_db: &second_levels,
+            speech_probs: &second_probs,
+        },
+    ];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// A click alone in a pause, under no item and not speech to the VAD, does
+/// not split the pause into two that each keep quiet beside it.
+#[test]
+fn a_click_alone_in_a_pause_does_not_split_it() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    // A key press is as loud as speech.
+    for level in [-30.0, -19.0] {
+        let (levels_db, speech_probs) = audio(
+            4.0,
+            &[
+                (0.0, 1.0, -20.0, 0.9),
+                (1.984, 2.048, level, 0.02),
+                (3.0, 4.0, -20.0, 0.9),
+            ],
+        );
+        let clips = [whole_clip(100, &levels_db, &speech_probs)];
+        let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+        assert_eq!(plan.cuts, [(29, 71)], "at {level} dB");
+    }
+}
+
+/// The same sound is kept when an item lies on it, when the VAD hears
+/// speech in it, or when it is close to a word's sound (a tail after a stop
+/// closure).
+#[test]
+fn a_sound_in_a_pause_that_may_be_speech_is_kept() {
+    let item_on_it = [
+        item(0.0, 25.0, "uno"),
+        item(49.0, 52.0, "[?]"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -20.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&item_on_it, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 49.6, 51.2, "the sound under an item");
+
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.984, 2.048, -20.0, 0.6),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 49.6, 51.2, "the sound the VAD hears");
+
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.088, 1.216, -30.0, 0.02),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.2, 30.4, "the tail after a stop closure");
+}
+
+/// Two listing moves, each fine alone, must not together hide a word both
+/// default cuts list ("due"); the first move still lists "e". "o" is
+/// hidden by its default cut already.
+#[test]
+fn two_listing_moves_never_hide_a_listed_word_together() {
+    let items = [
+        item(0.0, 10.0, "uno"),
+        item(15.5, 16.5, "e"),
+        item(31.0, 41.0, "due"),
+        item(62.5, 63.5, "o"),
+        item(70.4, 100.0, "tre"),
+    ];
+    let mut levels_db = levels(125, 13..48, -60.0);
+    for level in &mut levels_db[50..88] {
+        *level = -60.0;
+    }
+    let clips = [ClipAudio {
+        span: (0, 100),
+        media_at_start: 0.0,
+        frames_per_media_sec: FPS,
+        levels_db: &levels_db,
+        speech_probs: &[],
+    }];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    for word in [&items[0], &items[1], &items[2], &items[4]] {
+        assert!(
+            listed(&plan, word, 100),
+            "{} hidden: {:?}",
+            word.text,
+            plan.cuts
+        );
+    }
+}
+
+/// A long pause full of clicks: every click goes with the pause.
+#[test]
+fn many_clicks_in_a_long_pause_all_go_with_it() {
+    let items = [item(0.0, 25.0, "uno"), item(1475.0, 1500.0, "due")];
+    let mut regions = vec![(0.0, 1.0, -20.0, 0.9)];
+    // A click every 0.32 s, each with 0.256 s of quiet around it.
+    let mut at = 1.28;
+    while at < 58.5 {
+        regions.push((at, at + 0.064, -20.0, 0.02));
+        at += 0.32;
+    }
+    regions.push((59.0, 60.0, -20.0, 0.9));
+    let (levels_db, speech_probs) = audio(60.0, &regions);
+    let clips = [whole_clip(1500, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 1500, &clips);
+    assert_eq!(plan.cuts, [(29, 1471)]);
+}
+
+/// A short word in the quiet after a word stays listed with exactly
+/// `MIN_PLAYED_SECS` of it played, the most the budget allows.
+#[test]
+fn a_kept_word_listed_by_exactly_its_minimum_played() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(29.5, 34.5, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(32, 75)]);
+    assert!(listed(&plan, &items[1], 100));
+}
+
+/// Two short words in the quiet, each listable within the pause budget but
+/// not both: the cheaper one is listed rather than neither.
+#[test]
+fn of_two_hidden_words_too_costly_together_the_cheaper_is_listed() {
+    let items = [
+        item(0.0, 25.0, "uno"),
+        item(29.0, 33.0, "a"),
+        item(68.0, 72.0, "e"),
+        item(75.0, 100.0, "due"),
+    ];
+    let (levels_db, speech_probs) = audio(4.0, &[(0.0, 1.0, -20.0, 0.9), (3.0, 4.0, -20.0, 0.9)]);
+    let clips = [whole_clip(100, &levels_db, &speech_probs)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(27, 70)]);
+    assert!(listed(&plan, &items[2], 100));
 }

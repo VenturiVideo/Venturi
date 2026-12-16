@@ -5051,8 +5051,10 @@ dependencies = [
 name = "vv-transcribe"
 version = "0.8.6"
 dependencies = [
+ "ash",
  "ndarray",
  "ort",
+ "prost",
  "serde",
  "serde_json",
  "sha2",

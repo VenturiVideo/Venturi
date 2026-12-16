@@ -5,7 +5,7 @@
 
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use ort::session::Session;
 use ort::value::{OwnedTensorArrayData, Tensor};
@@ -14,13 +14,11 @@ use crate::SAMPLE_RATE;
 use crate::chunks;
 use crate::ctc::FrameWord;
 
-/// Where the sessions run. `Gpu` is WebGPU or CUDA, whichever feature
-/// the crate was built with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Device {
-    Cpu,
-    Gpu,
-}
+pub use crate::Device;
+
+/// Video memory the model takes on the GPU, weights and activations:
+/// measured, with some room.
+pub const GPU_BYTES: u64 = 3_000_000_000;
 
 /// The encoder subsamples the feature frames by this factor, and one
 /// feature frame covers `HOP` samples: an output frame is
@@ -66,23 +64,11 @@ impl Model {
                 dir.join("vocab.txt").display()
             ));
         };
-        let env = environment()?;
         let gpu = device == Device::Gpu;
         let open = |file: &str, on_gpu: bool| -> Result<Session, String> {
             let path = dir.join(file);
-            let mut builder =
-                Session::builder(env).map_err(|e| format!("{}: {e}", path.display()))?;
-            if on_gpu {
-                #[cfg(feature = "parakeet-webgpu")]
-                let ep = ort::ep::WebGPU::default().build().error_on_failure();
-                #[cfg(feature = "parakeet-cuda")]
-                let ep = ort::ep::CUDA::default().build().error_on_failure();
-                builder = builder
-                    .with_execution_providers([ep])
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            }
-            builder
-                .commit_from_file(&path)
+            crate::runtime::builder(on_gpu)
+                .and_then(|mut b| b.commit_from_file(&path).map_err(|e| e.to_string()))
                 .map_err(|e| format!("{}: {e}", path.display()))
         };
         Ok(Self {
@@ -102,16 +88,6 @@ impl Model {
             blank,
         })
     }
-}
-
-/// ort allows only one environment per process, so it is built once, with
-/// no execution providers: each session registers its own.
-static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-
-fn environment() -> Result<&'static ort::environment::Environment, String> {
-    ENV.get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 fn vocab(dir: &Path) -> Result<Vec<String>, String> {
@@ -143,7 +119,7 @@ fn parse_vocab(text: &str) -> Result<Vec<String>, String> {
 
 /// Audio of this many seconds around a piece that the preprocessor and
 /// encoder see besides the piece itself, so a word at the edge is not
-/// cut. Words starting in the padding belong to the neighbouring piece.
+/// cut. See `is_of_piece` for the words placed in it.
 const PAD: f64 = 0.2;
 
 /// Tunables of `transcribe`.
@@ -208,7 +184,7 @@ pub fn transcribe(
         let mut piece_words = piece(model, &samples[from..to])?;
         piece_words.retain(|word| {
             let start = from + word.start * SUBSAMPLE * HOP;
-            start >= piece_from && start < piece_to
+            is_of_piece(start, &word.text, piece_from..piece_to, words.last())
         });
         join_punctuation(&mut piece_words);
         for word in piece_words {
@@ -224,6 +200,28 @@ pub fn transcribe(
         }
     }
     Ok(words)
+}
+
+/// Whether a word placed at the `start` sample is `piece`'s own. After a
+/// pause the decoder places the first word early, often in the leading
+/// padding: the piece before never heard it, unless it is its `last` word
+/// again.
+fn is_of_piece(
+    start: usize,
+    text: &str,
+    piece: std::ops::Range<usize>,
+    last: Option<&crate::Word>,
+) -> bool {
+    let heard_before = last.is_some_and(|last| {
+        (last.end * SAMPLE_RATE as f64).round() as usize > start && bare(&last.text) == bare(text)
+    });
+    start < piece.end && (start >= piece.start || !heard_before)
+}
+
+/// The two pieces may punctuate and capitalize the same word differently.
+fn bare(text: &str) -> String {
+    text.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
 }
 
 /// A word with no alphanumeric character (like `.........`) is
