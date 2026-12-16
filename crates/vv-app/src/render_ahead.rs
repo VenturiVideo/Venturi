@@ -215,6 +215,8 @@ struct SharedState {
     behind_secs: AtomicU64,
     /// See `RenderAhead::set_viewer_scale`: bits of an `f64`.
     viewer_scale: AtomicU64,
+    /// `SetPreviewDivisor` commands sent and not yet applied.
+    divisor_changes_pending: AtomicUsize,
     zero_copy: Option<ZeroCopy>,
 }
 
@@ -281,6 +283,7 @@ impl RenderAhead {
             lookahead_secs: AtomicU64::new(lookahead_secs.max(0.0).to_bits()),
             behind_secs: AtomicU64::new(behind_secs.max(0.0).to_bits()),
             viewer_scale: AtomicU64::new(1f64.to_bits()),
+            divisor_changes_pending: AtomicUsize::new(0),
             zero_copy,
         });
         let (tx, rx) = mpsc::channel();
@@ -414,7 +417,20 @@ impl RenderAhead {
     /// `divisor` (Playback > Preview resolution).
     pub fn set_preview_divisor(&self, divisor: u32) {
         self.shared.caught_up.store(false, Ordering::Relaxed);
-        let _ = self.tx.send(Command::SetPreviewDivisor(divisor));
+        self.shared
+            .divisor_changes_pending
+            .fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(Command::SetPreviewDivisor(divisor)).is_err() {
+            self.shared
+                .divisor_changes_pending
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Until the worker applies it, the frames cached are still at the old
+    /// size.
+    pub fn is_changing_divisor(&self) -> bool {
+        self.shared.divisor_changes_pending.load(Ordering::Acquire) > 0
     }
 
     /// Screen pixels per timeline pixel in the viewer: above 1 the media
@@ -693,6 +709,12 @@ fn worker_loop(
                         open_behind.clear();
                         open_keys.clear();
                     }
+                    // A cycle that ended meanwhile may have reported the old
+                    // window as complete.
+                    shared.caught_up.store(false, Ordering::Relaxed);
+                    shared
+                        .divisor_changes_pending
+                        .fetch_sub(1, Ordering::AcqRel);
                 }
                 Command::ReopenDecoders => {
                     open.clear();

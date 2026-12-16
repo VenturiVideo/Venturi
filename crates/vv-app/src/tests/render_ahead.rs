@@ -848,6 +848,10 @@ fn a_paused_render_ahead_decodes_nothing_until_resumed() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(render_ahead.cached_ranges_for(media).is_empty());
     assert!(!render_ahead.is_filling());
+    assert!(
+        !render_ahead.is_changing_divisor(),
+        "applied while paused too"
+    );
 
     render_ahead.set_paused(false);
     let start = std::time::Instant::now();
