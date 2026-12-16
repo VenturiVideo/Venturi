@@ -33,7 +33,7 @@ pub(crate) fn clip_file(dir: &Path, name: &str) -> PathBuf {
 }
 
 pub(crate) fn handled(session: &mut Session, call: ToolCall) -> ToolResult {
-    match dispatch(session, call) {
+    match dispatch(session, call, Progress::default()) {
         Dispatch::Handled(result) => result,
         Dispatch::Deferred(_) => panic!("expected an immediate result"),
     }
@@ -49,7 +49,7 @@ pub(crate) fn error(session: &mut Session, call: ToolCall) -> String {
 
 /// Runs a deferred call to completion, as a host does.
 pub(crate) fn run_deferred(session: &mut Session, call: ToolCall) -> ToolResult {
-    let Dispatch::Deferred(pending) = dispatch(session, call) else {
+    let Dispatch::Deferred(pending) = dispatch(session, call, Progress::default()) else {
         panic!("expected a deferred call");
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -59,7 +59,7 @@ pub(crate) fn run_deferred(session: &mut Session, call: ToolCall) -> ToolResult 
                 return result;
             }
         }
-        if let Some(result) = pending.poll() {
+        if let Some(result) = pending.poll(session, true) {
             return result;
         }
         assert!(std::time::Instant::now() < deadline, "never resolved");

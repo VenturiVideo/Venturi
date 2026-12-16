@@ -828,6 +828,35 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
     }
 }
 
+#[test]
+fn a_paused_render_ahead_decodes_nothing_until_resumed() {
+    let (_dir, path) = make_test_clip("vv-app-render-ahead-test", "paused.mp4", 2);
+    let (project, media, timeline_id) = single_media_project(path);
+    let render_ahead = RenderAhead::spawn(
+        project,
+        timeline_id,
+        100_000_000,
+        None,
+        DEFAULT_LOOKAHEAD_SECS,
+        DEFAULT_BEHIND_SECS,
+    );
+    render_ahead.set_paused(true);
+    // Whatever the worker decoded before it saw the pause goes with the
+    // caches the new size empties.
+    render_ahead.set_preview_divisor(2);
+    render_ahead.set_target(10);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(render_ahead.cached_ranges_for(media).is_empty());
+    assert!(!render_ahead.is_filling());
+
+    render_ahead.set_paused(false);
+    let start = std::time::Instant::now();
+    while render_ahead.cached_ranges_for(media).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "never resumed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// End-to-end reproduction of the bug reported by the user: during a
 /// crossing transition, `held_timeline_frame` (`frame_provider.rs`)
 /// asks, for the "lent" side, for a stretch of source frames that
@@ -3141,6 +3170,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3220,6 +3250,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3322,6 +3353,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3513,6 +3545,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         jumps: 0,
         window: &window,
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3572,6 +3605,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         jumps: 0,
         window: std::slice::from_ref(&segment),
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -4219,6 +4253,7 @@ fn fill_paced(
         0.0,
         target,
         pacing,
+        None,
     )
 }
 
@@ -4561,6 +4596,7 @@ fn paused_context<'a>(
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: true,
         pacing,
         decide_by: None,
@@ -4793,6 +4829,113 @@ fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
 }
 
 #[test]
+fn an_adjustment_zoom_above_a_clip_raises_its_size() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut adjustment = Clip::from_source_range(
+        ClipId(2),
+        vv_core::ClipSource::Adjustment,
+        0,
+        100,
+        0,
+        Rational::one(),
+    );
+    adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+    timeline.tracks.push(video_track(vec![adjustment]));
+    let timeline = project.timelines.insert(timeline);
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (3840, 2160));
+}
+
+#[test]
+fn an_adjustment_zoom_out_lowers_the_size_only_if_it_covers_the_whole_clip() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |frames| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(2),
+            vv_core::ClipSource::Adjustment,
+            0,
+            frames,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |adjustment| {
+        let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+        timeline.tracks.push(video_track(vec![adjustment]));
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    assert_eq!(size_under(zoomed_out(100)), (960, 540));
+    assert_eq!(size_under(zoomed_out(50)), (1920, 1080));
+}
+
+#[test]
+fn an_adjustment_zoom_out_keeps_the_size_where_the_clip_still_shows_through() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let next = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |opacity| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(9),
+            vv_core::ClipSource::Adjustment,
+            0,
+            100,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            opacity,
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |track: Track, adjustment| {
+        let mut timeline = timeline_at((1920, 1080), Vec::new());
+        timeline.tracks = vec![track, video_track(vec![adjustment])];
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    let alone = || video_track(vec![media_clip(1, media, 0, 100)]);
+    assert_eq!(size_under(alone(), zoomed_out(100.0)), (960, 540));
+    assert_eq!(
+        size_under(alone(), zoomed_out(50.0)),
+        (1920, 1080),
+        "half transparent"
+    );
+    let mut crossing = video_track(vec![
+        media_clip(1, media, 0, 100),
+        media_clip(2, next, 100, 100),
+    ]);
+    crossing.crossings.push(vv_core::CrossTransition {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        transition: vv_core::Transition {
+            kind: vv_core::TransitionKind::CrossDissolve,
+            duration: 16,
+            direction: vv_core::PushDirection::Right,
+            ease: vv_core::Ease::None,
+            curve: 0.0,
+        },
+    });
+    assert_eq!(
+        size_under(crossing, zoomed_out(100.0)),
+        (1920, 1080),
+        "shown past its end by the dissolve, where the adjustment stops"
+    );
+}
+
+#[test]
 fn decode_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
@@ -4912,15 +5055,42 @@ fn bench_playback() {
     let frame_bytes = vv_media::yuv420_frame_bytes(meta.width, meta.height) as f64;
     let affordable_secs = budget as f64 * 0.85 / (frame_bytes * fps);
     let scale = (affordable_secs / (DEFAULT_LOOKAHEAD_SECS + DEFAULT_BEHIND_SECS)).min(1.0);
-    let mut render_ahead = RenderAhead::spawn(
+    // As the app: the compositor on the device the Vulkan decoder shares.
+    let zero_copy =
+        std::env::var_os("VV_BENCH_ZERO_COPY").and_then(|_| crate::export::open_zero_copy(None));
+    let compositor = match &zero_copy {
+        Some(z) => vv_render::Compositor::new(
+            &z.adapter,
+            Arc::new(z.device.clone()),
+            Arc::new(z.queue.clone()),
+            Default::default(),
+        ),
+        None => vv_render::Compositor::new_headless(),
+    };
+    let zero_copy = zero_copy.map(|z| ZeroCopy {
+        at_full_size: z.adapter.get_info().device_type
+            != vv_render::wgpu::DeviceType::IntegratedGpu,
+        importer: Arc::new(z.importer),
+        decoder: z.decoder,
+        enabled: Arc::new(true.into()),
+    });
+    let mode = format!(
+        "{mode}{}",
+        if zero_copy.is_some() {
+            " zero-copy"
+        } else {
+            ""
+        }
+    );
+    let mut render_ahead = RenderAhead::spawn_zero_copy(
         project.clone(),
         timeline_id,
         budget,
         None,
         DEFAULT_LOOKAHEAD_SECS * scale,
         DEFAULT_BEHIND_SECS * scale,
+        zero_copy,
     );
-    let compositor = vv_render::Compositor::new_headless();
     let clip = timeline.tracks[0].clips[0].clone();
     let divisor: u32 = std::env::var("VV_BENCH_DIVISOR")
         .ok()
@@ -4996,5 +5166,61 @@ fn bench_playback() {
         ui[ui.len() / 2],
         ui[ui.len() * 95 / 100],
         ui[ui.len() - 1],
+    );
+}
+
+/// GPU cost of uploading one 4K NV12/I420 frame as the viewer does (three
+/// plane textures), alone.
+#[test]
+#[ignore = "manual measurement"]
+fn bench_upload_4k() {
+    let compositor = vv_render::Compositor::new_headless();
+    let device = compositor.device();
+    let queue = compositor.queue();
+    let (w, h) = (3840u32, 2160u32);
+    let planes = [(w, h), (w / 2, h / 2), (w / 2, h / 2)].map(|(w, h)| {
+        let t = device.create_texture(&eframe::wgpu::TextureDescriptor {
+            label: None,
+            size: eframe::wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format: eframe::wgpu::TextureFormat::R8Unorm,
+            usage: eframe::wgpu::TextureUsages::COPY_DST
+                | eframe::wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        (t, vec![7u8; (w * h) as usize])
+    });
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let t = std::time::Instant::now();
+        for (texture, bytes) in &planes {
+            let size = texture.size();
+            queue.write_texture(
+                texture.as_image_copy(),
+                bytes,
+                eframe::wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width),
+                    rows_per_image: Some(size.height),
+                },
+                size,
+            );
+        }
+        queue.submit([]);
+        device
+            .poll(eframe::wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "RESULT upload 4K I420: p50 {:.1} ms p95 {:.1} ms",
+        times[30], times[57]
     );
 }
