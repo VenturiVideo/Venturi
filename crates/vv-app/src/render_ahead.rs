@@ -1828,13 +1828,13 @@ fn decode_path(
 
 /// The size each media decodes at: its `shown_sizes` entry, divided by the
 /// preview resolution.
-struct DecodeSizes {
-    divisor: u32,
-    shown: HashMap<MediaId, (u32, u32)>,
+pub struct DecodeSizes {
+    pub divisor: u32,
+    pub shown: HashMap<MediaId, (u32, u32)>,
 }
 
 impl DecodeSizes {
-    fn max_size(&self, media_id: MediaId, item: &vv_core::MediaItem) -> Option<(u32, u32)> {
+    pub fn max_size(&self, media_id: MediaId, item: &vv_core::MediaItem) -> Option<(u32, u32)> {
         let native = (item.meta.width, item.meta.height);
         let (w, h) = self.shown.get(&media_id).copied().unwrap_or(native);
         // Capped after dividing: a zoom asks for more than the native size.

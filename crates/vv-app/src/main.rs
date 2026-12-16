@@ -826,6 +826,19 @@ impl VenturiApp {
         self.settings.preview_resolution.divisor(self.viewer_scale)
     }
 
+    /// Screen pixels per timeline pixel of the visible viewer.
+    fn set_viewer_scale(&mut self, scale: f64, ctx: &egui::Context) {
+        if scale == self.viewer_scale {
+            return;
+        }
+        let divisor = self.preview_divisor();
+        self.viewer_scale = scale;
+        if self.preview_divisor() != divisor {
+            self.apply_preview_resolution();
+        }
+        ctx.request_repaint();
+    }
+
     pub(crate) fn apply_preview_resolution(&self) {
         let divisor = self.preview_divisor();
         for render_ahead in self.render_aheads() {
@@ -1815,10 +1828,12 @@ impl VenturiApp {
     /// the cache: the media inside compound clips, at the size the preview
     /// resolution decodes them to.
     fn window_frame_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> usize {
-        let shown =
-            render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale);
+        let sizes = render_ahead::DecodeSizes {
+            divisor: self.preview_divisor(),
+            shown: render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale),
+        };
         let mut seen = std::collections::HashSet::new();
-        self.frame_bytes_within(timeline_id, from, to, &shown, &mut seen, 0)
+        self.frame_bytes_within(timeline_id, from, to, &sizes, &mut seen, 0)
     }
 
     fn frame_bytes_within(
@@ -1826,7 +1841,7 @@ impl VenturiApp {
         timeline_id: TimelineId,
         from: FrameIdx,
         to: FrameIdx,
-        shown: &std::collections::HashMap<MediaId, (u32, u32)>,
+        sizes: &render_ahead::DecodeSizes,
         seen: &mut std::collections::HashSet<MediaId>,
         depth: u32,
     ) -> usize {
@@ -1836,7 +1851,6 @@ impl VenturiApp {
         if depth >= vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
-        let divisor = self.preview_divisor().max(1);
         let mut bytes = 0;
         for (_, clip) in timeline.visible_video_clips() {
             let vv_core::ClipSource::Media(media_id) = clip.source else {
@@ -1852,13 +1866,12 @@ impl VenturiApp {
                 let a = clip.picture_frame_at(clip.timeline_start.max(from));
                 let b = clip.picture_frame_at(clip.timeline_end().min(to) - 1);
                 let (start, end) = (a.min(b), a.max(b) + 1);
-                bytes += self.frame_bytes_within(nested_id, start, end, shown, seen, depth + 1);
+                bytes += self.frame_bytes_within(nested_id, start, end, sizes, seen, depth + 1);
             } else if seen.insert(media_id) {
-                let (w, h) = shown
-                    .get(&media_id)
-                    .copied()
+                let (w, h) = sizes
+                    .max_size(media_id, item)
                     .unwrap_or((item.meta.width, item.meta.height));
-                bytes += vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
+                bytes += vv_media::yuv420_frame_bytes(w, h);
             }
         }
         bytes
@@ -2784,6 +2797,7 @@ impl VenturiApp {
                 };
                 if let Some((id, size)) = image {
                     let scale = (screen.width() / size.x).min(screen.height() / size.y);
+                    self.set_viewer_scale(f64::from(scale * ctx.pixels_per_point()), ctx);
                     let rect = egui::Rect::from_center_size(screen.center(), size * scale.max(0.0));
                     ui.painter().image(
                         id,
@@ -5062,10 +5076,19 @@ impl VenturiApp {
                 if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
                     self.last_viewer_frame_kind = None;
                 } else if let Some(frame) = self.browsing_video_frame() {
-                    let output = vv_render::OutputFrame::exact(frame.width, frame.height);
+                    // Displayed at the native size even when decoded smaller:
+                    // the viewer scale, and so the Auto divisor, must not
+                    // depend on the divisor itself.
+                    let native = self
+                        .preview_meta
+                        .as_ref()
+                        .map(|m| (m.width, m.height))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or((frame.width, frame.height));
+                    let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
                     let layer = frame_provider::OwnedLayer {
                         content: frame_provider::OwnedContent::Video {
-                            source_size: (frame.width, frame.height),
+                            source_size: native,
                             frame,
                         },
                         transform: vv_core::Transform::default(),
@@ -5101,14 +5124,10 @@ impl VenturiApp {
                             paint_keyframes_badge(ui.painter(), rect.intersect(area));
                         }
                         self.viewer_geometry = Some((area, tex_size));
-                        let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
-                        if scale != self.viewer_scale {
-                            let divisor = self.preview_divisor();
-                            self.viewer_scale = scale;
-                            if self.preview_divisor() != divisor {
-                                self.apply_preview_resolution();
-                            }
-                            ui.ctx().request_repaint();
+                        // Under the fullscreen overlay, that one sets the scale.
+                        if !self.viewer_fullscreen {
+                            let scale = self.viewer_zoom.scale(area, tex_size, ppp);
+                            self.set_viewer_scale(f64::from(scale), ui.ctx());
                         }
                         viewer_area = Some(area);
                         viewer_rect = Some(rect);
