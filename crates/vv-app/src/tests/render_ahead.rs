@@ -4829,6 +4829,113 @@ fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
 }
 
 #[test]
+fn an_adjustment_zoom_above_a_clip_raises_its_size() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut adjustment = Clip::from_source_range(
+        ClipId(2),
+        vv_core::ClipSource::Adjustment,
+        0,
+        100,
+        0,
+        Rational::one(),
+    );
+    adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+    timeline.tracks.push(video_track(vec![adjustment]));
+    let timeline = project.timelines.insert(timeline);
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (3840, 2160));
+}
+
+#[test]
+fn an_adjustment_zoom_out_lowers_the_size_only_if_it_covers_the_whole_clip() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |frames| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(2),
+            vv_core::ClipSource::Adjustment,
+            0,
+            frames,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |adjustment| {
+        let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+        timeline.tracks.push(video_track(vec![adjustment]));
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    assert_eq!(size_under(zoomed_out(100)), (960, 540));
+    assert_eq!(size_under(zoomed_out(50)), (1920, 1080));
+}
+
+#[test]
+fn an_adjustment_zoom_out_keeps_the_size_where_the_clip_still_shows_through() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let next = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |opacity| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(9),
+            vv_core::ClipSource::Adjustment,
+            0,
+            100,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            opacity,
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |track: Track, adjustment| {
+        let mut timeline = timeline_at((1920, 1080), Vec::new());
+        timeline.tracks = vec![track, video_track(vec![adjustment])];
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    let alone = || video_track(vec![media_clip(1, media, 0, 100)]);
+    assert_eq!(size_under(alone(), zoomed_out(100.0)), (960, 540));
+    assert_eq!(
+        size_under(alone(), zoomed_out(50.0)),
+        (1920, 1080),
+        "half transparent"
+    );
+    let mut crossing = video_track(vec![
+        media_clip(1, media, 0, 100),
+        media_clip(2, next, 100, 100),
+    ]);
+    crossing.crossings.push(vv_core::CrossTransition {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        transition: vv_core::Transition {
+            kind: vv_core::TransitionKind::CrossDissolve,
+            duration: 16,
+            direction: vv_core::PushDirection::Right,
+            ease: vv_core::Ease::None,
+            curve: 0.0,
+        },
+    });
+    assert_eq!(
+        size_under(crossing, zoomed_out(100.0)),
+        (1920, 1080),
+        "shown past its end by the dissolve, where the adjustment stops"
+    );
+}
+
+#[test]
 fn shown_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
