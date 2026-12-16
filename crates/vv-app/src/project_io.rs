@@ -1043,15 +1043,21 @@ impl VenturiApp {
                 }
 
                 ui.add_space(6.0);
+                // Temp, not the header's own state: egui persists that across restarts.
+                let open_id = egui::Id::new("export_details_open");
+                let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
                 let details = egui::CollapsingHeader::new(t!("project.export_details"))
-                    .id_salt("export_details_open")
+                    .id_salt("export_details")
+                    .open(Some(open))
                     .show_background(true)
                     .show_unindented(ui, |ui| {
                         ui.add_space(4.0);
                         pipeline.show(ui);
                     });
                 if details.header_response.clicked() {
+                    ui.data_mut(|d| d.insert_temp(open_id, !open));
                     details.header_response.request_focus();
+                    ui.ctx().request_repaint();
                 }
 
                 ui.add_space(6.0);
