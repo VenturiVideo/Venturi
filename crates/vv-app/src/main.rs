@@ -4841,7 +4841,17 @@ impl VenturiApp {
         self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self.viewer_render_aheads().any(|r| r.is_filling()) {
+        // The pool preview only until its frame is there: a window larger
+        // than its budget never catches up.
+        let browse_frame_missing = self
+            .browsing_render_ahead
+            .as_ref()
+            .is_some_and(|(r, media)| {
+                r.is_filling() && r.get_frame(*media, self.browse_playhead).is_none()
+            });
+        if self.render_ahead.as_ref().is_some_and(|r| r.is_filling())
+            || (self.browsing.is_some() && browse_frame_missing)
+        {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();

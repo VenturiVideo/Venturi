@@ -685,6 +685,9 @@ fn worker_loop(
                         let mut pacing = pacing.borrow_mut();
                         pacing.fell_behind.clear();
                         pacing.throughput.clear();
+                        pacing.keyframes_only.clear();
+                        pacing.missing_since.clear();
+                        pacing.presence.clear();
                         shared.caches.clear();
                         open.clear();
                         open_behind.clear();
