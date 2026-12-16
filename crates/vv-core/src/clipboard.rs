@@ -152,8 +152,12 @@ impl ClipboardPayload {
             clips,
             ..
         } = self;
+        // A media of an older project keeps the picture as stored even once
+        // relinked to a turned file (`MediaFileInfo::turn`): reusing one with
+        // another policy would change how a later relink shows it.
         let same_picture = |m: &MediaItem, item: &MediaItem| {
-            m.compound.is_none() && m.meta.is_turned() == item.meta.is_turned()
+            m.compound.is_none()
+                && (!item.meta.has_video || m.meta.file.turn == item.meta.file.turn)
         };
         let mut reuse: HashMap<MediaId, MediaId> = fragment
             .media_pool
