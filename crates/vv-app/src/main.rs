@@ -841,7 +841,7 @@ impl VenturiApp {
 
     pub(crate) fn apply_preview_resolution(&self) {
         let divisor = self.preview_divisor();
-        for render_ahead in self.render_aheads() {
+        for render_ahead in self.viewer_render_aheads() {
             render_ahead.set_preview_divisor(divisor);
         }
     }
@@ -851,6 +851,12 @@ impl VenturiApp {
         self.render_ahead
             .iter()
             .chain(self.browsing_render_ahead.as_ref().map(|(r, _)| r))
+    }
+
+    /// `render_aheads` and the two of a slip in progress.
+    fn viewer_render_aheads(&self) -> impl Iterator<Item = &render_ahead::RenderAhead> {
+        self.render_aheads()
+            .chain(self.slip_viewer.iter().flat_map(|s| s.render_aheads()))
     }
 
     /// The active Video clip (topmost track among those having one
@@ -1741,11 +1747,8 @@ impl VenturiApp {
     /// composition while the export's GPU context works draws wrong frames.
     fn pause_preview_while_exporting(&mut self) {
         self.preview_paused_for_export = self.session.is_exporting();
-        for render_ahead in self.render_aheads() {
+        for render_ahead in self.viewer_render_aheads() {
             render_ahead.set_paused(self.preview_paused_for_export);
-        }
-        if let Some(slip) = &self.slip_viewer {
-            slip.set_paused(self.preview_paused_for_export);
         }
     }
 
@@ -4838,7 +4841,7 @@ impl VenturiApp {
         self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
+        if self.viewer_render_aheads().any(|r| r.is_filling()) {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();

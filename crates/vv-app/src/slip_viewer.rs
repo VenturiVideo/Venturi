@@ -35,10 +35,8 @@ impl SlipViewer {
         self.media_id
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        for (render_ahead, _) in &self.ends {
-            render_ahead.set_paused(paused);
-        }
+    pub fn render_aheads(&self) -> impl Iterator<Item = &RenderAhead> {
+        self.ends.iter().map(|(render_ahead, _)| render_ahead)
     }
 
     /// Both frames, once each side has shown at least one.

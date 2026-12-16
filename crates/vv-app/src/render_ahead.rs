@@ -681,6 +681,10 @@ fn worker_loop(
                 Command::SetPreviewDivisor(divisor) => {
                     if divisor != sizes.divisor {
                         sizes.divisor = divisor;
+                        // The decoding cost was learned at the other size.
+                        let mut pacing = pacing.borrow_mut();
+                        pacing.fell_behind.clear();
+                        pacing.throughput.clear();
                         shared.caches.clear();
                         open.clear();
                         open_behind.clear();
