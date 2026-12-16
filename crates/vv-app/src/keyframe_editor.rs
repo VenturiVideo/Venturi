@@ -618,7 +618,7 @@ pub(crate) fn show_keyframe_editor(
     *open = window_open;
     // Whoever got the last click decides who takes Del, as between
     // media pool and timeline.
-    if !placement.detached
+    if !placement.native(ctx)
         && let Some(pos) = ctx.input(|i| {
             i.pointer
                 .any_pressed()

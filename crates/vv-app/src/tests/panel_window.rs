@@ -43,7 +43,11 @@ fn docked_panels_remain_visible_on_embedded_backends() {
         });
         output.textures_delta.clear();
         assert!(drawn && open);
-        assert!(!placement.detached);
+        assert!(placement.detached);
+        assert_eq!(placement.size, [640.0, 480.0]);
+        assert!(!placement.native(&ctx));
+        ctx.set_embed_viewports(false);
+        assert!(placement.native(&ctx));
     }
 }
 
@@ -69,10 +73,10 @@ fn child_file_drops_reach_the_root_once_even_without_keyboard_focus() {
         viewport_id: ViewportId::from_hash_of("child"),
         ..Default::default()
     };
-    forward_to_root(&ctx, &mut child);
+    forward_to_root(&ctx, &mut child, &Default::default(), false);
     assert!(child.dropped_files.is_empty());
     let mut root = RawInput::default();
-    forward_to_root(&ctx, &mut root);
+    forward_to_root(&ctx, &mut root, &Default::default(), false);
     assert!(root.dropped_files.is_empty());
     let drops = take_drops(&ctx);
     assert_eq!(drops.len(), 1);
@@ -81,7 +85,7 @@ fn child_file_drops_reach_the_root_once_even_without_keyboard_focus() {
     assert!(std::sync::Arc::ptr_eq(&drops[0].files[0], &file));
     assert!(take_drops(&ctx).is_empty());
     let mut next = RawInput::default();
-    forward_to_root(&ctx, &mut next);
+    forward_to_root(&ctx, &mut next, &Default::default(), false);
     assert!(next.dropped_files.is_empty());
 }
 
@@ -116,7 +120,11 @@ fn embedded_backends_keep_a_detached_panel_visible() {
     });
     output.textures_delta.clear();
     assert!(drawn && open);
-    assert!(!placement.detached);
+    assert!(placement.detached);
+    assert_eq!(placement.size, [640.0, 480.0]);
+    assert!(!placement.native(&ctx));
+    ctx.set_embed_viewports(false);
+    assert!(placement.native(&ctx));
 }
 
 #[test]
@@ -165,6 +173,7 @@ fn detached_keys_reach_the_root_and_release_when_the_panel_loses_focus() {
             Id::new("panel-forwarded"),
             Forwarded {
                 events: vec![press],
+                editing: Vec::new(),
                 keys: vec![Key::Z],
                 modifiers,
                 source: Some("audio_mixer"),
@@ -176,7 +185,7 @@ fn detached_keys_reach_the_root_and_release_when_the_panel_loses_focus() {
         ..Default::default()
     };
     assert_eq!(
-        forward_to_root(&ctx, &mut input),
+        forward_to_root(&ctx, &mut input, &Default::default(), false),
         (true, Some("audio_mixer"))
     );
     assert!(input.focused);
@@ -205,7 +214,10 @@ fn detached_keys_reach_the_root_and_release_when_the_panel_loses_focus() {
         focused: false,
         ..Default::default()
     };
-    assert_eq!(forward_to_root(&ctx, &mut next), (true, None));
+    assert_eq!(
+        forward_to_root(&ctx, &mut next, &Default::default(), false),
+        (true, None)
+    );
     assert!(next.events.iter().any(|e| matches!(
         e,
         Event::Key {
@@ -232,14 +244,23 @@ fn a_child_hook_does_not_consume_another_panels_forwarded_input() {
         viewport_id: ViewportId::from_hash_of("child"),
         ..Default::default()
     };
-    assert_eq!(forward_to_root(&ctx, &mut child), (false, None));
+    assert_eq!(
+        forward_to_root(&ctx, &mut child, &Default::default(), false),
+        (false, None)
+    );
     let mut root = RawInput::default();
     assert_eq!(
-        forward_to_root(&ctx, &mut root),
+        forward_to_root(&ctx, &mut root, &Default::default(), false),
         (true, Some("color_window"))
     );
-    assert_eq!(forward_to_root(&ctx, &mut root), (true, None));
-    assert_eq!(forward_to_root(&ctx, &mut root), (false, None));
+    assert_eq!(
+        forward_to_root(&ctx, &mut root, &Default::default(), false),
+        (true, None)
+    );
+    assert_eq!(
+        forward_to_root(&ctx, &mut root, &Default::default(), false),
+        (false, None)
+    );
 }
 
 #[test]
@@ -298,7 +319,7 @@ fn detached_media_drop_hits_the_library_in_child_coordinates() {
         events: vec![Event::PointerMoved(egui::pos2(500.0, 500.0))],
         ..Default::default()
     };
-    forward_to_root(&ctx, &mut root);
+    forward_to_root(&ctx, &mut root, &Default::default(), false);
     ctx.run_ui(root, |ui| app.poll_dropped_files(ui.ctx()))
         .textures_delta
         .clear();
@@ -310,4 +331,90 @@ fn detached_media_drop_hits_the_library_in_child_coordinates() {
     }
     assert_eq!(app.library.assets.len(), 1);
     assert!(app.session.project.media_pool.is_empty());
+}
+
+fn detached_key(
+    app: &mut crate::VenturiApp,
+    key: Key,
+    modifiers: Modifiers,
+    editing: bool,
+) -> RawInput {
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let id = Id::new("editor");
+    let mut text = String::new();
+    if editing {
+        ctx.run_ui(RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id))
+                .request_focus();
+        })
+        .textures_delta
+        .clear();
+    }
+    let event = Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let child = RawInput {
+        events: vec![Event::ModifiersChanged(modifiers), event],
+        ..Default::default()
+    };
+    ctx.run_ui(child, |ui| {
+        if editing {
+            ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        }
+        record_input(ui, "properties");
+    })
+    .textures_delta
+    .clear();
+    let mut root = RawInput {
+        focused: false,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, &ctx, &mut root);
+    root
+}
+
+#[test]
+fn forwarded_properties_focus_keeps_transcript_search() {
+    let mut app = crate::VenturiApp::default();
+    app.settings.panels.inspector_window.detached = true;
+    app.transcript_panel.focused = true;
+    let input = detached_key(&mut app, Key::F, Modifiers::COMMAND, false);
+    Context::default()
+        .run_ui(input, |ui| app.handle_shortcuts(ui))
+        .textures_delta
+        .clear();
+    assert!(app.transcript_panel.find_requested);
+    assert!(!app.viewer_fullscreen);
+}
+
+#[test]
+fn detached_text_forwards_only_configured_save_commands() {
+    use crate::settings::{Action, Shortcut};
+    let mut app = crate::VenturiApp::default();
+    app.settings
+        .keymap
+        .assign(Action::SaveProject, Some(0), Shortcut::ctrl(Key::J));
+    for (key, modifiers, expected) in [
+        (Key::J, Modifiers::COMMAND, true),
+        (Key::S, Modifiers::COMMAND, false),
+        (Key::S, Modifiers::COMMAND | Modifiers::SHIFT, true),
+        (Key::Z, Modifiers::COMMAND, false),
+        (Key::Delete, Modifiers::NONE, false),
+    ] {
+        let input = detached_key(&mut app, key, modifiers, true);
+        assert_eq!(
+            input
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Key { pressed: true, .. }))
+                .count(),
+            usize::from(expected),
+            "{key:?}"
+        );
+    }
 }

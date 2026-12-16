@@ -4284,10 +4284,16 @@ fn frame_stride(shown_frames_only: bool, playing: bool, speed: f64) -> FrameIdx 
 impl eframe::App for VenturiApp {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let (native, source) = panel_window::forward_to_root(ctx, raw_input);
+        let root_focused = raw_input.focused;
+        let (native, source) = panel_window::forward_to_root(
+            ctx,
+            raw_input,
+            &self.settings.keymap,
+            self.transcript_panel.text_focused,
+        );
         if raw_input.viewport_id == egui::ViewportId::ROOT
             && (source.is_some_and(|id| id != "properties")
-                || (raw_input.focused && self.settings.panels.inspector_window.detached))
+                || (root_focused && self.settings.panels.inspector_window.native(ctx)))
         {
             self.transcript_panel.focused = false;
             self.transcript_panel.text_focused = false;
@@ -4615,10 +4621,8 @@ impl VenturiApp {
         }
 
         let mut preview_action = None;
-        let pool_native =
-            self.settings.panels.docked_windows[0].detached && !ui.ctx().embed_viewports();
-        let effects_native =
-            self.settings.panels.docked_windows[1].detached && !ui.ctx().embed_viewports();
+        let pool_native = self.settings.panels.docked_windows[0].native(ui.ctx());
+        let effects_native = self.settings.panels.docked_windows[1].native(ui.ctx());
         if pool_native && self.settings.panels.media_pool_open {
             let mut placement = self.settings.panels.docked_windows[0];
             let mut open = self.settings.panels.media_pool_open;
@@ -4633,8 +4637,6 @@ impl VenturiApp {
             );
             self.settings.panels.media_pool_open = open;
             self.settings.panels.docked_windows[0] = placement;
-        } else if ui.ctx().embed_viewports() {
-            self.settings.panels.docked_windows[0].detached = false;
         }
         if effects_native && self.settings.panels.effects_open {
             let mut placement = self.settings.panels.docked_windows[1];
@@ -4650,8 +4652,6 @@ impl VenturiApp {
             );
             self.settings.panels.effects_open = open;
             self.settings.panels.docked_windows[1] = placement;
-        } else if ui.ctx().embed_viewports() {
-            self.settings.panels.docked_windows[1].detached = false;
         }
         let show_pool = self.settings.panels.media_pool_open && !pool_native;
         let show_effects = self.settings.panels.effects_open && !effects_native;
@@ -4824,7 +4824,7 @@ impl VenturiApp {
             ui.ctx().request_repaint();
         }
         self.settings.panels.docked_windows[2] = timeline_placement;
-        if !timeline_placement.detached
+        if !timeline_placement.native(ui.ctx())
             && let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("timeline"))
         {
             self.settings.panels.timeline_height = state.size().y;
@@ -5044,7 +5044,7 @@ impl VenturiApp {
         let mut viewer_area = None;
         let mut overlay_effects: Vec<BoxedCommand> = Vec::new();
         let mut viewer_placement = self.settings.panels.docked_windows[3];
-        let viewer_native = viewer_placement.detached && !ui.ctx().embed_viewports();
+        let viewer_native = viewer_placement.native(ui.ctx());
         let show_viewer = |ui: &mut egui::Ui| {
             // Inside the CentralPanel: it occupies only the viewer column.
             egui::Panel::bottom("view_toggles")
@@ -5310,7 +5310,7 @@ impl VenturiApp {
             ui.ctx().request_repaint();
         }
         self.settings.panels.docked_windows[3] = viewer_placement;
-        if viewer_placement.detached {
+        if viewer_placement.native(ui.ctx()) {
             if !viewer_native && self.viewer_fullscreen {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));

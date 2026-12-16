@@ -371,7 +371,7 @@ impl VenturiApp {
         });
         // Drawn again this frame if the pool is still shown.
         let pool_area = self.library_ui.area.take();
-        let detached = self.settings.panels.docked_windows[0].detached;
+        let detached = self.settings.panels.docked_windows[0].native(ctx);
         let over_pool = |position| {
             pool_area
                 .zip(position)

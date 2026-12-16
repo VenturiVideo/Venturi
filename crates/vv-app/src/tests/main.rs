@@ -5258,6 +5258,8 @@ fn detached_viewer_shortcut_leaves_root_windowed() {
 
 #[test]
 fn root_focus_clears_the_detached_transcript() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
     let mut app = VenturiApp::default();
     app.settings.panels.inspector_window.detached = true;
     app.transcript_panel.focused = true;
@@ -5266,7 +5268,7 @@ fn root_focus_clears_the_detached_transcript() {
         focused: true,
         ..Default::default()
     };
-    eframe::App::raw_input_hook(&mut app, &egui::Context::default(), &mut input);
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
     assert!(!app.transcript_panel.focused && !app.transcript_panel.text_focused);
 }
 

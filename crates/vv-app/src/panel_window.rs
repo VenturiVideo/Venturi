@@ -1,4 +1,4 @@
-use egui::{Context, Event, Id, Key, Modifiers, RawInput, Rect, Ui, ViewportClass, ViewportId};
+use egui::{Context, Event, Id, Key, Modifiers, RawInput, Rect, Ui, ViewportId};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,10 @@ pub struct Placement {
 }
 
 impl Placement {
+    pub(crate) fn native(self, ctx: &Context) -> bool {
+        self.detached && !ctx.embed_viewports()
+    }
+
     fn size(self, default: [f32; 2]) -> [f32; 2] {
         if self
             .size
@@ -37,6 +41,7 @@ impl Placement {
 #[derive(Clone, Default)]
 struct Forwarded {
     events: Vec<Event>,
+    editing: Vec<Event>,
     keys: Vec<Key>,
     modifiers: Modifiers,
     source: Option<&'static str>,
@@ -54,7 +59,7 @@ pub(crate) fn take_drops(ctx: &Context) -> Vec<PanelDrop> {
         .unwrap_or_default()
 }
 
-fn record_input(ui: &Ui, id: &'static str) {
+pub(super) fn record_input(ui: &Ui, id: &'static str) {
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let drops = ui.input(|i| i.raw.dropped_files.clone());
@@ -82,8 +87,30 @@ fn record_input(ui: &Ui, id: &'static str) {
     if ctx.data(|d| d.get_temp::<u64>(Id::new(("panel-forwarded-frame", id)))) == Some(frame) {
         return;
     }
-    let typing = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx);
+    let popup = egui::Popup::is_any_open(ctx);
+    let typing = ctx.egui_wants_keyboard_input() || popup;
     let forwarded = ui.input(|input| Forwarded {
+        // The read-only transcript removes Delete before the panel records input.
+        editing: if typing && !popup {
+            input
+                .raw
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Event::Key {
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        },
         events: if typing {
             Vec::new()
         } else {
@@ -116,13 +143,41 @@ fn record_input(ui: &Ui, id: &'static str) {
     }
 }
 
-pub(crate) fn forward_to_root(ctx: &Context, raw: &mut RawInput) -> (bool, Option<&'static str>) {
+pub(crate) fn forward_to_root(
+    ctx: &Context,
+    raw: &mut RawInput,
+    keymap: &crate::settings::Keymap,
+    transcript_text: bool,
+) -> (bool, Option<&'static str>) {
     if raw.viewport_id != ViewportId::ROOT {
         return (false, None);
     }
-    let forwarded = ctx
+    let mut forwarded = ctx
         .data_mut(|d| d.remove_temp::<Forwarded>(Id::new("panel-forwarded")))
         .unwrap_or_default();
+    use crate::settings::Action;
+    for event in forwarded.editing {
+        let Event::Key { key, modifiers, .. } = event else {
+            continue;
+        };
+        let matches = |action| {
+            keymap
+                .shortcuts(action)
+                .iter()
+                .any(|s| s.key == key && s.modifiers_match(modifiers))
+        };
+        let save =
+            modifiers.command && (matches(Action::SaveProject) || matches(Action::SaveProjectAs));
+        let transcript = forwarded.source == Some("properties")
+            && transcript_text
+            && (matches(Action::Delete)
+                || matches(Action::RippleDelete)
+                || matches(Action::FullscreenViewer));
+        if save || transcript {
+            forwarded.keys.push(key);
+            forwarded.events.push(event);
+        }
+    }
     let previous = ctx
         .data(|d| d.get_temp::<Vec<Key>>(Id::new("panel-forwarded-keys")))
         .unwrap_or_default();
@@ -211,10 +266,9 @@ pub(crate) fn show(
     if !*open {
         return None;
     }
-    if placement.detached && !ctx.embed_viewports() {
+    if placement.native(ctx) {
         show_native(ctx, id, title, default_size, open, placement, contents)
     } else {
-        placement.detached = false;
         egui::Window::new(title)
             .id(Id::new(id))
             .open(open)
@@ -243,8 +297,7 @@ pub(crate) fn show_native(
     placement: &mut Placement,
     mut contents: impl FnMut(&mut Ui),
 ) -> Option<Rect> {
-    if !*open || !placement.detached || ctx.embed_viewports() {
-        placement.detached = false;
+    if !*open || !placement.native(ctx) {
         return None;
     }
     let size = placement.size(default_size);
@@ -255,10 +308,7 @@ pub(crate) fn show_native(
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size([240.0, 160.0]),
-        |ui, class| {
-            if class == ViewportClass::EmbeddedWindow {
-                placement.detached = false;
-            }
+        |ui, _| {
             if ui.input(|i| i.viewport().close_requested()) {
                 *open = false;
                 ui.ctx().request_repaint();
@@ -304,7 +354,7 @@ pub(crate) fn docked(
     mut contents: impl FnMut(&mut Ui),
 ) -> Option<Rect> {
     let ctx = ui.ctx().clone();
-    if placement.detached && !ctx.embed_viewports() {
+    if placement.native(&ctx) {
         if matches!(panel.dock, Dock::Central) {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.label(t!("panels.detached", panel = panel.title));
@@ -324,7 +374,6 @@ pub(crate) fn docked(
             contents,
         )
     } else {
-        placement.detached = false;
         let mut draw = |ui: &mut Ui| {
             detach_button(ui, placement);
             contents(ui);

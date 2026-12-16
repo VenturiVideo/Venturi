@@ -352,7 +352,7 @@ impl Shortcut {
         }
     }
 
-    fn modifiers_match(self, current: egui::Modifiers) -> bool {
+    pub(super) fn modifiers_match(self, current: egui::Modifiers) -> bool {
         // On symbols Shift may only be needed to produce the key ("+" on US
         // layouts): there it is ignored if the shortcut does not ask for it.
         if is_symbol(self.key) {

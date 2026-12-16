@@ -3143,7 +3143,7 @@ impl VenturiApp {
                         });
                 },
             );
-            if !placement.detached
+            if !placement.native(ui.ctx())
                 && let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("properties"))
             {
                 self.settings.panels.inspector_width = state.size().x;
