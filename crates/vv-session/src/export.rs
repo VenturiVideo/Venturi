@@ -258,7 +258,9 @@ impl ActiveClipDecoder {
         .map_err(ExportError::failed)?;
         decoder.set_keep_on_gpu(importer.is_some());
         let secs = target_source_frame as f64 / decoder.fps().as_f64().max(1e-9);
-        decoder.seek_to_time(secs).map_err(ExportError::failed)?;
+        let exclusion = importer.and_then(|i| i.decode_exclusion.as_deref());
+        // Seeking decodes a frame.
+        lock_exclusion(exclusion, || decoder.seek_to_time(secs)).map_err(ExportError::failed)?;
         let mut me = Self {
             decoder,
             last: None,
@@ -280,11 +282,8 @@ impl ActiveClipDecoder {
             return Ok(Some(frame.clone()));
         }
         loop {
-            let exclusion = importer
-                .and_then(|i| i.decode_exclusion.as_ref())
-                .map(|l| l.lock().unwrap());
-            let next = self.decoder.next_any_frame();
-            drop(exclusion);
+            let exclusion = importer.and_then(|i| i.decode_exclusion.as_deref());
+            let next = lock_exclusion(exclusion, || self.decoder.next_any_frame());
             match next.map_err(ExportError::failed)? {
                 Some((idx, frame)) if idx >= target => {
                     let frame = match (frame, importer) {
@@ -304,6 +303,27 @@ impl ActiveClipDecoder {
             }
         }
     }
+}
+
+thread_local! {
+    static EXCLUSION_WAIT: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
+}
+
+/// Runs `f` holding `exclusion` (`FrameImporter::decode_exclusion`), adding
+/// the wait for it to this thread's `take_exclusion_wait`.
+pub(crate) fn lock_exclusion<T>(exclusion: Option<&Mutex<()>>, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let _guard = exclusion.map(|l| l.lock().unwrap());
+    EXCLUSION_WAIT.set(EXCLUSION_WAIT.get() + t.elapsed());
+    f()
+}
+
+/// Time this thread waited in `lock_exclusion` since the last call: a wait
+/// on another stage, not work.
+fn take_exclusion_wait() -> std::time::Duration {
+    EXCLUSION_WAIT.take()
 }
 
 fn import(
@@ -380,10 +400,11 @@ pub fn open_zero_copy(adapter_name: Option<&str>) -> Option<ZeroCopyDevice> {
             let locks = importer.queue_locks.clone();
             Box::new(move |family, index| locks.unlock(family, index))
         },
-        keepalive: Box::new(handles.features),
+        // FFmpeg's context can outlive the compositor (`ExportProgress::decoders`).
+        keepalive: Box::new((handles.features, device.clone(), queue.clone())),
     };
-    // SAFETY: handles of `device`, which whoever composes on it keeps alive
-    // past the decoders; vv-render submits to its queue under the same lock
+    // SAFETY: handles of `device`, which the keepalive holds until FFmpeg
+    // frees its context; vv-render submits to its queue under the same lock
     // as FFmpeg.
     let decoder = match unsafe { vv_media::wrap_vulkan_device(external) } {
         Ok(decoder) => decoder,
@@ -733,10 +754,11 @@ pub fn export_timeline(
                     frame,
                     resolution,
                 );
+                let busy = t.elapsed().saturating_sub(take_exclusion_wait());
                 // Compound clips compose on this thread: their uploads count here.
                 let copy = provider.take_transfer_time() + vv_render::take_copy_time();
                 let mut p = progress.lock().unwrap();
-                p.decode.add(t.elapsed(), copy);
+                p.decode.add(busy, copy);
                 if p.decoders != provider.used {
                     p.decoders.clone_from(&provider.used);
                 }
@@ -752,13 +774,14 @@ pub fn export_timeline(
         scope.spawn(move || {
             for decoded in decoded_rx {
                 let t = std::time::Instant::now();
-                let exclusion = decode_exclusion.as_ref().map(|l| l.lock().unwrap());
-                let composed = decoded.and_then(|layers| {
-                    compose_for_encoder(compositor, &layers, output, settings, gpu_target)
+                let composed = lock_exclusion(decode_exclusion.as_deref(), || {
+                    decoded.and_then(|layers| {
+                        compose_for_encoder(compositor, &layers, output, settings, gpu_target)
+                    })
                 });
-                drop(exclusion);
+                let busy = t.elapsed().saturating_sub(take_exclusion_wait());
                 let copy = vv_render::take_copy_time();
-                progress.lock().unwrap().compose.add(t.elapsed(), copy);
+                progress.lock().unwrap().compose.add(busy, copy);
                 let failed = composed.is_err();
                 if composed_tx.send(composed).is_err() || failed {
                     return;
@@ -872,7 +895,11 @@ fn decode_video_frame(
     resolution: (u32, u32),
 ) -> Result<Vec<OwnedLayer>, ExportError> {
     let clips = timeline.active_video_clips_at(frame);
-    let mut gpu = GpuCompounds::new(provider, compositor);
+    let exclusion = provider
+        .importer
+        .as_ref()
+        .and_then(|i| i.decode_exclusion.clone());
+    let mut gpu = GpuCompounds::new(provider, compositor).with_exclusion(exclusion);
     let mut groups = Vec::with_capacity(clips.len());
     for (track_index, clip) in clips {
         let layers = track_layers_at(

@@ -550,9 +550,9 @@ impl Decoder {
         (secs * self.fps.as_f64()).round() as FrameIdx
     }
 
-    /// 8-bit Vulkan frames come out of `next_any_frame` as they are,
-    /// without the download to system memory, at full size: `HwFrame::target`
-    /// carries `set_max_size`.
+    /// 8-bit Vulkan frames of a `HwDevice::VulkanShared` come out of
+    /// `next_any_frame` as they are, without the download to system memory,
+    /// at full size: `HwFrame::target` carries `set_max_size`.
     pub fn set_keep_on_gpu(&mut self, keep: bool) {
         self.keep_on_gpu = keep;
     }
@@ -772,7 +772,13 @@ impl Decoder {
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
     ) -> Result<DecodedFrame, crate::MediaError> {
-        if self.keep_on_gpu && crate::hw::is_single_nv12_vulkan(decoded) {
+        // Another Vulkan device's image (a fallback in the device list) is
+        // invalid on the sharer's device.
+        let shared = matches!(
+            self.hw.as_ref().map(|hw| &hw.device),
+            Some(crate::hw::HwDevice::VulkanShared(_))
+        );
+        if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
             let target = fitted_size((decoded.width(), decoded.height()), self.max_size);

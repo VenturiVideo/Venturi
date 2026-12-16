@@ -249,6 +249,7 @@ pub struct GpuCompounds<'a> {
     compositor: &'a vv_render::Compositor,
     depth: u32,
     preview_divisor: u32,
+    exclusion: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 impl<'a> GpuCompounds<'a> {
@@ -258,7 +259,17 @@ impl<'a> GpuCompounds<'a> {
             compositor,
             depth: 0,
             preview_divisor: 1,
+            exclusion: None,
         }
+    }
+
+    /// Held around each composition: see `FrameImporter::decode_exclusion`.
+    pub fn with_exclusion(self, exclusion: Option<Arc<std::sync::Mutex<()>>>) -> Self {
+        Self { exclusion, ..self }
+    }
+
+    fn exclusive<T>(&self, compose: impl FnOnce() -> T) -> T {
+        crate::export::lock_exclusion(self.exclusion.as_deref(), compose)
     }
 
     /// Composes the compound clips at most at their resolution divided by
@@ -311,12 +322,12 @@ impl FrameProvider for GpuCompounds<'_> {
         // Transparent background: where `nested` has nothing to show, what is
         // below in the outer timeline must stay visible. And the texture does
         // not go back to the pool, because we hold it until the pass.
-        Ok(Some(
+        Ok(Some(self.exclusive(|| {
             self.compositor.render_layers_to_owned_texture_transparent(
                 &render_layers,
                 vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-            ),
-        ))
+            )
+        })))
     }
 
     fn smooth_cut_texture(
@@ -326,12 +337,14 @@ impl FrameProvider for GpuCompounds<'_> {
         progress: f32,
         (width, height): (u32, u32),
     ) -> Option<vv_render::PooledTexture> {
-        Some(self.compositor.render_smooth_cut_to_owned_texture(
-            &from.as_render(),
-            &to.as_render(),
-            progress,
-            vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-        ))
+        Some(self.exclusive(|| {
+            self.compositor.render_smooth_cut_to_owned_texture(
+                &from.as_render(),
+                &to.as_render(),
+                progress,
+                vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
+            )
+        }))
     }
 
     fn matte_texture(
@@ -343,12 +356,14 @@ impl FrameProvider for GpuCompounds<'_> {
     ) -> Option<vv_render::PooledTexture> {
         let fill: Vec<_> = fill.iter().map(OwnedLayer::as_render).collect();
         let matte: Vec<_> = matte.iter().map(OwnedLayer::as_render).collect();
-        Some(self.compositor.render_matted_to_owned_texture(
-            &fill,
-            &matte,
-            mode,
-            vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-        ))
+        Some(self.exclusive(|| {
+            self.compositor.render_matted_to_owned_texture(
+                &fill,
+                &matte,
+                mode,
+                vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
+            )
+        }))
     }
 }
 
