@@ -498,6 +498,26 @@ fn each_language_has_its_own_transcript() {
     );
 }
 
+#[test]
+fn parakeets_words_are_dropped_when_another_language_places_them() {
+    let mut app = app_with_spoken_clip();
+    let parakeet =
+        |languages| crate::langpacks::Langpacks::with(languages).with_engine(Engine::Parakeet);
+    app.langpacks = parakeet(Vec::new());
+    app.poll_transcription();
+    app.transcript_panel
+        .load_stream((HASH, 0), Cache::default());
+
+    app.poll_transcription();
+    assert!(app.transcript_panel.loaded_cache(&(HASH, 0)).is_some());
+
+    let revision = app.transcript_panel.streams_revision();
+    app.langpacks = parakeet(vec![italian()]);
+    app.poll_transcription();
+    assert!(app.transcript_panel.loaded_cache(&(HASH, 0)).is_none());
+    assert_ne!(app.transcript_panel.streams_revision(), revision);
+}
+
 /// `cargo test --release -p vv-app transcript_frame_cost -- --ignored --nocapture`
 #[test]
 #[ignore = "benchmark"]

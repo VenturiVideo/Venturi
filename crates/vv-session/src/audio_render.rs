@@ -413,7 +413,9 @@ fn render_chunks(
 pub struct LevelCache {
     /// With the threads of a measure, and with the measures they nest.
     shared: Arc<SharedLevels>,
+    /// Asked on every use when `on_disk`: Settings can move it meanwhile.
     dir: Option<PathBuf>,
+    on_disk: bool,
     /// Audio streams of each file, for every render through this cache.
     streams: HashMap<PathBuf, usize>,
     /// The files read by the renders through it, for `Stamp`.
@@ -466,6 +468,7 @@ impl Default for LevelCache {
         Self {
             shared: Arc::default(),
             dir: None,
+            on_disk: false,
             streams: HashMap::new(),
             reads: HashSet::new(),
             threads: std::thread::available_parallelism().map_or(1, usize::from),
@@ -484,16 +487,16 @@ impl Default for LevelCache {
 impl LevelCache {
     /// In memory in this crate's tests: they would fill the user's cache.
     pub fn on_disk() -> Self {
-        let dir = (!cfg!(test)).then(|| vv_media::cache_dir("levels"));
+        let on_disk = !cfg!(test);
         // Once per process: the preview and an export share the directory.
         static PRUNED: std::sync::Once = std::sync::Once::new();
         PRUNED.call_once(|| {
-            if let Some(dir) = &dir {
-                prune_levels(dir, MAX_ON_DISK_BYTES);
+            if on_disk {
+                prune_levels(&vv_media::cache_dir("levels"), MAX_ON_DISK_BYTES);
             }
         });
         Self {
-            dir,
+            on_disk,
             ..Self::default()
         }
     }
@@ -503,6 +506,7 @@ impl LevelCache {
         Self {
             shared: self.shared.clone(),
             dir: self.dir.clone(),
+            on_disk: self.on_disk,
             streams: self.streams.clone(),
             reads: HashSet::new(),
             threads: 1,
@@ -571,7 +575,12 @@ impl LevelCache {
     }
 
     fn path(&self, key: u64) -> Option<PathBuf> {
-        Some(self.dir.as_ref()?.join(format!("{key:016x}.level")))
+        let dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None if self.on_disk => vv_media::cache_dir("levels"),
+            None => return None,
+        };
+        Some(dir.join(format!("{key:016x}.level")))
     }
 
     fn get(&self, key: u64) -> Option<LevelParts> {

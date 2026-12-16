@@ -69,6 +69,48 @@ settings.transcript_size:
 settings.transcript_download:
   en: Download
   it: Scarica
+settings.engine:
+  en: Engine
+  it: Motore
+settings.engine_parakeet:
+  en: "Parakeet (GPU, all languages)"
+  it: "Parakeet (GPU, tutte le lingue)"
+settings.engine_parakeet_hint:
+  en: "Detects the language itself, spells words well, and keeps false starts and repeats. Runs on any GPU through Vulkan, on the CPU otherwise."
+  it: "Rileva da sé la lingua, scrive bene le parole e conserva falsi inizi e ripetizioni. Funziona su qualsiasi GPU tramite Vulkan, sulla CPU negli altri casi."
+settings.engine_ctc:
+  en: "Per-language model"
+  it: "Modello per lingua"
+settings.engine_alignment_on:
+  en: "Precise word alignment is on for %{language}, the default language below: its wav2vec2 model places each word on the audio, so cuts fall between words. Speech in another language keeps Parakeet's approximate times. A first transcription takes longer."
+  it: "L'allineamento preciso delle parole è attivo per %{language}, la lingua predefinita qui sotto: il suo modello wav2vec2 colloca ogni parola sull'audio, così i tagli cadono tra una parola e l'altra. Il parlato in un'altra lingua conserva i tempi approssimativi di Parakeet. La prima trascrizione richiede più tempo."
+settings.engine_alignment_off:
+  en: "Precise word alignment is off: it needs the wav2vec2 model of the language spoken, to download below. Without it Parakeet still transcribes, but its word times can be up to half a second off, and cuts may clip words."
+  it: "L'allineamento preciso delle parole non è attivo: richiede il modello wav2vec2 della lingua parlata, da scaricare qui sotto. Senza, Parakeet trascrive comunque, ma i tempi delle parole possono essere sfasati fino a mezzo secondo e i tagli possono intaccare le parole."
+settings.transcribe_device:
+  en: Run the models on
+  it: Esegui i modelli su
+settings.transcribe_gpu:
+  en: GPU
+  it: GPU
+settings.transcribe_gpu_hint:
+  en: "Much faster. When the video memory cannot hold both models, they take turns; with too little for one, it runs on the CPU."
+  it: "Molto più veloce. Se la memoria video non basta per entrambi i modelli, si danno il cambio; se non basta per uno, gira sulla CPU."
+settings.transcribe_cpu:
+  en: CPU
+  it: CPU
+settings.transcribe_cpu_hint:
+  en: "Slower, but leaves the GPU free: for transcribing during an export."
+  it: "Più lenta, ma lascia libera la GPU: per trascrivere durante un'esportazione."
+settings.keep_models_loaded:
+  en: Keep the models loaded after transcribing
+  it: Tieni caricati i modelli dopo la trascrizione
+settings.keep_models_loaded_hint:
+  en: "Off, they are unloaded a minute after the last transcription, freeing several GB of memory. On, the next transcription starts without loading them again."
+  it: "Se disattivato, vengono scaricati un minuto dopo l'ultima trascrizione, liberando diversi GB di memoria. Se attivato, la trascrizione successiva parte senza ricaricarli."
+settings.engine_in_use:
+  en: "A Parakeet transcription is going on"
+  it: "È in corso una trascrizione con Parakeet"
 settings.mcp_enabled:
   en: Let AI agents work in this window (MCP)
   it: Consenti agli agenti AI di lavorare in questa finestra (MCP)
@@ -189,6 +231,57 @@ settings.hw_decode_memory_hint:
 settings.hw_decode_memory_reset:
   en: "Default"
   it: "Predefinita"
+settings.section_cache:
+  en: Cache
+  it: Cache
+settings.cache_intro:
+  en: "Files the app can make again, kept on disk to save time. A folder you choose must be empty; what the old folder holds stays there."
+  it: "File che l'app può rigenerare, tenuti su disco per risparmiare tempo. La cartella scelta deve essere vuota; il contenuto di quella precedente resta lì."
+settings.cache_proxies:
+  en: Proxies
+  it: Proxy
+settings.cache_waveforms:
+  en: Waveforms
+  it: Forme d'onda
+settings.cache_levels:
+  en: Audio levels
+  it: Livelli audio
+settings.cache_transcripts:
+  en: Transcripts
+  it: Trascrizioni
+settings.cache_models:
+  en: Speech models
+  it: Modelli vocali
+settings.cache_choose:
+  en: Choose the folder…
+  it: Scegli la cartella…
+settings.cache_reset:
+  en: Back to the default folder
+  it: Torna alla cartella predefinita
+settings.cache_clear:
+  en: Clear
+  it: Svuota
+settings.cache_clear_all:
+  en: "🗑 Clear all %{size}"
+  it: "🗑 Svuota tutto %{size}"
+settings.cache_confirm:
+  en: "Delete %{size}?"
+  it: "Eliminare %{size}?"
+settings.cache_clearing:
+  en: Clearing…
+  it: Svuotamento…
+settings.cache_busy:
+  en: Wait for the clearing going on.
+  it: Attendi lo svuotamento in corso.
+settings.cache_in_use:
+  en: In use by a transcription or a download.
+  it: In uso da una trascrizione o da un download.
+settings.cache_not_empty:
+  en: That folder is not empty; choose an empty one.
+  it: La cartella non è vuota; scegline una vuota.
+settings.cache_taken:
+  en: "That folder is, contains or is inside the folder of another cache: %{cache}."
+  it: "La cartella coincide con quella di un'altra cache, la contiene o vi è contenuta: %{cache}."
 settings.section_shortcuts:
   en: Keyboard shortcuts
   it: Scorciatoie da tastiera

@@ -139,6 +139,10 @@ fn apply_filter(rgb: vec3<f32>, id: f32, param: f32) -> vec3<f32> {
     return rgb;
 }
 
+// Set only in the pipelines of the passes that key: with it off the chroma
+// key is compiled out, and every other layer does not pay for it.
+override CHROMA_KEY: bool = false;
+
 // Chroma key, OBS style: alpha from how far the pixel's BT.709 CbCr is from
 // the key's. `extra`: key Cb, key Cr, softness, spill suppression (see
 // `filter_extra` in compositor.rs). Returns the despilled color and the
@@ -420,13 +424,13 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     }
     for (var slot = 0; slot < 8; slot = slot + 1) {
         let id = filter_id_at(transform.filters, slot);
-        let param = filter_id_at(transform.filter_params, slot);
-        if (id > 2.5 && id < 3.5) {
-            let keyed = chroma_key(rgb, param, transform.filter_extra[slot]);
+        if (CHROMA_KEY && id > 2.5 && id < 3.5) {
+            let tolerance = filter_id_at(transform.filter_params, slot);
+            let keyed = chroma_key(rgb, tolerance, transform.filter_extra[slot]);
             rgb = keyed.rgb;
             out_alpha = out_alpha * keyed.a;
         } else if (id > 0.5) {
-            rgb = apply_filter(rgb, id, param);
+            rgb = apply_filter(rgb, id, filter_id_at(transform.filter_params, slot));
         }
     }
     // 1x1 placeholder for a layer without real per-pixel coverage: it always

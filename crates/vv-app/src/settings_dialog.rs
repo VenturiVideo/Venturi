@@ -5,9 +5,11 @@ use std::path::PathBuf;
 
 use vv_media::audio_file::AudioFileFormat;
 use vv_media::proxy::ProxyQuality;
+use vv_session::transcript::Engine;
 
+use crate::disk_caches::{self, DiskCaches};
 use crate::i18n::Language;
-use crate::langpacks::Langpacks;
+use crate::langpacks::{Langpacks, PARAKEET};
 use crate::properties_panel::preview_combo;
 use crate::settings::{Action, Keymap, Settings, Shortcut};
 
@@ -18,16 +20,18 @@ pub enum Section {
     Recording,
     Integrations,
     Transcript,
+    Cache,
     Shortcuts,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::General,
         Section::Playback,
         Section::Recording,
         Section::Integrations,
         Section::Transcript,
+        Section::Cache,
         Section::Shortcuts,
     ];
 
@@ -38,9 +42,17 @@ impl Section {
             Section::Recording => t!("settings.section_recording"),
             Section::Integrations => t!("settings.section_integrations"),
             Section::Transcript => t!("settings.section_transcript"),
+            Section::Cache => t!("settings.section_cache"),
             Section::Shortcuts => t!("settings.section_shortcuts"),
         }
     }
+}
+
+/// What a Clear button empties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearTarget {
+    One(&'static str),
+    All,
 }
 
 /// Shortcut waiting for the next key: replaces the `slot`-th one, or is
@@ -59,6 +71,8 @@ pub struct SettingsDialog {
     notice: Option<String>,
     /// The language whose removal waits for a second click.
     confirm_remove: Option<&'static str>,
+    /// The cache clear waiting for a second click.
+    confirm_clear: Option<ClearTarget>,
     /// Asked once per opening: listing the devices is slow on some hosts.
     input_devices: Vec<String>,
     /// The formats this FFmpeg can write, asked once like the devices.
@@ -70,6 +84,15 @@ pub struct SettingsDialogResponse {
     pub changed: bool,
     /// The folder of the takes must be chosen with the system dialog.
     pub pick_recording_dir: bool,
+    pub cache: CacheRequest,
+}
+
+#[derive(Default)]
+pub struct CacheRequest {
+    /// Of the cache named.
+    pub pick_dir: Option<&'static str>,
+    pub reset_dir: Option<&'static str>,
+    pub clear: Vec<&'static str>,
 }
 
 impl SettingsDialog {
@@ -80,6 +103,7 @@ impl SettingsDialog {
             capture: None,
             notice: None,
             confirm_remove: None,
+            confirm_clear: None,
             input_devices: vv_audio::recorder::input_device_names(),
             recording_formats: AudioFileFormat::available(),
         }
@@ -95,11 +119,13 @@ impl SettingsDialog {
         ctx: &egui::Context,
         settings: &mut Settings,
         langpacks: &mut Langpacks,
+        caches: &mut DiskCaches,
     ) -> SettingsDialogResponse {
         let mut response = SettingsDialogResponse {
             open: true,
             changed: false,
             pick_recording_dir: false,
+            cache: CacheRequest::default(),
         };
         response.changed |= self.capture_key(ctx, &mut settings.keymap);
         egui::Window::new(t!("settings.title"))
@@ -138,6 +164,16 @@ impl SettingsDialog {
                         }
                         Section::Transcript => {
                             self.transcript_section(ui, langpacks);
+                        }
+                        Section::Cache => {
+                            let transcribing = langpacks.in_use.is_some();
+                            self.cache_section(
+                                ui,
+                                settings,
+                                caches,
+                                transcribing,
+                                &mut response.cache,
+                            );
                         }
                         Section::Shortcuts => {
                             response.changed |= self.shortcuts_section(ui, &mut settings.keymap);
@@ -180,6 +216,20 @@ impl SettingsDialog {
         ui.heading(t!("settings.section_transcript"));
         ui.label(t!("settings.transcript_intro"));
         ui.add_space(8.0);
+        if vv_session::transcript::parakeet_available() {
+            self.engine_choice(ui, langpacks);
+            if langpacks.engine() == Engine::Parakeet {
+                let note = match langpacks.default_language() {
+                    Some(language) => {
+                        t!("settings.engine_alignment_on", language = language.name)
+                    }
+                    None => t!("settings.engine_alignment_off"),
+                };
+                ui.label(egui::RichText::new(note).weak());
+                ui.add_space(4.0);
+            }
+        }
+        Self::model_memory(ui, langpacks);
         let default = langpacks.default_language().map(|l| l.code);
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("transcript_languages")
@@ -260,6 +310,236 @@ impl SettingsDialog {
                 ui.colored_label(crate::theme::ERROR, error);
             }
         });
+    }
+
+    fn model_memory(ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        use vv_session::transcript_models::Device;
+        if vv_session::transcript_models::gpu_available() {
+            ui.strong(t!("settings.transcribe_device"));
+            let device = langpacks.device();
+            ui.horizontal(|ui| {
+                if ui
+                    .radio(device == Device::Gpu, t!("settings.transcribe_gpu"))
+                    .on_hover_text(t!("settings.transcribe_gpu_hint"))
+                    .clicked()
+                {
+                    langpacks.set_device(Device::Gpu);
+                }
+                if ui
+                    .radio(device == Device::Cpu, t!("settings.transcribe_cpu"))
+                    .on_hover_text(t!("settings.transcribe_cpu_hint"))
+                    .clicked()
+                {
+                    langpacks.set_device(Device::Cpu);
+                }
+            });
+        }
+        let mut keep = langpacks.keep_loaded();
+        if ui
+            .checkbox(&mut keep, t!("settings.keep_models_loaded"))
+            .on_hover_text(t!("settings.keep_models_loaded_hint"))
+            .changed()
+        {
+            langpacks.set_keep_loaded(keep);
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The engine choice; the Parakeet model's download state sits next
+    /// to its radio, like a language row.
+    fn engine_choice(&mut self, ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        ui.strong(t!("settings.engine"));
+        let engine = langpacks.engine();
+        ui.horizontal(|ui| {
+            if ui
+                .radio(engine == Engine::Parakeet, t!("settings.engine_parakeet"))
+                .on_hover_text(t!("settings.engine_parakeet_hint"))
+                .clicked()
+            {
+                langpacks.set_engine(Engine::Parakeet);
+                // Picking it with no model there yet starts the download.
+                if !vv_session::transcript::parakeet_installed() {
+                    langpacks.download_parakeet(ui.ctx());
+                }
+            }
+            if engine == Engine::Parakeet {
+                self.parakeet_state(ui, langpacks);
+            }
+        });
+        if ui
+            .radio(engine == Engine::Ctc, t!("settings.engine_ctc"))
+            .clicked()
+        {
+            langpacks.set_engine(Engine::Ctc);
+        }
+        ui.add_space(8.0);
+    }
+
+    /// The Parakeet model's install state: size and Download, progress
+    /// and Cancel, or Remove behind a confirm and the `in_use` guard.
+    fn parakeet_state(&mut self, ui: &mut egui::Ui, langpacks: &mut Langpacks) {
+        if let Some((bytes, total)) = langpacks.parakeet_progress() {
+            ui.add(
+                egui::ProgressBar::new(bytes as f32 / total.max(1) as f32)
+                    .desired_width(160.0)
+                    .text(t!(
+                        "settings.transcript_downloading",
+                        done = bytes >> 20,
+                        total = total >> 20
+                    )),
+            );
+            if ui.button(t!("settings.transcript_cancel")).clicked() {
+                langpacks.cancel_parakeet();
+            }
+        } else if vv_session::transcript::parakeet_installed() {
+            if self.confirm_remove == Some(PARAKEET) {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            egui::RichText::new(t!("settings.transcript_confirm_remove"))
+                                .color(crate::theme::ERROR),
+                        )
+                        .clicked()
+                        && langpacks.in_use != Some(PARAKEET)
+                    {
+                        langpacks.remove_parakeet();
+                        self.confirm_remove = None;
+                    }
+                    if ui.button(t!("settings.transcript_cancel")).clicked() {
+                        self.confirm_remove = None;
+                    }
+                });
+            } else if ui
+                .add_enabled(
+                    langpacks.in_use != Some(PARAKEET),
+                    egui::Button::new(t!("settings.transcript_remove")),
+                )
+                .on_hover_text(t!("settings.transcript_remove_hint"))
+                .on_disabled_hover_text(t!("settings.engine_in_use"))
+                .clicked()
+            {
+                self.confirm_remove = Some(PARAKEET);
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(t!(
+                    "settings.transcript_size",
+                    size = format!(
+                        "{:.1}",
+                        vv_session::transcript::parakeet_size() as f64 / 1e9
+                    )
+                ))
+                .weak(),
+            );
+            if ui.button(t!("settings.transcript_download")).clicked() {
+                langpacks.download_parakeet(ui.ctx());
+            }
+        }
+    }
+
+    /// `transcribing`: the transcripts in use stay put.
+    fn cache_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &Settings,
+        caches: &mut DiskCaches,
+        transcribing: bool,
+        request: &mut CacheRequest,
+    ) {
+        use vv_media::disk_cache::{self, NAMES};
+        caches.measure_if_stale(ui.ctx());
+        ui.label(egui::RichText::new(t!("settings.cache_intro")).weak());
+        ui.add_space(8.0);
+        let in_use = |name| transcribing && name == "transcripts";
+        let hover = |busy: bool| {
+            if busy {
+                t!("settings.cache_busy")
+            } else {
+                t!("settings.cache_in_use")
+            }
+        };
+        egui::Grid::new("settings_caches")
+            .num_columns(3)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                for name in NAMES {
+                    ui.label(disk_caches::label(name));
+                    let locked = caches.clearing_any() || in_use(name);
+                    ui.horizontal(|ui| {
+                        let dir = disk_cache::dir(name).display().to_string();
+                        ui.add(egui::TextEdit::singleline(&mut dir.as_str()).desired_width(240.0))
+                            .on_hover_text(&dir);
+                        if ui
+                            .add_enabled(!locked, egui::Button::new("🗁"))
+                            .on_hover_text(t!("settings.cache_choose"))
+                            .on_disabled_hover_text(hover(caches.clearing_any()))
+                            .clicked()
+                        {
+                            request.pick_dir = Some(name);
+                        }
+                        if settings.cache_dirs.contains_key(name)
+                            && ui
+                                .add_enabled(!locked, egui::Button::new("⟲"))
+                                .on_hover_text(t!("settings.cache_reset"))
+                                .on_disabled_hover_text(hover(caches.clearing_any()))
+                                .clicked()
+                        {
+                            request.reset_dir = Some(name);
+                        }
+                    });
+                    let target = ClearTarget::One(name);
+                    let text = self.clear_text(target, caches.size(name), caches.is_clearing(name));
+                    if ui
+                        .add_enabled(!locked, egui::Button::new(text))
+                        .on_hover_text(t!("settings.cache_clear"))
+                        .on_disabled_hover_text(hover(caches.clearing_any()))
+                        .clicked()
+                    {
+                        self.click_clear(target, vec![name], request);
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        let locked = caches.clearing_any() || transcribing;
+        let text = self.clear_text(ClearTarget::All, caches.total(), caches.clearing_any());
+        if ui
+            .add_enabled(!locked, egui::Button::new(text))
+            .on_disabled_hover_text(hover(caches.clearing_any()))
+            .clicked()
+        {
+            self.click_clear(ClearTarget::All, NAMES.to_vec(), request);
+        }
+        if let Some(error) = &caches.error {
+            ui.add_space(4.0);
+            ui.colored_label(egui::Color32::YELLOW, error);
+        }
+    }
+
+    fn clear_text(&self, target: ClearTarget, size: Option<u64>, clearing: bool) -> String {
+        if clearing {
+            return t!("settings.cache_clearing").into_owned();
+        }
+        let size = size.map_or_else(|| "…".to_owned(), disk_caches::format_size);
+        match (target, self.confirm_clear == Some(target)) {
+            (_, true) => t!("settings.cache_confirm", size = size).into_owned(),
+            (ClearTarget::One(_), false) => format!("🗑 {size}"),
+            (ClearTarget::All, false) => t!("settings.cache_clear_all", size = size).into_owned(),
+        }
+    }
+
+    fn click_clear(
+        &mut self,
+        target: ClearTarget,
+        names: Vec<&'static str>,
+        request: &mut CacheRequest,
+    ) {
+        if self.confirm_clear == Some(target) {
+            self.confirm_clear = None;
+            request.clear = names;
+        } else {
+            self.confirm_clear = Some(target);
+        }
     }
 
     fn shortcuts_section(&mut self, ui: &mut egui::Ui, keymap: &mut Keymap) -> bool {
@@ -715,3 +995,7 @@ fn playback_section(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     });
     changed
 }
+
+#[cfg(test)]
+#[path = "tests/settings_dialog.rs"]
+mod tests;

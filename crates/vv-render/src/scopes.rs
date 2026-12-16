@@ -215,7 +215,7 @@ impl Scopes {
             pass.set_bind_group(0, &draw, &[]);
             pass.dispatch_workgroups(out_w.div_ceil(8), out_h.div_ceil(8), 1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         output
     }
 

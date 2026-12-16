@@ -2762,6 +2762,41 @@ fn the_chroma_key_removes_its_color_and_keeps_the_others() {
     );
 }
 
+/// Each pass picks its pipeline from its own filters: the key works on both
+/// sides of a blur, and between two of them.
+#[test]
+fn the_chroma_key_is_applied_wherever_it_sits_around_blurs() {
+    let compositor = Compositor::new_headless();
+    let green = vv_core::Rgba::from_hex("#00FF00").unwrap();
+    let frame = solid_frame(16, 16, 182, 30, 12, ColorMatrix::Bt709, false);
+    let soften = blur(vv_core::FilterKind::GaussianBlur, 2.0);
+    let key = chroma_key(green);
+    for filters in [
+        vec![key, soften],
+        vec![soften, key],
+        vec![soften, key, soften],
+    ] {
+        let out = compositor.render_layers(
+            &[
+                Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+                Layer {
+                    filters: &filters,
+                    ..Layer::new(
+                        LayerContent::Video {
+                            frame: frame.as_yuv_frame(),
+                            source_size: (16, 16),
+                        },
+                        Transform::default(),
+                    )
+                },
+            ],
+            OutputFrame::exact(16, 16),
+        );
+        // The middle pixel, away from the soft edges of the blur.
+        assert_close_rgba(out.as_chunks::<4>().0[8 * 16 + 8], [0, 0, 255, 255]);
+    }
+}
+
 #[test]
 fn the_chroma_key_softness_leaves_a_partial_alpha_near_the_tolerance() {
     let compositor = Compositor::new_headless();
