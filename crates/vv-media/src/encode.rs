@@ -627,7 +627,6 @@ fn open_video_encoder(
 unsafe fn attach_vulkan_frames(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
 ) -> Result<(), crate::MediaError> {
-    use ash::vk;
     use ffmpeg::ffi;
     let check = |ret: i32| {
         if ret < 0 {
@@ -655,10 +654,6 @@ unsafe fn attach_vulkan_frames(
             .into());
         }
         let frames_ctx = &mut *((*frames).data as *mut ffi::AVHWFramesContext);
-        frames_ctx.format = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
-        frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
-        frames_ctx.width = (*ctx).width;
-        frames_ctx.height = (*ctx).height;
         let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
         let device = &*(*frames_ctx.device_ctx)
             .hwctx
@@ -672,12 +667,18 @@ unsafe fn attach_vulkan_frames(
             .iter()
             .any(|name| std::ffi::CStr::from_ptr(*name) == ash::khr::video_maintenance1::NAME)
         {
+            use ash::vk;
+
             // Mutable-format images can be incompatible with the H.264 encode profile.
             let usage =
                 vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
             vulkan.usage = usage.as_raw() as _;
             vulkan.img_flags = vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR.as_raw();
         }
+        frames_ctx.format = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
+        frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+        frames_ctx.width = (*ctx).width;
+        frames_ctx.height = (*ctx).height;
         if let Err(e) = check(ffi::av_hwframe_ctx_init(frames)) {
             ffi::av_buffer_unref(&mut frames);
             return Err(e);
