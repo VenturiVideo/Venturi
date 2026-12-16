@@ -1004,9 +1004,7 @@ impl VenturiApp {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen_center)
             .show(ui.ctx(), |ui| {
-                let details_id = egui::Id::new("export_details_open");
-                let mut details = ui.data(|d| d.get_temp::<bool>(details_id).unwrap_or(false));
-                ui.set_width(520.0);
+                ui.set_width(EXPORT_DETAILS_WIDTH);
                 if let Some(name) = &file_name {
                     ui.label(egui::RichText::new(name).strong());
                     ui.add_space(4.0);
@@ -1039,30 +1037,15 @@ impl VenturiApp {
                 }
 
                 ui.add_space(6.0);
-                let toggle = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let side = ui.spacing().icon_width;
-                        let (_, icon) =
-                            ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
-                        let openness = ui.ctx().animate_bool(details_id, details);
-                        egui::collapsing_header::paint_default_icon(ui, openness, &icon);
-                        let label = ui.add(
-                            egui::Label::new(t!("project.export_details"))
-                                .selectable(false)
-                                .sense(egui::Sense::click()),
-                        );
-                        icon.union(label)
-                    })
-                    .inner
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if toggle.clicked() {
-                    details = !details;
-                    ui.data_mut(|d| d.insert_temp(details_id, details));
-                }
-                if details {
-                    ui.add_space(4.0);
-                    pipeline.show(ui);
+                let details = egui::CollapsingHeader::new(t!("project.export_details"))
+                    .id_salt("export_details_open")
+                    .show_background(true)
+                    .show_unindented(ui, |ui| {
+                        ui.add_space(4.0);
+                        pipeline.show(ui);
+                    });
+                if details.header_response.clicked() {
+                    details.header_response.request_focus();
                 }
 
                 ui.add_space(6.0);
@@ -1321,6 +1304,8 @@ fn otio_warning_text(warning: &vv_core::OtioWarning) -> String {
     .into_owned()
 }
 
+const EXPORT_DETAILS_WIDTH: f32 = 520.0;
+
 struct StageRow {
     name: std::borrow::Cow<'static, str>,
     accelerator: Option<String>,
@@ -1353,35 +1338,64 @@ impl PipelineRows {
         let percent = |share: Option<f64>| {
             share.map_or_else(|| "—".to_owned(), |share| format!("{:.0}%", share * 100.0))
         };
-        let right = |ui: &mut egui::Ui, text: egui::RichText| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(text)
-            })
+        let cell = |ui: &mut egui::Ui, width, layout, text| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.spacing().interact_size.y),
+                layout,
+                |ui| {
+                    ui.set_width(width);
+                    ui.add(egui::Label::new(text).truncate().selectable(false))
+                },
+            )
             .inner
         };
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        // The five columns and four gutters fit the progress bar above them.
+        let [
+            stage_width,
+            device_width,
+            speed_width,
+            busy_width,
+            copy_width,
+        ] = [88.0, 106.0, 88.0, 98.0, 108.0];
 
         egui::Grid::new("export_stages")
             .num_columns(5)
-            .spacing([18.0, 5.0])
+            .spacing([8.0, 5.0])
             .striped(true)
             .show(ui, |ui| {
-                ui.weak(t!("project.export_col_stage"));
-                ui.weak(t!("project.export_col_device"));
-                for (title, hint) in [
+                let heading = |text| egui::RichText::new(text).weak();
+                cell(
+                    ui,
+                    stage_width,
+                    left,
+                    heading(t!("project.export_col_stage")),
+                );
+                cell(
+                    ui,
+                    device_width,
+                    left,
+                    heading(t!("project.export_col_device")),
+                );
+                for (width, title, hint) in [
                     (
+                        speed_width,
                         t!("project.export_col_speed"),
                         t!("project.export_col_speed_hint"),
                     ),
                     (
+                        busy_width,
                         t!("project.export_col_busy"),
                         t!("project.export_col_busy_hint"),
                     ),
                     (
+                        copy_width,
                         t!("project.export_col_copy"),
                         t!("project.export_col_copy_hint"),
                     ),
                 ] {
-                    right(ui, egui::RichText::new(title).weak()).on_hover_text(hint);
+                    cell(ui, width, right, heading(title)).on_hover_text(hint);
                 }
                 ui.end_row();
 
@@ -1391,22 +1405,42 @@ impl PipelineRows {
                         Some(color) => text.color(color),
                         None => text,
                     };
-                    ui.label(tint(egui::RichText::new(stage.name.as_ref())));
-                    ui.label(stage.accelerator.as_deref().unwrap_or("—"));
-                    for figure in [
-                        fps_text(stage.fps),
-                        percent(stage.busy_share),
-                        percent(stage.copy_share),
+                    cell(
+                        ui,
+                        stage_width,
+                        left,
+                        tint(egui::RichText::new(stage.name.as_ref())),
+                    )
+                    .on_hover_text(stage.name.as_ref());
+                    let accelerator = stage.accelerator.as_deref().unwrap_or("—");
+                    cell(ui, device_width, left, egui::RichText::new(accelerator))
+                        .on_hover_text(accelerator);
+                    for (width, figure) in [
+                        (speed_width, fps_text(stage.fps)),
+                        (busy_width, percent(stage.busy_share)),
+                        (copy_width, percent(stage.copy_share)),
                     ] {
-                        right(ui, tint(egui::RichText::new(figure).monospace()));
+                        cell(
+                            ui,
+                            width,
+                            right,
+                            tint(egui::RichText::new(figure).monospace()),
+                        );
                     }
                     ui.end_row();
                 }
 
-                ui.strong(t!("project.export_stage_output"));
-                ui.label("");
-                right(
+                cell(
                     ui,
+                    stage_width,
+                    left,
+                    egui::RichText::new(t!("project.export_stage_output")).strong(),
+                );
+                cell(ui, device_width, left, egui::RichText::new(""));
+                cell(
+                    ui,
+                    speed_width,
+                    right,
                     egui::RichText::new(fps_text(self.output_fps))
                         .monospace()
                         .strong(),

@@ -52,9 +52,19 @@ fn the_export_details_table_keeps_its_texts_apart() {
     };
     let ctx = egui::Context::default();
     let mut texts = Vec::new();
+    let mut table_width = 0.0;
     // A grid settles its column widths over the first frames.
     for _ in 0..3 {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| rows.show(ui));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            table_width = ui
+                .vertical(|ui| {
+                    ui.set_width(EXPORT_DETAILS_WIDTH);
+                    rows.show(ui);
+                })
+                .response
+                .rect
+                .width();
+        });
         texts.clear();
         for clipped in &output.shapes {
             text_rects(&clipped.shape, &mut texts);
@@ -62,6 +72,7 @@ fn the_export_details_table_keeps_its_texts_apart() {
         output.textures_delta.clear();
     }
 
+    assert!(table_width <= EXPORT_DETAILS_WIDTH + 0.5, "{table_width}");
     assert!(texts.len() >= 5 + 3 * 5 + 2 + 2, "{} texts", texts.len());
     for (i, (a, rect_a)) in texts.iter().enumerate() {
         for (b, rect_b) in &texts[i + 1..] {
