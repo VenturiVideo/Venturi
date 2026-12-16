@@ -1908,17 +1908,22 @@ fn shown_sizes_within(
         let fit = (tw / sw as f64).min(th / sh as f64);
         // Adjustments above zoom into the composite: per track the largest
         // over the clip's span, nested ones multiply.
-        let mut above: HashMap<usize, f64> = HashMap::new();
+        let mut above: HashMap<usize, (f64, FrameIdx)> = HashMap::new();
         for (adj_track, adj) in &adjustments {
-            if *adj_track > track_index
-                && adj.timeline_start < clip.timeline_end()
-                && clip.timeline_start < adj.timeline_end()
-            {
-                let zoom = above.entry(*adj_track).or_insert(f64::MIN_POSITIVE);
+            let covered = adj.timeline_end().min(clip.timeline_end())
+                - adj.timeline_start.max(clip.timeline_start);
+            if *adj_track > track_index && covered > 0 {
+                let (zoom, frames) = above.entry(*adj_track).or_insert((f64::MIN_POSITIVE, 0));
                 *zoom = zoom.max(max_zoom(&adj.effects.transform));
+                *frames += covered;
             }
         }
-        let adjustment_zoom: f64 = above.values().product();
+        // Where a track's adjustments leave the clip uncovered, it shows unzoomed.
+        let span = clip.timeline_end() - clip.timeline_start;
+        let adjustment_zoom: f64 = above
+            .values()
+            .map(|&(zoom, frames)| if frames < span { zoom.max(1.0) } else { zoom })
+            .product();
         let factor = fit * max_zoom(&clip.effects.transform) * adjustment_zoom * scale;
         let stepped = 2f64.powf((factor.log2() * 2.0).ceil() / 2.0);
         let size = if stepped >= 1.0 {

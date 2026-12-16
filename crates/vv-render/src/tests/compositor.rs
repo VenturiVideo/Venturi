@@ -3166,6 +3166,56 @@ fn a_title_under_a_zoomed_adjustment_is_rasterized_larger() {
     assert_eq!(compositor.title_raster_size(zoomed(1.9)), (320, 180));
     assert_eq!(compositor.title_raster_size(zoomed(0.5)), (160, 90));
     assert_eq!(compositor.title_raster_size(zoomed(10.0)), (640, 360));
+    let stretched = output.through(&Transform {
+        zoom: [4.0, 0.25],
+        ..Transform::default()
+    });
+    assert_eq!(compositor.title_raster_size(stretched), (640, 360));
+}
+
+#[test]
+fn partial_adjustments_past_the_fold_budget_look_as_if_folded() {
+    let compositor = Compositor::new_headless();
+    let output = OutputFrame::exact(64, 64);
+    let tilted = |i: u8| Transform {
+        zoom: [1.1, 1.1],
+        rotation: 5.0 * f32::from(i),
+        ..Transform::default()
+    };
+    let mut layers = vec![
+        Layer::new(LayerContent::Solid(BLUE), Transform::default()),
+        red_box([16.0, 16.0, 16.0, 16.0]),
+    ];
+    layers.extend((0..6).map(|i| adjustment(tilted(i), 0.5, &[])));
+    let render = |limit| {
+        FOLD_LIMIT.set(limit);
+        FOLDS_DONE.set(0);
+        let frame = compositor.render_layers(&layers, output);
+        FOLD_LIMIT.set(MAX_FOLDS);
+        (frame, FOLDS_DONE.get())
+    };
+    let (unbounded, all_folds) = render(u32::MAX);
+    let (bounded, folds) = render(4);
+    assert_eq!(all_folds, 63, "each partial one recomposes all below it");
+    assert!(folds <= 4, "{folds} folds");
+    let (unbounded, bounded) = (unbounded.as_chunks::<4>().0, bounded.as_chunks::<4>().0);
+    let within = |a: [u8; 4], b: [u8; 4], by: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= by);
+    let mut compared = 0;
+    for y in 1..63 {
+        for x in 1..63 {
+            let at = |dx: i32, dy: i32| unbounded[((y + dy) * 64 + x + dx) as usize];
+            if (-1..=1).all(|dy| (-1..=1).all(|dx| within(at(dx, dy), at(0, 0), 3))) {
+                compared += 1;
+                let (u, b) = (at(0, 0), bounded[(y * 64 + x) as usize]);
+                assert!(
+                    within(u, b, 4),
+                    "({x}, {y}): folded {u:?}, past the budget {b:?}"
+                );
+            }
+        }
+    }
+    // The rotated copies leave many edges.
+    assert!(compared > 64 * 64 / 5, "only {compared} smooth pixels");
 }
 
 /// Quality (PSNR against the same zoom on the clip) and cost of zoomed

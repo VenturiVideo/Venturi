@@ -230,7 +230,7 @@ impl WorkSpace {
         // Output pixels per source texel at zoom 1.
         let fit_scale = (output.width as f32 / sw).min(output.height as f32 / sh);
         let zoom = (transform.zoom[0].abs().max(transform.zoom[1].abs())
-            * output.view.magnification())
+            * output.view.max_magnification(output))
         .max(1.0);
         // No more texels than the output shows.
         let scale = (fit_scale * zoom).min(1.0);
@@ -473,6 +473,19 @@ impl View {
     fn magnification(&self) -> f32 {
         let [a, b] = self.linear;
         1.0 / (a[0] * b[1] - a[1] * b[0]).abs().sqrt().max(1e-6)
+    }
+
+    /// Like `magnification`, along the most magnified direction: what a
+    /// raster of the frame needs to stay sharp under a non-uniform zoom.
+    fn max_magnification(&self, output: OutputFrame) -> f32 {
+        let aspect = output.width as f32 / output.height.max(1) as f32;
+        let [a, b] = self.linear;
+        // In pixels, where uv is stretched by the aspect ratio.
+        let m = [a[0], a[1] * aspect, b[0] / aspect, b[1]];
+        let squares: f32 = m.iter().map(|v| v * v).sum();
+        let det = m[0] * m[3] - m[1] * m[2];
+        let smallest = (squares - (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0;
+        1.0 / smallest.max(0.0).sqrt().max(1e-6)
     }
 
     fn uniform(&self) -> [[f32; 4]; 2] {
@@ -1104,6 +1117,61 @@ const MAX_POOLED: usize = 32;
 /// uploaded every frame.
 const MAX_TITLE_MAGNIFICATION: f32 = 4.0;
 const MAX_TITLE_PIXELS: f32 = 7680.0 * 4320.0;
+
+/// Folds per output frame. A partial adjustment (not opaque, masked or
+/// blended) recomposes the whole stack below it, folds included: 2^n for n
+/// of them. Past the budget, adjustments are drawn over the composed stack
+/// as before folding existed, softer.
+const MAX_FOLDS: u32 = 16;
+
+thread_local! {
+    /// Folds left to the outermost composition on this thread.
+    static FOLDS_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOLD_LIMIT: Cell<u32> = const { Cell::new(MAX_FOLDS) };
+    static FOLDS_DONE: Cell<u32> = const { Cell::new(0) };
+}
+
+struct FoldBudget {
+    outermost: bool,
+}
+
+impl FoldBudget {
+    fn enter() -> Self {
+        let outermost = FOLDS_LEFT.get().is_none();
+        if outermost {
+            #[cfg(test)]
+            let limit = FOLD_LIMIT.get();
+            #[cfg(not(test))]
+            let limit = MAX_FOLDS;
+            FOLDS_LEFT.set(Some(limit));
+        }
+        Self { outermost }
+    }
+
+    /// All `n`, or none if fewer are left.
+    fn take(&self, n: u32) -> bool {
+        let left = FOLDS_LEFT.get().unwrap_or(0);
+        let enough = left >= n;
+        if enough {
+            FOLDS_LEFT.set(Some(left - n));
+            #[cfg(test)]
+            FOLDS_DONE.set(FOLDS_DONE.get() + n);
+        }
+        enough
+    }
+}
+
+impl Drop for FoldBudget {
+    fn drop(&mut self) {
+        if self.outermost {
+            FOLDS_LEFT.set(None);
+        }
+    }
+}
 
 fn take_sized(
     pool: &mut Vec<wgpu::Texture>,
@@ -1805,12 +1873,22 @@ impl Compositor {
         output: OutputFrame,
         clear: wgpu::Color,
     ) -> wgpu::Texture {
-        // A blurring adjustment reads the whole frame of its stack: below a
-        // folded one, it is composed in that frame and drawn through it.
+        let budget = FoldBudget::enter();
+        // What an adjustment hides entirely need not be composed onto the target.
+        let hidden = layers
+            .iter()
+            .rposition(|l| {
+                folds(l) && l.opacity >= 1.0 && l.masks.is_empty() && l.blend == BlendMode::Normal
+            })
+            .unwrap_or(0);
+        let fold = budget.take(layers[hidden..].iter().filter(|l| folds(l)).count() as u32);
+        // A blurring adjustment reads the whole frame of its stack, and so
+        // does one drawn over it unfolded: below a folded one, it is
+        // composed in that frame and drawn through it.
         if output.view != View::default()
-            && let Some(last) = layers
-                .iter()
-                .rposition(|l| matches!(l.content, LayerContent::Adjustment) && blurs(l))
+            && let Some(last) = layers.iter().rposition(|l| {
+                matches!(l.content, LayerContent::Adjustment) && blurs(l) || !fold && folds(l)
+            })
         {
             let flat = self.compose(&layers[..=last], output.unviewed(), clear);
             let flattened = Layer::new(
@@ -1839,15 +1917,10 @@ impl Compositor {
             );
         }
         let mut first = true;
-        // What an adjustment hides entirely need not be composed onto the target.
-        let start = layers
-            .iter()
-            .rposition(|l| {
-                folds(l) && l.opacity >= 1.0 && l.masks.is_empty() && l.blend == BlendMode::Normal
-            })
-            .unwrap_or(0);
+        // Unfolded, an adjustment draws the stack below it.
+        let start = if fold { hidden } else { 0 };
         for (i, layer) in layers.iter().enumerate().skip(start) {
-            let folded = folds(layer)
+            let folded = (fold && folds(layer))
                 .then(|| self.compose(&layers[..i], output.through(&layer.transform), clear));
             self.compose_layer(
                 &mut rec,
@@ -1870,9 +1943,12 @@ impl Compositor {
     fn title_raster_size(&self, output: OutputFrame) -> (u32, u32) {
         let (w, h) = (output.width.max(1) as f32, output.height.max(1) as f32);
         let max_side = self.device.limits().max_texture_dimension_2d as f32;
+        let magnification = output
+            .view
+            .max_magnification(output)
+            .min(MAX_TITLE_MAGNIFICATION);
         // Quarter steps: a keyframed zoom reuses the cached rasters.
-        let factor = ((output.view.magnification().min(MAX_TITLE_MAGNIFICATION) * 4.0).ceil()
-            / 4.0)
+        let factor = ((magnification * 4.0).ceil() / 4.0)
             .min(max_side / w.max(h))
             .min((MAX_TITLE_PIXELS / (w * h)).sqrt())
             .max(1.0);

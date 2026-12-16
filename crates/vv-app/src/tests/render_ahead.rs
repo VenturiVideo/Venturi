@@ -4851,6 +4851,35 @@ fn an_adjustment_zoom_above_a_clip_raises_its_size() {
 }
 
 #[test]
+fn an_adjustment_zoom_out_lowers_the_size_only_if_it_covers_the_whole_clip() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |frames| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(2),
+            vv_core::ClipSource::Adjustment,
+            0,
+            frames,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |adjustment| {
+        let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+        timeline.tracks.push(video_track(vec![adjustment]));
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    assert_eq!(size_under(zoomed_out(100)), (960, 540));
+    assert_eq!(size_under(zoomed_out(50)), (1920, 1080));
+}
+
+#[test]
 fn shown_sizes_never_grow_a_media_above_its_own_size() {
     let mut project = Project::default();
     let media = video_media(&mut project, 640, 360);
