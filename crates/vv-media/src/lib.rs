@@ -6,6 +6,7 @@ pub mod audio;
 pub mod audio_file;
 pub mod cache;
 pub mod decode;
+pub mod disk_cache;
 pub mod encode;
 pub mod hw;
 pub mod probe;
@@ -17,10 +18,13 @@ pub use audio::{
     AudioBuffer, decode_audio_streams_from, decode_audio_streams_streaming,
     decode_audio_streams_tracked, decode_audio_track,
 };
-pub use cache::{Served, SharedFrameCache, WantedRange};
-pub use decode::{Chroma, ColorMatrix, Decoder, FrameYuv420, yuv420_frame_bytes};
-pub use encode::{AudioCodec, AudioSettings, Encoder, VideoCodec, VideoSettings};
-pub use hw::{HwDevice, HwPriority};
+pub use cache::{CachedFrame, GpuFrame, Served, SharedFrameCache, WantedRange};
+pub use decode::{Chroma, ColorMatrix, DecodedFrame, Decoder, FrameYuv420, yuv420_frame_bytes};
+pub use encode::{AudioCodec, AudioSettings, Encoder, EncoderFrames, VideoCodec, VideoSettings};
+pub use hw::{
+    ExternalVulkanDevice, HwDevice, HwFrame, HwPriority, SharedVulkanDevice, VulkanImageLock,
+    VulkanImageState, wrap_vulkan_device,
+};
 pub use probe::{
     AUDIO_EXTENSIONS, AUDIO_ONLY_FPS, AudioStreamInfo, IMAGE_EXTENSIONS, IMAGE_FPS,
     VIDEO_EXTENSIONS, audio_streams, content_fingerprint, is_image_path, is_media_path, probe,
@@ -44,15 +48,9 @@ pub enum MediaError {
     Io(#[from] std::io::Error),
 }
 
-/// Global cache directory `$XDG_CACHE_HOME/venturi/<name>` (or
-/// `~/.cache/...`, or the system temp dir without `HOME`).
+/// Folder of cache `name`: see `disk_cache`.
 pub fn cache_dir(name: &str) -> std::path::PathBuf {
-    use std::path::PathBuf;
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("venturi").join(name)
+    disk_cache::dir(name)
 }
 
 /// Test fixture (vv-app's too): generates `output` with the ffmpeg CLI.

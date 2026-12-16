@@ -43,9 +43,9 @@ fn auto_on_a_hybrid_laptop_decodes_on_the_integrated_gpu() {
 }
 
 #[test]
-fn auto_on_an_nvidia_desktop_prefers_nvdec_then_vulkan() {
+fn auto_on_an_nvidia_desktop_prefers_vulkan_then_nvdec() {
     let devices = resolve(HwDecodeMode::Auto, &[lavapipe(), nvidia()], false);
-    assert_eq!(devices, [HwDevice::Cuda, vulkan(&nvidia())]);
+    assert_eq!(devices, [vulkan(&nvidia()), HwDevice::Cuda]);
 }
 
 #[test]

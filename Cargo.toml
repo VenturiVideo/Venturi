@@ -16,7 +16,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-version = "0.8.6"
+version = "0.8.8"
 license = "GPL-3.0-or-later"
 
 [workspace.lints.clippy]
@@ -36,3 +36,10 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Release-like speed without the single-threaded LTO build.
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

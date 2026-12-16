@@ -6,6 +6,7 @@ use vv_session::{JobId, OtioMerged, Session, SessionEvent};
 
 use crate::ids::{self, key_to_string};
 use crate::json::*;
+use crate::progress::Progress;
 use crate::tools::*;
 use crate::{edit_tools, media_tools};
 
@@ -108,14 +109,15 @@ impl Pending {
     }
 }
 
-pub fn dispatch(session: &mut Session, call: ToolCall) -> Dispatch {
+pub fn dispatch(session: &mut Session, call: ToolCall, progress: Progress) -> Dispatch {
     match call {
         ToolCall::ImportMedia(args) => import_media(session, args),
         ToolCall::ImportOtio(args) => import_otio(session, args),
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
-        ToolCall::Transcribe(args) => media_tools::transcribe(session, args),
-        ToolCall::FindSilences(args) => media_tools::find_silences(session, args),
+        ToolCall::Transcribe(args) => media_tools::transcribe(session, args, progress),
+        ToolCall::FindSilences(args) => media_tools::find_silences(session, args, progress),
+        ToolCall::CutWords(args) => media_tools::cut_words(session, args, progress),
         call => Dispatch::Handled(run(session, call)),
     }
 }
@@ -228,7 +230,8 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::RenderFrame(_)
         | ToolCall::GetAudioLevels(_)
         | ToolCall::Transcribe(_)
-        | ToolCall::FindSilences(_) => Err(ToolError("deferred call run as immediate".into())),
+        | ToolCall::FindSilences(_)
+        | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
     }
 }
 

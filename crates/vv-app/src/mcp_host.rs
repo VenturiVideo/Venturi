@@ -305,8 +305,12 @@ fn handle_request(
         }
         _ => {}
     }
-    let McpRequest { call, reply: to } = request;
-    match vv_mcp::dispatch(session, call) {
+    let McpRequest {
+        call,
+        reply: to,
+        progress,
+    } = request;
+    match vv_mcp::dispatch(session, call, progress) {
         Dispatch::Handled(result) => {
             let _ = to.send(result);
         }

@@ -222,7 +222,7 @@ fn timeline_audio_levels_wait_for_the_plugin_scan() {
     };
 
     vv_plugin::set_scanning(true);
-    let Dispatch::Handled(refused) = dispatch(&mut session, levels()) else {
+    let Dispatch::Handled(refused) = dispatch(&mut session, levels(), Progress::default()) else {
         panic!("levels must be refused before rendering");
     };
     assert_eq!(
@@ -294,7 +294,7 @@ fn export_runs_in_the_background_and_reports_its_state() {
         "no export \"999\""
     );
     assert!(matches!(
-        dispatch(&mut session, ToolCall::GetProject),
+        dispatch(&mut session, ToolCall::GetProject, Progress::default()),
         crate::Dispatch::Handled(Ok(_))
     ));
 }
@@ -316,16 +316,6 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
         detail: None,
         pause: None,
     };
-    assert_eq!(
-        error(
-            &mut session,
-            ToolCall::Transcribe(TranscribeArgs {
-                language: Some("xx".into()),
-                ..args(&audio, None, None, None)
-            })
-        ),
-        "no model for `xx`: pass one of en, es, fr, de, it, pt, nl, pl, ru, hu, el"
-    );
     assert_eq!(
         error(
             &mut session,
@@ -398,6 +388,31 @@ fn transcribe_refuses_what_it_cannot_transcribe() {
     );
 }
 
+#[test]
+fn transcript_language_depends_on_the_engine() {
+    use vv_session::transcript::Engine;
+    assert_eq!(
+        transcript_language(Engine::Ctc, Some("xx")).err().unwrap(),
+        "no model for `xx`: pass one of en, es, fr, de, it, pt, nl, pl, ru, hu, el"
+    );
+    assert!(
+        transcript_language(Engine::Parakeet, Some("sv"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        transcript_language(Engine::Parakeet, None)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        transcript_language(Engine::Ctc, Some("it"))
+            .unwrap()
+            .map(|l| l.code),
+        Some("it")
+    );
+}
+
 /// Times in frames.
 fn word(start: f64, end: f64, text: &str, confidence: f32) -> FrameWord {
     FrameWord {
@@ -458,6 +473,73 @@ fn transcript_comes_as_phrases_or_word_tuples() {
     );
 }
 
+fn spell(texts: &[&str]) -> Vec<String> {
+    plain_spellings(texts.iter().copied())
+}
+
+#[test]
+fn guessed_punctuation_is_stripped_from_word_ends() {
+    assert_eq!(
+        spell(&[
+            "prima,",
+            "poi",
+            "completamente...",
+            "fine…",
+            "davvero?!",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]),
+        [
+            "prima",
+            "poi",
+            "completamente",
+            "fine",
+            "davvero",
+            "main.tf",
+            "l'indirizzo",
+            "end-to-end"
+        ]
+    );
+}
+
+#[test]
+fn the_unheard_marker_is_kept_as_is() {
+    assert_eq!(spell(&["io.", "[?]", "Rimuovo"]), ["io", "[?]", "rimuovo"]);
+}
+
+#[test]
+fn a_capital_after_a_guessed_sentence_end_is_lowercased() {
+    assert_eq!(
+        spell(&["E", "se", "io.", "Rimuovo", "preso.", "Perdo,", "cancello"]),
+        ["e", "se", "io", "rimuovo", "preso", "perdo", "cancello"]
+    );
+    assert_eq!(spell(&["stato.", "È", "così"]), ["stato", "è", "così"]);
+}
+
+#[test]
+fn acronyms_mixed_case_and_mid_sentence_names_keep_their_case() {
+    assert_eq!(
+        spell(&[
+            "file.",
+            "TF",
+            "con",
+            "Terraform.",
+            "OpenTofu",
+            "e",
+            "Debian"
+        ]),
+        ["file", "TF", "con", "Terraform", "OpenTofu", "e", "Debian"]
+    );
+    // A comma is no sentence end.
+    assert_eq!(spell(&["Roma,", "Milano"]), ["roma", "Milano"]);
+}
+
+#[test]
+fn a_punctuation_only_word_is_left_empty_and_still_ends_the_sentence() {
+    assert_eq!(spell(&["fine", "...", "Poi"]), ["fine", "", "poi"]);
+}
+
 /// Synthesized speech with pauses at 0–1.04 s, 2.87–4.27 s and 5.41 s–end.
 fn speech_fixture() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../vv-session/src/tests/fixtures/speech.opus")
@@ -469,6 +551,7 @@ fn silences(timeline: &str) -> FindSilencesArgs {
         if_revision: None,
         track: None,
         clip_ids: None,
+        language: None,
         threshold: None,
         min_silence_secs: None,
         head_secs: None,
@@ -586,4 +669,83 @@ fn find_silences_refuses_what_it_cannot_analyze() {
         })
         .mutates()
     );
+}
+
+fn cut_words(timeline: &str) -> CutWordsArgs {
+    CutWordsArgs {
+        timeline_id: timeline.into(),
+        if_revision: None,
+        track: None,
+        language: None,
+        remove: Vec::new(),
+        max_pause: None,
+    }
+}
+
+#[test]
+fn cut_words_refuses_bad_arguments() {
+    let mut session = Session::default();
+    let timeline = ok(&mut session, ToolCall::CreateTimeline(create("T")))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call = |args| ToolCall::CutWords(args);
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                track: Some("V1".into()),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`track` must be an audio track (A1, A2, ...)"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                max_pause: Some(0.0),
+                ..cut_words(&timeline)
+            })
+        ),
+        "`max_pause` must be more than 0"
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            call(CutWordsArgs {
+                remove: vec![[5, 5]],
+                ..cut_words(&timeline)
+            })
+        ),
+        "invalid range [5, 5)"
+    );
+    assert_eq!(
+        error(&mut session, call(cut_words(&timeline))),
+        "no audio clip of a media file to analyze"
+    );
+    assert!(call(cut_words(&timeline)).mutates());
+}
+
+#[test]
+fn repeats_come_as_frame_pairs_and_text() {
+    let mut value = json!({});
+    let words = [
+        (0.4, 10.2, "then"),
+        (10.2, 20.6, "then"),
+        (30.0, 40.0, "go"),
+    ];
+    add_repeats(&mut value, words, 25.0);
+    assert_eq!(value["repeat_fields"], json!(["earlier", "later", "text"]));
+    assert_eq!(value["repeats"], json!([[[0, 11], [10, 21], "then"]]));
+
+    let mut none = json!({});
+    add_repeats(&mut none, [(0.0, 10.0, "go")], 25.0);
+    assert_eq!(none["repeats"], json!([]));
+}
+
+#[test]
+fn analyzing_the_speech_hardly_weighs_on_a_transcription() {
+    let never_analyzed = (u64::MAX, 0);
+    assert_eq!(analysis_cost(never_analyzed, 3600.0), 36.0);
 }

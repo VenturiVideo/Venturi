@@ -139,7 +139,7 @@ fn x264_passes_the_color_check() {
 fn vulkan_upload_keeps_its_picture_when_the_next_one_is_written() {
     use ffmpeg::ffi;
     let (width, height) = (3840, 2160);
-    let Ok(mut frames) = vulkan_frames(width, height) else {
+    let Ok((mut frames, _)) = vulkan_frames(width, height, None) else {
         eprintln!("no Vulkan device here: skipped");
         return;
     };
