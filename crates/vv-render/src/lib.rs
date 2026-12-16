@@ -8,7 +8,7 @@ pub mod text;
 
 pub use compositor::{
     Compositor, Layer, LayerContent, OutputFrame, PooledTexture, YuvChroma, YuvFrame,
-    device_limits, fit_output_size,
+    device_limits, fit_output_size, take_copy_time,
 };
 pub use scopes::{ScopeKind, Scopes};
 /// Re-exported: whoever owns a texture for `LayerContent::Texture` must use the

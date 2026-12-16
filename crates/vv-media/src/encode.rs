@@ -256,6 +256,7 @@ struct VideoState {
     /// Staging frame of the encoders that take GPU frames (Vulkan): they
     /// accept NV12, not three-plane I420.
     nv12: Option<ffmpeg::frame::Video>,
+    upload_time: std::time::Duration,
 }
 
 struct AudioState {
@@ -405,6 +406,7 @@ impl Encoder {
             ost_time_base: video_ost_time_base,
             next_pts: 0,
             nv12,
+            upload_time: std::time::Duration::ZERO,
         };
 
         let audio = audio_state.map(|mut state| {
@@ -413,6 +415,12 @@ impl Encoder {
         });
 
         Ok(Self { octx, video, audio })
+    }
+
+    /// Time spent so far bringing frames to GPU memory: only for the
+    /// encoders that take GPU frames, NVENC uploads inside `send_frame`.
+    pub fn upload_time(&self) -> std::time::Duration {
+        self.video.upload_time
     }
 
     /// `i420`: dense and consecutive Y, U, V planes, chroma `(w+1)/2 x (h+1)/2`
@@ -429,7 +437,10 @@ impl Encoder {
             Some(nv12) => {
                 fill_plane(nv12, 0, luma, width);
                 interleave_chroma(nv12, u, v, chroma_width);
-                upload(&video.encoder, nv12)?
+                let start = std::time::Instant::now();
+                let gpu = upload(&video.encoder, nv12)?;
+                video.upload_time += start.elapsed();
+                gpu
             }
             None => {
                 let mut yuv =
