@@ -156,6 +156,10 @@ pub(crate) fn forward_to_root(
         .data_mut(|d| d.remove_temp::<Forwarded>(Id::new("panel-forwarded")))
         .unwrap_or_default();
     use crate::settings::Action;
+    // A queued transcript Delete must never become a timeline Delete.
+    if raw.focused && forwarded.source == Some("properties") && transcript_text {
+        forwarded = Forwarded::default();
+    }
     for event in forwarded.editing {
         let Event::Key { key, modifiers, .. } = event else {
             continue;

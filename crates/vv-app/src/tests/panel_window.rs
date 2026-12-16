@@ -418,3 +418,42 @@ fn detached_text_forwards_only_configured_save_commands() {
         );
     }
 }
+
+#[test]
+fn returning_to_the_root_does_not_redirect_a_queued_transcript_delete() {
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let mut app = crate::VenturiApp::default();
+    app.settings.panels.inspector_window.detached = true;
+    app.transcript_panel.text_focused = true;
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            Id::new("panel-forwarded"),
+            Forwarded {
+                editing: vec![Event::Key {
+                    key: Key::Delete,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                source: Some("properties"),
+                ..Default::default()
+            },
+        )
+    });
+    let mut root = RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut root);
+    assert!(!app.transcript_panel.text_focused);
+    assert!(!root.events.iter().any(|e| matches!(
+        e,
+        Event::Key {
+            key: Key::Delete,
+            pressed: true,
+            ..
+        }
+    )));
+}
