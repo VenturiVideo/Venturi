@@ -25,7 +25,6 @@ fn make_test_clip(
     (dir, path)
 }
 
-/// What `make_test_clip` makes, 3 seconds long.
 fn clip_meta() -> MediaMeta {
     MediaMeta {
         duration_frames: 75,
@@ -3900,21 +3899,22 @@ fn bench_backward_scrub_with_proxy() {
     };
     let path = std::path::PathBuf::from(path);
     let meta = vv_media::probe(&path).unwrap();
-    let hash = vv_media::content_fingerprint(&path).unwrap();
-    let quality = vv_media::proxy::ProxyQuality::Medium;
-    let proxy = vv_media::proxy::proxy_path_for(hash, quality);
-    if !proxy.is_file() {
-        vv_media::proxy::generate_proxy(&path, &meta, hash, quality, &[], |_| true).unwrap();
-    }
-    let pmeta = vv_media::probe(&proxy).unwrap();
-    let mut project = Project::default();
-    let media = project.media_pool.insert(MediaItem {
-        content_hash: hash,
+    let item = MediaItem {
+        content_hash: vv_media::content_fingerprint(&path).unwrap(),
         path,
         meta: meta.clone(),
         compound: None,
         folder: None,
-    });
+    };
+    let (picture, quality) = (item.picture_hash(), vv_media::proxy::ProxyQuality::Medium);
+    let proxy = vv_media::proxy::proxy_path_for(picture, quality);
+    if !proxy.is_file() {
+        vv_media::proxy::generate_proxy(&item.path, &meta, picture, quality, &[], |_| true)
+            .unwrap();
+    }
+    let pmeta = vv_media::probe(&proxy).unwrap();
+    let mut project = Project::default();
+    let media = project.media_pool.insert(item);
     let mut timeline = timeline_with(vec![Track {
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
