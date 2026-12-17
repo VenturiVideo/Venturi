@@ -290,7 +290,17 @@ impl Decoder {
         priority: crate::hw::HwPriority,
     ) -> Result<Self, crate::MediaError> {
         let is_image = meta.is_image();
-        let mut decoder = Self::open_with(path, if is_image { &[] } else { hw }, priority)?;
+        // A turned picture has to be downloaded, which on the shared device
+        // would submit to the compositor's queue.
+        let hw: Vec<_> = hw
+            .iter()
+            .filter(|device| {
+                !is_image
+                    && !(meta.is_turned() && matches!(device, crate::hw::HwDevice::VulkanShared(_)))
+            })
+            .cloned()
+            .collect();
+        let mut decoder = Self::open_with(path, &hw, priority)?;
         if meta.file.turn.is_none() {
             decoder.set_as_stored();
         }
@@ -816,6 +826,13 @@ impl Decoder {
         self.max_size = max;
     }
 
+    fn frame_orientation(&self, decoded: &ffmpeg::frame::Video) -> crate::orientation::Orientation {
+        if self.as_stored {
+            return self.orientation;
+        }
+        crate::orientation::Orientation::from_frame(decoded).unwrap_or(self.orientation)
+    }
+
     fn convert_any(
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
@@ -826,7 +843,11 @@ impl Decoder {
             self.hw.as_ref().map(|hw| &hw.device),
             Some(crate::hw::HwDevice::VulkanShared(_))
         );
-        if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
+        if self.keep_on_gpu
+            && shared
+            && self.frame_orientation(decoded) == Default::default()
+            && crate::hw::is_single_nv12_vulkan(decoded)
+        {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
             let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
@@ -840,12 +861,8 @@ impl Decoder {
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
     ) -> Result<Arc<FrameYuv420>, crate::MediaError> {
-        if !self.as_stored
-            && let Some(orientation) = crate::orientation::Orientation::from_frame(decoded)
-        {
-            self.orientation = orientation;
-        }
-        let orientation = self.orientation;
+        let orientation = self.frame_orientation(decoded);
+        self.orientation = orientation;
         let mut downloaded;
         let decoded = if crate::hw::is_hw_frame(decoded) {
             downloaded = crate::hw::download(decoded, &mut self.transfer_time)?;

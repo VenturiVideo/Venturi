@@ -2020,3 +2020,65 @@ fn a_scan_blocks_an_export_whose_compound_holds_an_enabled_plugin() {
     assert!(scan_blocks_export(true, &project, outer, true));
     assert!(!scan_blocks_export(false, &project, outer, true));
 }
+
+#[test]
+fn shared_decode_preserves_portrait_orientation_after_seeks() {
+    use vv_media::{DecodedFrame, Decoder, HwDevice, HwPriority};
+    let Some((_compositor, _importer, hw)) = zero_copy_setup(
+        &[HwDevice::Vulkan(None)],
+        vv_core::ProcessingPrecision::Standard,
+    ) else {
+        eprintln!("no shared Vulkan decoder here: skipped");
+        return;
+    };
+    let dir = TempDir::new("vv-portrait-seek");
+    let source = dir.join("source.mp4");
+    let path = dir.join("portrait.mp4");
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:duration=1",
+            "-c:v",
+            "libx264",
+            "-g",
+            "10",
+        ],
+        &source,
+    );
+    vv_media::test_support::ffmpeg(
+        &[
+            "-display_rotation",
+            "90",
+            "-i",
+            source.to_str().unwrap(),
+            "-c",
+            "copy",
+        ],
+        &path,
+    );
+    let mut reference = Decoder::open(&path).unwrap();
+    let meta = vv_media::probe(&path).unwrap();
+    let mut decoder = Decoder::open_media(&path, &meta, &hw, HwPriority::Normal).unwrap();
+    decoder.set_keep_on_gpu(true);
+    for position in [0.0, 0.8, 0.2] {
+        decoder.seek_to_time(position).unwrap();
+        reference.seek_to_time(position).unwrap();
+        let (_, DecodedFrame::Cpu(frame)) = decoder.next_any_frame().unwrap().unwrap() else {
+            panic!("the GPU importer does not apply the display matrix");
+        };
+        let (_, expected) = reference.next_frame().unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (720, 1280));
+        assert_eq!(frame.y, expected.y);
+    }
+    let mut stored =
+        Decoder::open_media(&path, &meta.as_stored(), &hw, HwPriority::Normal).unwrap();
+    stored.set_keep_on_gpu(true);
+    let (_, frame) = stored.next_any_frame().unwrap().unwrap();
+    let size = match frame {
+        DecodedFrame::Gpu(frame) => (frame.width, frame.height),
+        DecodedFrame::Cpu(frame) => (frame.width, frame.height),
+    };
+    assert_eq!(size, (1280, 720));
+}
