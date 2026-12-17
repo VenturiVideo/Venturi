@@ -575,6 +575,10 @@ impl VenturiApp {
             .chain(self.timeline_id)
             .find(|&id| self.session.project.timelines.contains_key(id));
         let usage = timeline
+            .filter(|_| {
+                let columns = self.settings.panels.media_pool_columns;
+                columns.shown(PoolColumn::Usage)
+            })
             .map(|id| self.session.project.media_usage(id))
             .unwrap_or_default();
         let entries = self
@@ -630,7 +634,8 @@ impl VenturiApp {
                 },
                 kinetic_scroll: self.settings.kinetic_scroll_media_pool,
                 layout: &mut self.settings.panels.media_pool_layout,
-                columns: &[PoolColumn::Usage, PoolColumn::Duration],
+                available_columns: &[PoolColumn::Usage, PoolColumn::Duration],
+                columns: &mut self.settings.panels.media_pool_columns,
                 item_hint: t!("pool.item_hint"),
                 empty_hint: None,
             },

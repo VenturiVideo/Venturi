@@ -154,6 +154,16 @@ fn sorting_by_usage_puts_the_unused_first_by_name() {
 }
 
 #[test]
+fn hiding_the_sorted_column_goes_back_to_the_name() {
+    let mut state = MediaPoolState::default();
+    state.toggle_sort(SortKey::Column(PoolColumn::Usage));
+    state.column_hidden(PoolColumn::Duration);
+    assert_eq!(state.sort.key, SortKey::Column(PoolColumn::Usage));
+    state.column_hidden(PoolColumn::Usage);
+    assert_eq!(state.sort, Sort::default());
+}
+
+#[test]
 fn clicking_the_same_column_inverts_the_order() {
     let mut state = MediaPoolState::default();
     assert_eq!(

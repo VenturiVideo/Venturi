@@ -28,17 +28,107 @@ pub enum SortKey {
 }
 
 /// The columns after the name, which always comes first.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PoolColumn {
     Usage,
     Duration,
 }
 
+pub const MIN_COLUMN_W: f32 = 40.0;
+
 impl PoolColumn {
-    pub fn width(self) -> f32 {
+    fn default_width(self) -> f32 {
         match self {
             PoolColumn::Usage => 56.0,
             PoolColumn::Duration => 64.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ColumnSetup {
+    pub column: PoolColumn,
+    pub shown: bool,
+    pub width: f32,
+}
+
+/// How the user arranged the columns, in drawing order; every `PoolColumn`
+/// is there.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(from = "serde_json::Value")]
+pub struct PoolColumns([ColumnSetup; 2]);
+
+impl Default for PoolColumns {
+    fn default() -> Self {
+        Self(
+            [PoolColumn::Usage, PoolColumn::Duration].map(|column| ColumnSetup {
+                column,
+                shown: true,
+                width: column.default_width(),
+            }),
+        )
+    }
+}
+
+/// Never fails, or the whole settings file would not load: what is not
+/// understood is skipped, the columns it does not have go last.
+impl From<serde_json::Value> for PoolColumns {
+    fn from(value: serde_json::Value) -> Self {
+        use serde::Deserialize;
+        let saved: Vec<ColumnSetup> = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| ColumnSetup::deserialize(entry).ok())
+            .collect();
+        let position = |column| saved.iter().position(|s| s.column == column);
+        let mut columns = Self::default();
+        columns
+            .0
+            .sort_by_key(|c| position(c.column).unwrap_or(usize::MAX));
+        for setup in &mut columns.0 {
+            if let Some(i) = position(setup.column) {
+                *setup = saved[i];
+                setup.width = setup.width.max(MIN_COLUMN_W);
+            }
+        }
+        columns
+    }
+}
+
+impl PoolColumns {
+    pub fn iter(&self) -> impl Iterator<Item = &ColumnSetup> {
+        self.0.iter()
+    }
+
+    pub fn get_mut(&mut self, column: PoolColumn) -> &mut ColumnSetup {
+        self.0
+            .iter_mut()
+            .find(|c| c.column == column)
+            .expect("every column is there")
+    }
+
+    pub fn shown(mut self, column: PoolColumn) -> bool {
+        self.get_mut(column).shown
+    }
+
+    pub fn reset_widths(&mut self) {
+        for setup in &mut self.0 {
+            setup.width = setup.column.default_width();
+        }
+    }
+
+    /// Moves `column` to the place of `target`, shifting those in between.
+    pub fn move_to(&mut self, column: PoolColumn, target: PoolColumn) {
+        let position = |c| self.0.iter().position(|s| s.column == c);
+        let (Some(from), Some(to)) = (position(column), position(target)) else {
+            return;
+        };
+        if from < to {
+            self.0[from..=to].rotate_left(1);
+        } else {
+            self.0[to..=from].rotate_right(1);
         }
     }
 }
@@ -105,9 +195,6 @@ pub struct PoolState<I, F> {
     pub grid_folder: Option<F>,
     /// Thumbnail size of the grid tiles, as the grid last laid them out.
     pub grid_thumb: egui::Vec2,
-    /// Set by dragging the header's divider; `None`: all the room the
-    /// other columns leave.
-    pub name_col_w: Option<f32>,
     /// Screen x where the last column ends, as the header last laid it out:
     /// the rows line up with it.
     pub columns_right: f32,
@@ -134,7 +221,6 @@ impl<I, F> Default for PoolState<I, F> {
             file_drop_folder: None,
             grid_folder: None,
             grid_thumb: egui::Vec2::ZERO,
-            name_col_w: None,
             columns_right: f32::INFINITY,
         }
     }
@@ -234,6 +320,13 @@ impl<I: PoolId, F: PoolId> PoolState<I, F> {
                 key,
                 ascending: true,
             };
+        }
+    }
+
+    /// A hidden column must not keep sorting: nothing would show why.
+    pub fn column_hidden(&mut self, column: PoolColumn) {
+        if self.sort.key == SortKey::Column(column) {
+            self.sort = Sort::default();
         }
     }
 

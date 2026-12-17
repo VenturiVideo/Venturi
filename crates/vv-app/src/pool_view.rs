@@ -5,7 +5,8 @@
 
 use super::*;
 use media_pool::{
-    FolderDrag, PoolColumn, PoolId, PoolLayout, PoolRow, PoolState, Rename, RenameTarget, SortKey,
+    ColumnSetup, FolderDrag, MIN_COLUMN_W, PoolColumn, PoolColumns, PoolId, PoolLayout, PoolRow,
+    PoolState, Rename, RenameTarget, SortKey,
 };
 
 const MIN_NAME_COL_W: f32 = 80.0;
@@ -114,8 +115,9 @@ pub(crate) struct PoolView<'a, I, F, M> {
     pub menus: &'a M,
     pub kinetic_scroll: bool,
     pub layout: &'a mut PoolLayout,
-    /// The columns after the name, in drawing order.
-    pub columns: &'a [PoolColumn],
+    /// The columns that make sense for this pool.
+    pub available_columns: &'a [PoolColumn],
+    pub columns: &'a mut PoolColumns,
     pub item_hint: std::borrow::Cow<'a, str>,
     /// Shown instead of the items when there are none.
     pub empty_hint: Option<std::borrow::Cow<'a, str>>,
@@ -136,7 +138,8 @@ pub(crate) fn show_pool<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
         menus,
         kinetic_scroll,
         layout,
-        columns: value_columns,
+        available_columns,
+        columns,
         item_hint,
         empty_hint,
     } = view;
@@ -154,7 +157,13 @@ pub(crate) fn show_pool<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
         )
         .inner;
     let layout = *layout;
-    pool_header(ui, state, value_columns);
+    let mut shown: Vec<ColumnSetup> = columns
+        .iter()
+        .copied()
+        .filter(|c| c.shown && available_columns.contains(&c.column))
+        .collect();
+    fit_columns(&mut shown, ui.available_width());
+    pool_header(ui, state, available_columns, &shown, columns);
     kinetic_pool_scroll(ui.ctx(), state, kinetic_scroll);
     let query = state.search.trim().to_string();
     if !query.is_empty() {
@@ -297,7 +306,7 @@ pub(crate) fn show_pool<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                                                 entry,
                                                 0,
                                                 layout,
-                                                value_columns,
+                                                &shown,
                                                 &order,
                                                 &folder_list,
                                                 &item_hint,
@@ -340,7 +349,7 @@ pub(crate) fn show_pool<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                                     &entry,
                                     depth,
                                     layout,
-                                    value_columns,
+                                    &shown,
                                     &order,
                                     &folder_list,
                                     &item_hint,
@@ -870,7 +879,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
     entry: &PoolEntry<I, F>,
     depth: usize,
     layout: PoolLayout,
-    columns: &[PoolColumn],
+    columns: &[ColumnSetup],
     order: &[I],
     folders: &[(F, &str, Option<F>)],
     hint: &str,
@@ -882,10 +891,15 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
     let meta = &entry.meta;
     let columns_right = state.columns_right;
     let (badge, cells) = match (layout, columns) {
-        (PoolLayout::Grid, _) => (columns.contains(&PoolColumn::Usage), columns),
-        // A badge on the thumbnail, so the name takes the room of the
-        // column, scarce beside a thumbnail.
-        (PoolLayout::Details, [PoolColumn::Usage, rest @ ..]) => (true, rest),
+        (PoolLayout::Grid, _) => (
+            columns.iter().any(|c| c.column == PoolColumn::Usage),
+            columns,
+        ),
+        // Right after the name it is a badge on the thumbnail, and the name
+        // takes its room, scarce beside a thumbnail.
+        (PoolLayout::Details, [first, rest @ ..]) if first.column == PoolColumn::Usage => {
+            (true, rest)
+        }
         _ => (false, columns),
     };
     let name_right =
@@ -1056,8 +1070,38 @@ fn name_width<I, F>(ui: &egui::Ui, entry: &PoolEntry<I, F>, name_right: f32) -> 
     (name_right - badge - ui.cursor().min.x - ui.spacing().item_spacing.x).max(0.0)
 }
 
-fn columns_width(columns: &[PoolColumn]) -> f32 {
-    columns.iter().map(|c| c.width()).sum()
+fn columns_width(columns: &[ColumnSetup]) -> f32 {
+    columns.iter().map(|c| c.width).sum()
+}
+
+/// Narrows the columns until `MIN_NAME_COL_W` of `width` is left to the name,
+/// none of them under `MIN_COLUMN_W`.
+fn fit_columns(columns: &mut [ColumnSetup], width: f32) {
+    let min = MIN_COLUMN_W * columns.len() as f32;
+    let spare = columns_width(columns) - min;
+    let room = (width - MIN_NAME_COL_W - min).max(0.0);
+    if spare > room {
+        for c in columns {
+            c.width = MIN_COLUMN_W + (c.width - MIN_COLUMN_W) * room / spare;
+        }
+    }
+}
+
+/// Moves the left edge of column `i` to `x`, from the left of the header:
+/// what it gains, the column before it (the name for the first) loses.
+fn move_divider(columns: &mut [ColumnSetup], width: f32, i: usize, x: f32) {
+    let right = width - columns_width(&columns[i + 1..]);
+    let left = right - columns[i].width;
+    let min = match i {
+        0 => MIN_NAME_COL_W,
+        _ => left - columns[i - 1].width + MIN_COLUMN_W,
+    };
+    // `min` last: in a tiny panel the two limits may cross.
+    let x = x.min(right - MIN_COLUMN_W).max(min.min(left));
+    columns[i].width = right - x;
+    if i > 0 {
+        columns[i - 1].width += x - left;
+    }
 }
 
 fn column_label(column: PoolColumn) -> std::borrow::Cow<'static, str> {
@@ -1078,7 +1122,7 @@ fn column_text<I, F>(entry: &PoolEntry<I, F>, column: PoolColumn) -> String {
 fn column_cells<I, F>(
     ui: &mut egui::Ui,
     entry: &PoolEntry<I, F>,
-    columns: &[PoolColumn],
+    columns: &[ColumnSetup],
     name_right: f32,
 ) {
     let row = egui::vec2(
@@ -1090,11 +1134,11 @@ fn column_cells<I, F>(
         egui::Layout::right_to_left(egui::Align::Center),
         |ui| {
             let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.x);
-            for &c in columns.iter().rev() {
-                let text = egui::RichText::new(column_text(entry, c)).monospace();
+            for c in columns.iter().rev() {
+                let text = egui::RichText::new(column_text(entry, c.column)).monospace();
                 ui.add_sized(
-                    egui::vec2(c.width(), ui.available_height()),
-                    egui::Label::new(text),
+                    egui::vec2(c.width, ui.available_height()),
+                    egui::Label::new(text).truncate(),
                 );
             }
             ui.add_space(spacing);
@@ -1286,43 +1330,60 @@ fn proxy_badge(ui: &mut egui::Ui, proxy: Option<proxy_worker::ProxyState>) {
 
 /// Column header: every cell is clickable in full (not just the text), as
 /// in a file manager list.
+/// A right click chooses which of the `available` columns are shown, a drag
+/// moves a column, a drag of a divider resizes the two beside it.
 fn pool_header<I: PoolId, F: PoolId>(
     ui: &mut egui::Ui,
     state: &mut PoolState<I, F>,
-    columns: &[PoolColumn],
+    available: &[PoolColumn],
+    shown: &[ColumnSetup],
+    columns: &mut PoolColumns,
 ) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HEADER_HEIGHT), egui::Sense::hover());
-    let columns_w = columns_width(columns);
-    let name_w = name_col_width(state.name_col_w, columns_w, width);
+    let columns_w = columns_width(shown);
+    let name_w = (width - columns_w).max(0.0);
     let name_rect = egui::Rect::from_min_size(rect.left_top(), egui::vec2(name_w, HEADER_HEIGHT));
+    ui.painter()
+        .rect_filled(rect, 0.0, ui.visuals().widgets.inactive.weak_bg_fill);
     state.columns_right = name_rect.right() + columns_w;
-    let mut cells = vec![(SortKey::Name, t!("pool.name"), None, name_rect)];
+    let mut cells: Vec<HeaderCell> = vec![(SortKey::Name, t!("pool.name"), None, name_rect)];
     let mut left = name_rect.right();
-    for &column in columns {
-        let right = (left + column.width()).min(rect.right());
+    for &ColumnSetup { column, width, .. } in shown {
+        let right = (left + width).min(rect.right());
         let cell = rect.with_min_x(left).with_max_x(right);
         let hint = (column == PoolColumn::Usage).then(|| t!("pool.usage_hint"));
         cells.push((SortKey::Column(column), column_label(column), hint, cell));
         left = right;
     }
-    ui.painter().rect_filled(
-        rect.with_min_x(left),
-        0.0,
-        ui.visuals().widgets.inactive.weak_bg_fill,
+    let mut menu_area = ui.interact(
+        rect,
+        ui.id().with("media_pool_header_menu"),
+        egui::Sense::click(),
     );
     let sort = state.sort;
-    for (key, label, hint, cell) in cells {
-        let mut resp = ui.interact(
-            cell,
-            ui.id().with(("media_pool_header", key)),
-            egui::Sense::click(),
-        );
+    let mut moved = None;
+    for (key, label, hint, cell) in cells.iter().cloned() {
+        let sense = match key {
+            SortKey::Name => egui::Sense::click(),
+            SortKey::Column(_) => egui::Sense::click_and_drag(),
+        };
+        let mut resp = ui.interact(cell, ui.id().with(("media_pool_header", key)), sense);
+        let dragged = resp.dragged_by(egui::PointerButton::Primary);
+        if dragged
+            && let SortKey::Column(column) = key
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            moved = drop_place(&cells[1..], column, pos.x).map(|target| (column, target));
+        }
         if let Some(hint) = hint {
             resp = resp.on_hover_text(hint);
         }
         let active = sort.key == key;
-        let bg = if resp.hovered() {
+        let bg = if dragged {
+            crate::theme::ACCENT_TRANSLUCENT
+        } else if resp.hovered() {
             ui.visuals().widgets.hovered.weak_bg_fill
         } else if active {
             ui.visuals().widgets.active.weak_bg_fill
@@ -1331,13 +1392,15 @@ fn pool_header<I: PoolId, F: PoolId>(
         };
         ui.painter().rect_filled(cell, 0.0, bg);
         let text_color = ui.visuals().strong_text_color();
-        ui.painter().text(
-            cell.left_center() + egui::vec2(6.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            label,
-            egui::FontId::proportional(13.0),
-            text_color,
-        );
+        ui.painter()
+            .with_clip_rect(cell.intersect(ui.clip_rect()))
+            .text(
+                cell.left_center() + egui::vec2(6.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(13.0),
+                text_color,
+            );
         if active {
             // Small triangle drawn by hand instead of a character: the ones
             // in system fonts are tall and pointy, this one is squashed.
@@ -1365,37 +1428,91 @@ fn pool_header<I: PoolId, F: PoolId>(
         if resp.clicked() {
             state.toggle_sort(key);
         }
+        menu_area |= resp;
+    }
+    if let Some((column, target)) = moved {
+        columns.move_to(column, target);
+        ui.ctx().request_repaint();
     }
     // After the cells: in egui the last one interacted with wins.
-    let divider = ui
-        .interact(
-            egui::Rect::from_center_size(name_rect.right_center(), egui::vec2(6.0, HEADER_HEIGHT)),
-            ui.id().with("media_pool_name_divider"),
-            egui::Sense::click_and_drag(),
-        )
-        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    if divider.double_clicked() {
-        state.name_col_w = None;
-    } else if divider.dragged() {
-        state.name_col_w = Some(name_col_width(
-            Some(name_w + divider.drag_delta().x),
-            columns_w,
-            width,
-        ));
+    for (i, (.., cell)) in cells[1..].iter().enumerate() {
+        menu_area |= column_divider(ui, rect, cell.left(), i, shown, columns);
     }
-    ui.painter().vline(
-        name_rect.right(),
-        name_rect.y_range().shrink(4.0),
-        ui.visuals().widgets.noninteractive.bg_stroke,
-    );
+    // Open until a click outside, to toggle more than one column at once.
+    egui::Popup::context_menu(&menu_area)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            for &column in available {
+                let on = &mut columns.get_mut(column).shown;
+                if ui.checkbox(on, column_label(column)).changed() && !*on {
+                    state.column_hidden(column);
+                }
+            }
+        });
 }
 
-/// The name column's width out of `width`: never so wide that the other
-/// columns leave the panel, nor narrower than `MIN_NAME_COL_W` while there is
-/// room.
-fn name_col_width(wanted: Option<f32>, columns_w: f32, width: f32) -> f32 {
-    let max = (width - columns_w).max(0.0);
-    wanted.unwrap_or(max).max(MIN_NAME_COL_W).min(max)
+type HeaderCell = (
+    SortKey,
+    std::borrow::Cow<'static, str>,
+    Option<std::borrow::Cow<'static, str>>,
+    egui::Rect,
+);
+
+/// The column whose place `dragged` takes with the pointer at `x`: the
+/// farthest one whose center it went past, or with columns of different
+/// widths the two would keep swapping.
+fn drop_place(cells: &[HeaderCell], dragged: PoolColumn, x: f32) -> Option<PoolColumn> {
+    let from = cells
+        .iter()
+        .position(|(key, ..)| *key == SortKey::Column(dragged))?;
+    let center = |i: usize| cells[i].3.center().x;
+    let to = (0..from)
+        .find(|&i| x < center(i))
+        .or_else(|| (from + 1..cells.len()).rev().find(|&i| x > center(i)))?;
+    match cells[to].0 {
+        SortKey::Column(column) => Some(column),
+        SortKey::Name => None,
+    }
+}
+
+/// The divider at `x`, on the left of column `i` of `shown`.
+fn column_divider(
+    ui: &egui::Ui,
+    header: egui::Rect,
+    x: f32,
+    i: usize,
+    shown: &[ColumnSetup],
+    columns: &mut PoolColumns,
+) -> egui::Response {
+    let divider = ui
+        .interact(
+            egui::Rect::from_center_size(
+                egui::pos2(x, header.center().y),
+                egui::vec2(6.0, HEADER_HEIGHT),
+            ),
+            ui.id().with(("media_pool_divider", shown[i].column)),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
+    if divider.double_clicked() {
+        columns.reset_widths();
+    } else if divider.dragged_by(egui::PointerButton::Primary)
+        && let Some(pos) = divider.interact_pointer_pos()
+    {
+        let mut resized = shown.to_vec();
+        move_divider(&mut resized, header.width(), i, pos.x - header.left());
+        // All of them: the widths shown may be narrower than the saved ones.
+        for c in resized {
+            columns.get_mut(c.column).width = c.width;
+        }
+        ui.ctx().request_repaint();
+    }
+    ui.painter().vline(
+        x,
+        header.y_range().shrink(4.0),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+    divider
 }
 
 pub(crate) struct SideTab<'a, T> {

@@ -1,16 +1,45 @@
 use super::*;
 
+fn setups(widths: &[f32]) -> Vec<ColumnSetup> {
+    let setup = |&width| ColumnSetup {
+        column: PoolColumn::Duration,
+        shown: true,
+        width,
+    };
+    widths.iter().map(setup).collect()
+}
+
+fn widths(columns: &[ColumnSetup]) -> Vec<f32> {
+    columns.iter().map(|c| c.width).collect()
+}
+
 #[test]
-fn the_name_column_fills_what_the_others_leave_unless_resized() {
-    assert_eq!(name_col_width(None, 120.0, 300.0), 180.0);
-    assert_eq!(name_col_width(Some(150.0), 120.0, 300.0), 150.0);
-    assert_eq!(
-        name_col_width(Some(1000.0), 120.0, 300.0),
-        180.0,
-        "the other columns stay inside the panel"
-    );
-    assert_eq!(name_col_width(Some(10.0), 120.0, 300.0), MIN_NAME_COL_W);
-    assert_eq!(name_col_width(Some(150.0), 120.0, 150.0), 30.0);
+fn wide_columns_shrink_to_leave_room_to_the_name() {
+    let fit = |columns: &[f32], width| {
+        let mut columns = setups(columns);
+        fit_columns(&mut columns, width);
+        widths(&columns)
+    };
+    assert_eq!(fit(&[56.0, 64.0], 300.0), [56.0, 64.0]);
+    assert_eq!(fit(&[240.0, 140.0], 310.0), [140.0, 90.0]);
+    assert_eq!(fit(&[240.0, 140.0], 100.0), [MIN_COLUMN_W; 2]);
+    assert!(fit(&[], 300.0).is_empty());
+}
+
+#[test]
+fn a_divider_trades_width_between_its_two_columns_within_their_limits() {
+    let drag = |i, x| {
+        let mut columns = setups(&[60.0, 70.0]);
+        move_divider(&mut columns, 300.0, i, x);
+        widths(&columns)
+    };
+    // The edges start at 170 and 230.
+    assert_eq!(drag(0, 150.0), [80.0, 70.0]);
+    assert_eq!(drag(0, 0.0), [230.0 - MIN_NAME_COL_W, 70.0]);
+    assert_eq!(drag(0, 290.0), [MIN_COLUMN_W, 70.0]);
+    assert_eq!(drag(1, 240.0), [70.0, 60.0]);
+    assert_eq!(drag(1, 0.0), [MIN_COLUMN_W, 90.0]);
+    assert_eq!(drag(1, 299.0), [90.0, MIN_COLUMN_W]);
 }
 
 struct NoMenus;
@@ -36,7 +65,7 @@ struct Pool {
     /// Folder ids with their parent; the name is the id.
     folders: Vec<(String, Option<String>)>,
     layout: PoolLayout,
-    columns: &'static [PoolColumn],
+    columns: PoolColumns,
     /// What the last frame painted, with the centers.
     texts: Vec<(String, egui::Pos2)>,
     /// Width the pool took in the last frame.
@@ -52,7 +81,7 @@ impl Pool {
             items: vec![("in".into(), Some("f".into())), ("out".into(), None)],
             folders: vec![("f".into(), None)],
             layout: PoolLayout::Details,
-            columns: &[PoolColumn::Usage, PoolColumn::Duration],
+            columns: PoolColumns::default(),
             texts: Vec::new(),
             used_width: 0.0,
             time: 0.0,
@@ -120,7 +149,8 @@ impl Pool {
                     menus: &NoMenus,
                     kinetic_scroll: false,
                     layout: &mut self.layout,
-                    columns: self.columns,
+                    available_columns: &[PoolColumn::Usage, PoolColumn::Duration],
+                    columns: &mut self.columns,
                     item_hint: "".into(),
                     empty_hint: None,
                 },
@@ -159,6 +189,32 @@ impl Pool {
     fn text(&self, text: &str) -> Option<egui::Pos2> {
         let found = self.texts.iter().rev().find(|(t, _)| t == text);
         found.map(|&(_, pos)| pos)
+    }
+
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(from)], false);
+        self.frame(vec![button(from, true)], false);
+        for step in 1..=10 {
+            let pos = from.lerp(to, step as f32 / 10.0);
+            self.frame(vec![egui::Event::PointerMoved(pos)], false);
+        }
+        self.frame(vec![button(to, false)], false);
+        self.frame(Vec::new(), false);
+    }
+
+    fn right_click(&mut self, pos: egui::Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(pos)], false);
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![event], false);
+        }
+        self.frame(Vec::new(), false);
+        self.frame(Vec::new(), false);
     }
 
     fn click(&mut self, pos: egui::Pos2) {
@@ -365,7 +421,7 @@ fn grid_folders_are_tiles_opened_by_a_double_click() {
 }
 
 #[test]
-fn every_layout_shows_the_usage_only_in_a_pool_with_that_column() {
+fn every_layout_shows_the_usage_until_it_is_hidden() {
     for layout in [PoolLayout::Details, PoolLayout::List, PoolLayout::Grid] {
         let mut pool = root_items(layout);
         pool.frame(Vec::new(), false);
@@ -375,12 +431,92 @@ fn every_layout_shows_the_usage_only_in_a_pool_with_that_column() {
         if layout == PoolLayout::List {
             assert!((value.x - header.x).abs() < 20.0, "{value:?} {header:?}");
         }
-        pool.click(header);
-        assert_eq!(pool.state.sort.key, SortKey::Column(PoolColumn::Usage));
-
-        pool.columns = &[PoolColumn::Duration];
+        pool.columns.get_mut(PoolColumn::Usage).shown = false;
         pool.frame(Vec::new(), false);
         assert_eq!(pool.text(&t!("pool.usage")), None, "{layout:?}");
         assert_eq!(pool.text("7"), None, "{layout:?}");
     }
+}
+
+#[test]
+fn the_header_menu_toggles_columns_and_stays_open() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.frame(Vec::new(), false);
+    let usage = t!("pool.usage");
+    let duration = t!("pool.duration");
+    let header = pool.text(&usage).expect("the usage header");
+    pool.click(header);
+    assert_eq!(pool.state.sort.key, SortKey::Column(PoolColumn::Usage));
+
+    pool.right_click(header);
+    let entry = pool.text(&usage).unwrap();
+    assert!(entry.y > header.y + HEADER_HEIGHT / 2.0, "the menu is open");
+    pool.click(entry);
+    assert!(!pool.columns.shown(PoolColumn::Usage));
+    assert_eq!(pool.state.sort.key, SortKey::Name);
+
+    let entry = pool.text(&duration).unwrap();
+    assert!(entry.y > header.y + HEADER_HEIGHT / 2.0, "the menu is open");
+    pool.click(entry);
+    assert!(pool.columns.iter().all(|c| !c.shown));
+    assert!(pool.state.selected.is_empty(), "the items got no click");
+
+    let entry = pool
+        .text(&usage)
+        .expect("a hidden column stays in the menu");
+    pool.click(entry);
+    assert!(pool.columns.shown(PoolColumn::Usage));
+}
+
+#[test]
+fn dragging_a_header_moves_the_column_with_its_values() {
+    for layout in [PoolLayout::List, PoolLayout::Details] {
+        let mut pool = root_items(layout);
+        pool.frame(Vec::new(), false);
+        pool.frame(Vec::new(), false);
+        let usage = pool.text(&t!("pool.usage")).unwrap();
+        let duration = pool.text(&t!("pool.duration")).unwrap();
+        assert!(usage.x < duration.x);
+
+        pool.drag(usage, egui::pos2(295.0, usage.y));
+        let usage = pool.text(&t!("pool.usage")).unwrap();
+        let duration = pool.text(&t!("pool.duration")).unwrap();
+        assert!(duration.x < usage.x);
+        let value = pool.text("7").unwrap();
+        assert!((value.x - usage.x).abs() < 20.0, "{value:?} {usage:?}");
+        assert_eq!(pool.state.sort, media_pool::Sort::default(), "not a click");
+
+        // Not past the name, however far it goes.
+        pool.drag(usage, egui::pos2(5.0, usage.y));
+        assert_eq!(pool.columns, PoolColumns::default());
+    }
+}
+
+#[test]
+fn dragging_a_divider_resizes_and_a_double_click_resets() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.frame(Vec::new(), false);
+    let y = pool.text(&t!("pool.usage")).unwrap().y;
+    let width = |pool: &Pool, column| pool.columns.clone().get_mut(column).width;
+    let edge = 300.0 - columns_width(&pool.columns.iter().copied().collect::<Vec<_>>());
+
+    pool.drag(egui::pos2(edge, y), egui::pos2(edge - 30.0, y));
+    assert_eq!(width(&pool, PoolColumn::Usage), 86.0);
+    assert_eq!(width(&pool, PoolColumn::Duration), 64.0);
+    pool.drag(egui::pos2(236.0, y), egui::pos2(216.0, y));
+    assert_eq!(width(&pool, PoolColumn::Usage), 66.0);
+    assert_eq!(width(&pool, PoolColumn::Duration), 84.0);
+    assert_eq!(pool.state.sort, media_pool::Sort::default(), "not a click");
+
+    // Far enough from the drags not to make a triple click.
+    for _ in 0..60 {
+        pool.frame(Vec::new(), false);
+    }
+    let divider = egui::pos2(216.0, y);
+    pool.frame(vec![egui::Event::PointerMoved(divider)], false);
+    for _ in 0..2 {
+        pool.frame(vec![button(divider, true)], false);
+        pool.frame(vec![button(divider, false)], false);
+    }
+    assert_eq!(pool.columns, PoolColumns::default());
 }

@@ -185,6 +185,15 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
         timeline_height: 199.0,
         media_pool_layout: crate::media_pool::PoolLayout::Grid,
         library_layout: crate::media_pool::PoolLayout::List,
+        media_pool_columns: {
+            use crate::media_pool::{PoolColumn, PoolColumns};
+            let mut columns = PoolColumns::default();
+            columns.move_to(PoolColumn::Duration, PoolColumn::Usage);
+            columns.get_mut(PoolColumn::Usage).shown = false;
+            columns.get_mut(PoolColumn::Duration).width = 91.0;
+            columns
+        },
+        library_columns: Default::default(),
     };
     settings.save(&path).unwrap();
 
@@ -194,6 +203,34 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
     std::fs::write(&path, "{}").unwrap();
     let loaded = Settings::load(&path);
     assert_eq!(loaded.panels, PanelLayout::default());
+}
+
+#[test]
+fn unreadable_pool_columns_do_not_lose_the_other_settings() {
+    use crate::media_pool::{PoolColumn, PoolColumns};
+    let dir = TempDir::new("vv-settings-columns");
+    let path = dir.join("settings.json");
+    let load = |columns: &str| {
+        let text = format!(
+            r#"{{"panels": {{"inspector_width": 456.0, "media_pool_columns": {columns}}}}}"#
+        );
+        std::fs::write(&path, text).unwrap();
+        let panels = Settings::load(&path).panels;
+        assert_eq!(panels.inspector_width, 456.0, "{columns}");
+        panels.media_pool_columns
+    };
+    let default = PoolColumns::default();
+    assert_eq!(load(r#"{"usage": true, "duration": true}"#), default);
+    assert_eq!(load(r#"[{"column": "codec", "shown": true}, 3]"#), default);
+
+    let mut expected = default;
+    expected.move_to(PoolColumn::Duration, PoolColumn::Usage);
+    expected.get_mut(PoolColumn::Duration).width = crate::media_pool::MIN_COLUMN_W;
+    assert_eq!(
+        load(r#"[{"column": "duration", "shown": true, "width": -5}]"#),
+        expected,
+        "a column the file does not know goes last"
+    );
 }
 
 #[test]
