@@ -306,6 +306,49 @@ fn deleting_a_compound_clip_while_editing_it_goes_back_to_the_parent_timeline() 
     assert!(!app.session.project.timelines.contains_key(nested_id));
 }
 
+#[test]
+fn deleting_a_timeline_around_the_open_compound_clip_drops_it_from_the_breadcrumb() {
+    // Root, middle and inner, each opened from the one before: which ones are
+    // deleted, and what is left of the breadcrumb.
+    for (deleted, left) in [(vec![0], vec![1]), (vec![1], vec![0]), (vec![0, 1], vec![])] {
+        let mut app = VenturiApp::default();
+        let root = app.ensure_timeline();
+        let mut ids = vec![root];
+        for name in ["Middle", "Inner"] {
+            let mut timeline = app.session.project.timelines[root].clone();
+            timeline.name = name.into();
+            let id = app.session.project.timelines.insert(timeline);
+            insert_compound_media(&mut app, id);
+            ids.push(id);
+        }
+        app.timeline_state.playhead = 42;
+        app.enter_compound_timeline(ids[1], 0, Some(ClipId(1)));
+        app.enter_compound_timeline(ids[2], 0, Some(ClipId(2)));
+
+        let pool = &app.session.project.media_pool;
+        let media = |id| {
+            let item = pool.iter().find(|(_, item)| item.compound == Some(id));
+            item.expect("every timeline has a pool item").0
+        };
+        app.media_pool_state.selected = deleted.iter().map(|&i| media(ids[i])).collect();
+        app.delete_selected_media();
+        // What saving does: it looks up every timeline of the breadcrumb.
+        app.store_view();
+
+        let left: Vec<_> = left.into_iter().map(|i: usize| ids[i]).collect();
+        assert_eq!(app.timeline_id, Some(ids[2]), "{deleted:?}");
+        assert_eq!(app.timeline_stack, left, "{deleted:?}");
+        assert_eq!(app.entered_from.len(), left.len(), "{deleted:?}");
+
+        let view = &app.session.project.view;
+        let outermost = left.first().copied().unwrap_or(ids[2]);
+        assert_eq!(view.active_timeline, Some(outermost), "{deleted:?}");
+        if deleted == [1] {
+            assert_eq!(view.playheads[&root], 42, "where the root was left");
+        }
+    }
+}
+
 /// A compound clip has no file to decode: the peaks are
 /// composed from those of its nested audio clips.
 #[test]
