@@ -498,10 +498,13 @@ impl Encoder {
         let (u, v) = chroma.split_at(chroma.len() / 2);
         let frame = match &mut video.nv12 {
             Some(nv12) => {
+                detach_from_upload(nv12)?;
                 fill_plane(nv12, 0, luma, width);
                 interleave_chroma(nv12, u, v, chroma_width);
                 let start = std::time::Instant::now();
-                let gpu = upload(&video.encoder, nv12)?;
+                // SAFETY: the encoder was opened with `hw_frames_ctx`
+                // (`attach_vulkan_frames`).
+                let gpu = unsafe { upload((*video.encoder.as_ptr()).hw_frames_ctx, nv12)? };
                 video.upload_time += start.elapsed();
                 gpu
             }
@@ -714,6 +717,22 @@ unsafe fn attach_vulkan_frames(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
     shared: Option<&crate::hw::SharedVulkanDevice>,
 ) -> Result<bool, crate::MediaError> {
+    unsafe {
+        let (frames, on_shared) = vulkan_frames((*ctx).width, (*ctx).height, shared)?;
+        // Freed with the context.
+        (*ctx).hw_frames_ctx = frames;
+        (*ctx).pix_fmt = ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
+        Ok(on_shared)
+    }
+}
+
+/// A pool of NV12 frames, owned by the caller, on `shared` if it can encode
+/// (then `true`), else on the first Vulkan device.
+fn vulkan_frames(
+    width: i32,
+    height: i32,
+    shared: Option<&crate::hw::SharedVulkanDevice>,
+) -> Result<(*mut ffmpeg::ffi::AVBufferRef, bool), crate::MediaError> {
     use ffmpeg::ffi;
     let check = |ret: i32| {
         if ret < 0 {
@@ -722,6 +741,7 @@ unsafe fn attach_vulkan_frames(
             Ok(())
         }
     };
+    // SAFETY: plain FFmpeg allocation calls, each result checked.
     unsafe {
         let shared = shared.and_then(|s| s.h264_encode_ref());
         let on_shared = shared.is_some();
@@ -751,30 +771,47 @@ unsafe fn attach_vulkan_frames(
         let frames_ctx = &mut *((*frames).data as *mut ffi::AVHWFramesContext);
         frames_ctx.format = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
         frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
-        frames_ctx.width = (*ctx).width;
-        frames_ctx.height = (*ctx).height;
+        frames_ctx.width = width;
+        frames_ctx.height = height;
         if let Err(e) = check(ffi::av_hwframe_ctx_init(frames)) {
             ffi::av_buffer_unref(&mut frames);
             return Err(e);
         }
-        // Freed with the context.
-        (*ctx).hw_frames_ctx = frames;
-        (*ctx).pix_fmt = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
-        Ok(on_shared)
+        Ok((frames, on_shared))
     }
 }
 
-/// `nv12` copied into a frame of `encoder`'s GPU pool.
-fn upload(
-    encoder: &encoder::Video,
+/// FFmpeg's Vulkan upload may map `nv12`'s memory and read it after
+/// `upload` returns, holding a reference to it: then the next picture
+/// goes into a frame of its own.
+fn detach_from_upload(nv12: &mut ffmpeg::frame::Video) -> Result<(), crate::MediaError> {
+    // SAFETY: a valid frame.
+    if unsafe { ffmpeg::ffi::av_frame_is_writable(nv12.as_mut_ptr()) } == 0 {
+        let fresh = ffmpeg::frame::Video::new(Pixel::NV12, nv12.width(), nv12.height());
+        // `Video::new` hides a failed allocation behind a frame without planes.
+        if fresh.planes() == 0 {
+            return Err(ffmpeg::Error::Other {
+                errno: ffmpeg::error::ENOMEM,
+            }
+            .into());
+        }
+        *nv12 = fresh;
+    }
+    Ok(())
+}
+
+/// `nv12` copied into a frame of the GPU pool `frames`.
+///
+/// # Safety
+/// `frames` must be a pool of `vulkan_frames` at least as large as `nv12`.
+unsafe fn upload(
+    frames: *mut ffmpeg::ffi::AVBufferRef,
     nv12: &ffmpeg::frame::Video,
 ) -> Result<ffmpeg::frame::Video, crate::MediaError> {
     use ffmpeg::ffi;
     let mut gpu = ffmpeg::frame::Video::empty();
-    // SAFETY: the encoder was opened with `hw_frames_ctx`
-    // (`attach_vulkan_frames`), and `gpu` is blank as both calls want it.
+    // SAFETY: `gpu` is blank as both calls want it.
     unsafe {
-        let frames = (*encoder.as_ptr()).hw_frames_ctx;
         let ret = ffi::av_hwframe_get_buffer(frames, gpu.as_mut_ptr(), 0);
         if ret < 0 {
             return Err(ffmpeg::Error::from(ret).into());

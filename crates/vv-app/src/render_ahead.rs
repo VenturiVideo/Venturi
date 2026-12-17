@@ -215,6 +215,8 @@ struct SharedState {
     behind_secs: AtomicU64,
     /// See `RenderAhead::set_viewer_scale`: bits of an `f64`.
     viewer_scale: AtomicU64,
+    /// `SetPreviewDivisor` commands sent and not yet applied.
+    divisor_changes_pending: AtomicUsize,
     zero_copy: Option<ZeroCopy>,
 }
 
@@ -281,6 +283,7 @@ impl RenderAhead {
             lookahead_secs: AtomicU64::new(lookahead_secs.max(0.0).to_bits()),
             behind_secs: AtomicU64::new(behind_secs.max(0.0).to_bits()),
             viewer_scale: AtomicU64::new(1f64.to_bits()),
+            divisor_changes_pending: AtomicUsize::new(0),
             zero_copy,
         });
         let (tx, rx) = mpsc::channel();
@@ -414,7 +417,20 @@ impl RenderAhead {
     /// `divisor` (Playback > Preview resolution).
     pub fn set_preview_divisor(&self, divisor: u32) {
         self.shared.caught_up.store(false, Ordering::Relaxed);
-        let _ = self.tx.send(Command::SetPreviewDivisor(divisor));
+        self.shared
+            .divisor_changes_pending
+            .fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(Command::SetPreviewDivisor(divisor)).is_err() {
+            self.shared
+                .divisor_changes_pending
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Until the worker applies it, the frames cached are still at the old
+    /// size.
+    pub fn is_changing_divisor(&self) -> bool {
+        self.shared.divisor_changes_pending.load(Ordering::Acquire) > 0
     }
 
     /// Screen pixels per timeline pixel in the viewer: above 1 the media
@@ -681,11 +697,24 @@ fn worker_loop(
                 Command::SetPreviewDivisor(divisor) => {
                     if divisor != sizes.divisor {
                         sizes.divisor = divisor;
+                        // The decoding cost was learned at the other size.
+                        let mut pacing = pacing.borrow_mut();
+                        pacing.fell_behind.clear();
+                        pacing.throughput.clear();
+                        pacing.keyframes_only.clear();
+                        pacing.missing_since.clear();
+                        pacing.presence.clear();
                         shared.caches.clear();
                         open.clear();
                         open_behind.clear();
                         open_keys.clear();
                     }
+                    // A cycle that ended meanwhile may have reported the old
+                    // window as complete.
+                    shared.caught_up.store(false, Ordering::Relaxed);
+                    shared
+                        .divisor_changes_pending
+                        .fetch_sub(1, Ordering::AcqRel);
                 }
                 Command::ReopenDecoders => {
                     open.clear();
@@ -700,10 +729,13 @@ fn worker_loop(
             continue;
         }
 
-        let shown = shown_sizes(&project, timeline_id, load_secs(&shared.viewer_scale));
-        if shown != sizes.shown {
-            for (media_id, _) in &project.media_pool {
-                if shown.get(&media_id) != sizes.shown.get(&media_id) {
+        let shown = DecodeSizes {
+            divisor: sizes.divisor,
+            shown: shown_sizes(&project, timeline_id, load_secs(&shared.viewer_scale)),
+        };
+        if shown.shown != sizes.shown {
+            for (media_id, item) in &project.media_pool {
+                if shown.max_size(media_id, item) != sizes.max_size(media_id, item) {
                     // The decoding cost was learned at the other size.
                     let mut pacing = pacing.borrow_mut();
                     pacing.fell_behind.retain(|(m, _)| *m != media_id);
@@ -714,7 +746,7 @@ fn worker_loop(
                     open_keys.remove(&media_id);
                 }
             }
-            sizes.shown = shown;
+            sizes.shown = shown.shown;
         }
 
         let from = shared.target.frame();
@@ -1825,28 +1857,29 @@ fn decode_path(
 
 /// The size each media decodes at: its `shown_sizes` entry, divided by the
 /// preview resolution.
-struct DecodeSizes {
-    divisor: u32,
-    shown: HashMap<MediaId, (u32, u32)>,
+pub struct DecodeSizes {
+    pub divisor: u32,
+    pub shown: HashMap<MediaId, (u32, u32)>,
 }
 
 impl DecodeSizes {
-    fn max_size(&self, media_id: MediaId, item: &vv_core::MediaItem) -> Option<(u32, u32)> {
+    pub fn max_size(&self, media_id: MediaId, item: &vv_core::MediaItem) -> Option<(u32, u32)> {
         let native = (item.meta.width, item.meta.height);
         let (w, h) = self.shown.get(&media_id).copied().unwrap_or(native);
-        ((w, h) != native || self.divisor > 1).then(|| {
-            (
-                (w / self.divisor.max(1)).max(1),
-                (h / self.divisor.max(1)).max(1),
-            )
-        })
+        // Capped after dividing: a zoom asks for more than the native size.
+        let size = (
+            (w / self.divisor.max(1)).clamp(1, native.0.max(1)),
+            (h / self.divisor.max(1)).clamp(1, native.1.max(1)),
+        );
+        (size != native).then_some(size)
     }
 }
 
 /// The largest size each video of `timeline_id` shows at: fitted into the
 /// timeline, times the largest zoom of its clips (and of adjustments above
 /// them) and `viewer_scale` (at least 1), in steps of √2 so that small
-/// changes keep the cache, never above its own size. Inside a compound clip, at the resolution of its
+/// changes keep the cache; above its own size when zoomed in (`DecodeSizes`
+/// caps it). Inside a compound clip, at the resolution of its
 /// timeline: that is what it is composed at.
 pub fn shown_sizes(
     project: &Project,
@@ -1933,14 +1966,10 @@ fn shown_sizes_within(
             .product();
         let factor = fit * max_zoom(&clip.effects.transform) * adjustment_zoom * scale;
         let stepped = 2f64.powf((factor.log2() * 2.0).ceil() / 2.0);
-        let size = if stepped >= 1.0 {
-            (sw, sh)
-        } else {
-            (
-                ((sw as f64 * stepped).ceil() as u32).max(1),
-                ((sh as f64 * stepped).ceil() as u32).max(1),
-            )
-        };
+        let size = (
+            ((sw as f64 * stepped).ceil() as u32).max(1),
+            ((sh as f64 * stepped).ceil() as u32).max(1),
+        );
         let entry = sizes.entry(media_id).or_insert(size);
         *entry = (entry.0.max(size.0), entry.1.max(size.1));
     }

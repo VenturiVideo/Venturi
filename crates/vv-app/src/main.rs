@@ -817,14 +817,31 @@ impl VenturiApp {
             lookahead_secs,
             behind_secs,
         );
-        render_ahead.set_preview_divisor(self.settings.preview_resolution.divisor());
+        render_ahead.set_preview_divisor(self.preview_divisor());
         render_ahead.set_paused(self.preview_paused_for_export);
         (render_ahead, preview_media)
     }
 
+    fn preview_divisor(&self) -> u32 {
+        self.settings.preview_resolution.divisor(self.viewer_scale)
+    }
+
+    /// Screen pixels per timeline pixel of the visible viewer.
+    fn set_viewer_scale(&mut self, scale: f64, ctx: &egui::Context) {
+        if scale == self.viewer_scale {
+            return;
+        }
+        let divisor = self.preview_divisor();
+        self.viewer_scale = scale;
+        if self.preview_divisor() != divisor {
+            self.apply_preview_resolution();
+        }
+        ctx.request_repaint();
+    }
+
     pub(crate) fn apply_preview_resolution(&self) {
-        let divisor = self.settings.preview_resolution.divisor();
-        for render_ahead in self.render_aheads() {
+        let divisor = self.preview_divisor();
+        for render_ahead in self.viewer_render_aheads() {
             render_ahead.set_preview_divisor(divisor);
         }
     }
@@ -834,6 +851,12 @@ impl VenturiApp {
         self.render_ahead
             .iter()
             .chain(self.browsing_render_ahead.as_ref().map(|(r, _)| r))
+    }
+
+    /// `render_aheads` and the two of a slip in progress.
+    fn viewer_render_aheads(&self) -> impl Iterator<Item = &render_ahead::RenderAhead> {
+        self.render_aheads()
+            .chain(self.slip_viewer.iter().flat_map(|s| s.render_aheads()))
     }
 
     /// The active Video clip (topmost track among those having one
@@ -1724,11 +1747,8 @@ impl VenturiApp {
     /// composition while the export's GPU context works draws wrong frames.
     fn pause_preview_while_exporting(&mut self) {
         self.preview_paused_for_export = self.session.is_exporting();
-        for render_ahead in self.render_aheads() {
+        for render_ahead in self.viewer_render_aheads() {
             render_ahead.set_paused(self.preview_paused_for_export);
-        }
-        if let Some(slip) = &self.slip_viewer {
-            slip.set_paused(self.preview_paused_for_export);
         }
     }
 
@@ -1811,10 +1831,12 @@ impl VenturiApp {
     /// the cache: the media inside compound clips, at the size the preview
     /// resolution decodes them to.
     fn window_frame_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> usize {
-        let shown =
-            render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale);
+        let sizes = render_ahead::DecodeSizes {
+            divisor: self.preview_divisor(),
+            shown: render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale),
+        };
         let mut seen = std::collections::HashSet::new();
-        self.frame_bytes_within(timeline_id, from, to, &shown, &mut seen, 0)
+        self.frame_bytes_within(timeline_id, from, to, &sizes, &mut seen, 0)
     }
 
     fn frame_bytes_within(
@@ -1822,7 +1844,7 @@ impl VenturiApp {
         timeline_id: TimelineId,
         from: FrameIdx,
         to: FrameIdx,
-        shown: &std::collections::HashMap<MediaId, (u32, u32)>,
+        sizes: &render_ahead::DecodeSizes,
         seen: &mut std::collections::HashSet<MediaId>,
         depth: u32,
     ) -> usize {
@@ -1832,7 +1854,6 @@ impl VenturiApp {
         if depth >= vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
-        let divisor = self.settings.preview_resolution.divisor().max(1);
         let mut bytes = 0;
         for (_, clip) in timeline.visible_video_clips() {
             let vv_core::ClipSource::Media(media_id) = clip.source else {
@@ -1848,13 +1869,12 @@ impl VenturiApp {
                 let a = clip.picture_frame_at(clip.timeline_start.max(from));
                 let b = clip.picture_frame_at(clip.timeline_end().min(to) - 1);
                 let (start, end) = (a.min(b), a.max(b) + 1);
-                bytes += self.frame_bytes_within(nested_id, start, end, shown, seen, depth + 1);
+                bytes += self.frame_bytes_within(nested_id, start, end, sizes, seen, depth + 1);
             } else if seen.insert(media_id) {
-                let (w, h) = shown
-                    .get(&media_id)
-                    .copied()
+                let (w, h) = sizes
+                    .max_size(media_id, item)
                     .unwrap_or((item.meta.width, item.meta.height));
-                bytes += vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
+                bytes += vv_media::yuv420_frame_bytes(w, h);
             }
         }
         bytes
@@ -1995,7 +2015,7 @@ impl VenturiApp {
                 let timeline_size = timeline_size.unwrap_or(size);
                 let (out_w, out_h) = vv_render::fit_output_size(size, timeline_size);
                 vv_render::OutputFrame::scaled(out_w, out_h, timeline_size)
-                    .reduced(self.settings.preview_resolution.divisor())
+                    .reduced(self.preview_divisor())
             }
             None => {
                 let (w, h) = timeline_size.unwrap_or((16, 9));
@@ -2193,6 +2213,7 @@ impl VenturiApp {
             .render_ahead
             .as_ref()
             .is_some_and(|r| !r.is_caught_up() || r.is_standing_in());
+        let preview_divisor = self.preview_divisor();
         let render_ahead = self.render_ahead.as_mut()?;
         // Left over by another composition: the caller reads it for this one.
         render_ahead.take_served_keyframe();
@@ -2216,7 +2237,7 @@ impl VenturiApp {
                 _ => 1,
             };
             let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-                .with_preview_divisor(self.settings.preview_resolution.divisor());
+                .with_preview_divisor(preview_divisor);
             let track_layers = frame_provider::track_layers_at(
                 &self.session.project,
                 timeline,
@@ -2245,7 +2266,7 @@ impl VenturiApp {
             groups.push((clip.effects.matte, track_layers));
         }
         let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-            .with_preview_divisor(self.settings.preview_resolution.divisor());
+            .with_preview_divisor(preview_divisor);
         Some(frame_provider::stack_layers(
             groups,
             &mut provider,
@@ -2779,6 +2800,7 @@ impl VenturiApp {
                 };
                 if let Some((id, size)) = image {
                     let scale = (screen.width() / size.x).min(screen.height() / size.y);
+                    self.set_viewer_scale(f64::from(scale * ctx.pixels_per_point()), ctx);
                     let rect = egui::Rect::from_center_size(screen.center(), size * scale.max(0.0));
                     ui.painter().image(
                         id,
@@ -4819,7 +4841,21 @@ impl VenturiApp {
         self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
+        // The pool preview only until its frame is there: a window larger
+        // than its budget never catches up.
+        let browse_frame_missing = self
+            .browsing_render_ahead
+            .as_ref()
+            .is_some_and(|(r, media)| {
+                r.is_changing_divisor()
+                    || (r.is_filling() && r.get_frame(*media, self.browse_playhead).is_none())
+            });
+        if self.render_ahead.as_ref().is_some_and(|r| {
+            // In this order: a change applied meanwhile has already reset
+            // `caught_up`.
+            r.is_changing_divisor() || r.is_filling()
+        }) || (self.browsing.is_some() && browse_frame_missing)
+        {
             ui.ctx().request_repaint();
         }
         self.sync_root_timeline_media();
@@ -5057,10 +5093,19 @@ impl VenturiApp {
                 if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
                     self.last_viewer_frame_kind = None;
                 } else if let Some(frame) = self.browsing_video_frame() {
-                    let output = vv_render::OutputFrame::exact(frame.width, frame.height);
+                    // Displayed at the native size even when decoded smaller:
+                    // the viewer scale, and so the Auto divisor, must not
+                    // depend on the divisor itself.
+                    let native = self
+                        .preview_meta
+                        .as_ref()
+                        .map(|m| (m.width, m.height))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or((frame.width, frame.height));
+                    let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
                     let layer = frame_provider::OwnedLayer {
                         content: frame_provider::OwnedContent::Video {
-                            source_size: (frame.width, frame.height),
+                            source_size: native,
                             frame,
                         },
                         transform: vv_core::Transform::default(),
@@ -5096,10 +5141,10 @@ impl VenturiApp {
                             paint_keyframes_badge(ui.painter(), rect.intersect(area));
                         }
                         self.viewer_geometry = Some((area, tex_size));
-                        let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
-                        if scale != self.viewer_scale {
-                            self.viewer_scale = scale;
-                            ui.ctx().request_repaint();
+                        // Under the fullscreen overlay, that one sets the scale.
+                        if !self.viewer_fullscreen {
+                            let scale = self.viewer_zoom.scale(area, tex_size, ppp);
+                            self.set_viewer_scale(f64::from(scale), ui.ctx());
                         }
                         viewer_area = Some(area);
                         viewer_rect = Some(rect);
