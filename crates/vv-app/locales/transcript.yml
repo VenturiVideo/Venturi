@@ -68,6 +68,10 @@ transcript.export_srt_hint:
   en: "Saves the words of this track as SubRip subtitles, timed as the timeline plays them, ready for a player or a video site."
   it: "Salva le parole di questa traccia come sottotitoli SubRip, con i tempi della timeline, pronti per un lettore o un sito di video."
 
+transcript.export_srt_compound:
+  en: "This track plays compound clips, whose speech is not transcribed: the subtitles would miss it."
+  it: "Questa traccia contiene clip composte, il cui parlato non viene trascritto: nei sottotitoli mancherebbe."
+
 transcript.srt_export_failed:
   en: "SRT export failed: %{error}"
   it: "Esportazione SRT fallita: %{error}"

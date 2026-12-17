@@ -432,17 +432,20 @@ impl VenturiApp {
     }
 
     fn export_srt_dialog(&mut self, timeline_id: TimelineId, track: usize) {
-        let file_name = format!("{}.srt", self.session.project.timelines[timeline_id].name);
-        self.spawn_file_dialog(DialogKind::ExportSrt(timeline_id, track), move |dlg| {
+        let timeline = &self.session.project.timelines[timeline_id];
+        let file_name = format!("{}.srt", timeline.name);
+        let srt = subtitles::srt(
+            &self.transcript_words(timeline_id, track),
+            timeline.fps.as_f64(),
+        );
+        self.spawn_file_dialog(DialogKind::ExportSrt(srt), move |dlg| {
             dlg.set_file_name(file_name)
                 .add_filter("SubRip", &["srt"])
                 .save_file()
         });
     }
 
-    pub(crate) fn export_srt_to(&mut self, timeline_id: TimelineId, track: usize, path: &Path) {
-        let fps = self.session.project.timelines[timeline_id].fps.as_f64();
-        let srt = subtitles::srt(&self.transcript_words(timeline_id, track), fps);
+    pub(crate) fn export_srt_to(&mut self, srt: &str, path: &Path) {
         self.project_error = std::fs::write(path, srt)
             .err()
             .map(|e| t!("transcript.srt_export_failed", error = e).into_owned());
@@ -552,6 +555,8 @@ impl VenturiApp {
         let engine = self.langpacks.engine();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
+        let plays_compounds =
+            transcript::plays_compounds(&self.session.project, timeline_id, track);
         let panel = &mut self.transcript_panel;
         let progress = &mut self.settings.panels.transcript_progress;
         let has_words = panel
@@ -662,8 +667,12 @@ impl VenturiApp {
                     if missing_secs <= 0.0 {
                         action.export_srt = has_words
                             && ui
-                                .button(t!("transcript.export_srt"))
+                                .add_enabled(
+                                    !plays_compounds,
+                                    egui::Button::new(t!("transcript.export_srt")),
+                                )
                                 .on_hover_text(t!("transcript.export_srt_hint"))
+                                .on_disabled_hover_text(t!("transcript.export_srt_compound"))
                                 .clicked();
                         return;
                     }

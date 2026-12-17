@@ -28,7 +28,9 @@ pub fn srt(words: &[TimelineWord], timeline_fps: f64) -> String {
         let next = cues
             .get(i + 1)
             .map_or(f64::INFINITY, |n| n.start / timeline_fps);
-        let end = (cue.end / timeline_fps).max(start + MIN_CUE_SECS).min(next);
+        let end = (cue.end / timeline_fps)
+            .clamp(start + MIN_CUE_SECS, start + MAX_CUE_SECS)
+            .min(next);
         // CRLF, as SubRip writes them: some players need it.
         let _ = write!(
             out,
@@ -75,8 +77,8 @@ fn cues(words: &[TimelineWord], fps: f64) -> Vec<Cue<'_>> {
         });
         match cues.last_mut() {
             Some(cue)
-                if continues
-                    && word.end - cue.start <= longest
+                // Words can start together: a cue each would leave the first no time.
+                if (word.start <= cue.start || continues && word.end - cue.start <= longest)
                     && line_break(cue.words.iter().map(|w| w.1).chain([piece.1])).is_some() =>
             {
                 cue.words.push(piece);

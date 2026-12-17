@@ -105,3 +105,24 @@ fn a_short_cue_lasts_a_second_without_overlapping_the_next() {
 fn hours_minutes_and_milliseconds_are_padded() {
     assert_eq!(Timestamp(3723.0456).to_string(), "01:02:03,046");
 }
+
+#[test]
+fn sentences_starting_together_share_a_cue() {
+    let words = [word(1.0, 1.1, "Yes."), word(1.0, 1.4, "No.")];
+    assert_eq!(
+        srt(&words, FPS),
+        "1\r\n00:00:01,000 --> 00:00:02,000\r\nYes. No.\r\n\r\n"
+    );
+}
+
+#[test]
+fn a_word_slowed_past_seven_seconds_is_shown_for_seven() {
+    assert!(srt(&[word(1.0, 11.0, "slow")], FPS).contains("00:00:01,000 --> 00:00:08,000"));
+}
+
+#[test]
+fn a_word_longer_than_a_line_is_kept_whole() {
+    let long = "a".repeat(50);
+    let words = [word(0.0, 0.5, "before"), word(0.6, 1.0, &long)];
+    assert_eq!(texts(&words), ["before", long.as_str()]);
+}
