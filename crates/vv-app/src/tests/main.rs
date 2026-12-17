@@ -2489,6 +2489,12 @@ fn the_auto_balance_needs_one_clip_under_the_playhead() {
     );
     assert!(!app.can_auto_balance(&[target(clip_a), target(clip_b)]));
     assert!(!app.can_auto_balance(&[]));
+
+    app.preview_paused_for_export = true;
+    assert!(
+        !app.can_auto_balance(&[target(clip_a)]),
+        "its render would replace the frozen viewer's frame"
+    );
 }
 
 /// Bug: "playback starts only if I select the clip".
@@ -5552,6 +5558,33 @@ fn window_frame_bytes_follows_the_preview_resolution() {
     let media = hd_media(&mut app, 1, (1920, 1080));
     let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
     app.settings.preview_resolution = crate::settings::PreviewResolution::Half;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(960, 540)
+    );
+}
+
+#[test]
+fn window_frame_bytes_never_counts_a_media_above_its_own_size() {
+    let mut app = VenturiApp::default();
+    let small = hd_media(&mut app, 1, (640, 360));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, small, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Full;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(640, 360)
+    );
+}
+
+#[test]
+fn auto_preview_resolution_follows_the_viewer_scale() {
+    let mut app = VenturiApp::default();
+    let media = hd_media(&mut app, 1, (1920, 1080));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Auto;
+    app.viewer_scale = 0.4;
 
     assert_eq!(
         app.window_frame_bytes(root, 0, 100),
