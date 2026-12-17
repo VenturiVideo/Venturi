@@ -78,7 +78,7 @@ fn cues(words: &[TimelineWord], fps: f64) -> Vec<Cue<'_>> {
         match cues.last_mut() {
             Some(cue)
                 // Words can start together: a cue each would leave the first no time.
-                if word.start <= cue.start
+                if previous.is_some_and(|p| word.start <= p.start)
                     || continues
                         && word.end - cue.start <= longest
                         && line_break(cue.words.iter().map(|w| w.1).chain([piece.1])).is_some() =>

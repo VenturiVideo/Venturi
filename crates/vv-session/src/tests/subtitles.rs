@@ -116,6 +116,17 @@ fn sentences_starting_together_share_a_cue() {
 }
 
 #[test]
+fn sentences_starting_together_stay_in_the_cue_already_open() {
+    let words = [
+        word(0.0, 0.1, "Hello"),
+        word(0.2, 0.24, "Yes."),
+        word(0.2, 0.5, "No."),
+        word(0.6, 0.9, "Next"),
+    ];
+    assert_eq!(texts(&words), ["Hello Yes. No.", "Next"]);
+}
+
+#[test]
 fn words_starting_together_share_a_cue_even_past_two_lines() {
     let long = "a".repeat(40);
     let words = [0.1, 0.2, 0.3].map(|end| word(1.0, 1.0 + end, &long));
