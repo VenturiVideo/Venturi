@@ -22,7 +22,8 @@ fn probe_from(media: Vec<(&'static str, MediaMeta)>) -> impl FnMut(&Path) -> Pro
     move |path| {
         media
             .iter()
-            .find(|(p, _)| Path::new(p) == path)
+            // Rooted paths gain the current drive on Windows once exported.
+            .find(|(p, _)| std::path::absolute(p).ok() == std::path::absolute(path).ok())
             .map(|(_, m)| (m.clone(), 42))
             .ok_or_else(|| "file not found".to_owned())
     }
@@ -1319,4 +1320,13 @@ fn a_reverse_speed_still_warns() {
     );
     let clip = &imported.project.timelines.values().next().unwrap().tracks[0].clips[0];
     assert_eq!(clip.freeze, None);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_letter_url_maps_to_a_windows_path() {
+    assert_eq!(
+        url_to_path("file:///C:/media/b%20roll.mov", Path::new("/")),
+        Some(PathBuf::from(r"C:\media\b roll.mov"))
+    );
 }

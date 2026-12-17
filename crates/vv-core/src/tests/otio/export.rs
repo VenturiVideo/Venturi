@@ -76,7 +76,14 @@ fn exports_tracks_in_compositing_order_with_gaps_between_clips() {
     assert_eq!(clip["source_range"]["start_time"]["rate"], 30.0);
     assert_eq!(clip["source_range"]["duration"]["value"], 300.0);
     let reference = &clip["media_references"]["DEFAULT_MEDIA"];
-    assert_eq!(reference["target_url"], "file:///tmp/a%20video.mp4");
+    let tmp = std::path::absolute("/tmp").unwrap();
+    let tmp = tmp.to_string_lossy().replace('\\', "/");
+    let tmp = tmp.strip_prefix('/').unwrap_or(&tmp);
+    assert_eq!(
+        reference["target_url"],
+        format!("file:///{tmp}/a%20video.mp4"),
+        "Windows adds the current drive"
+    );
     assert_eq!(reference["available_range"]["duration"]["value"], 1000.0);
 
     let generator = &tracks[1]["children"][0]["media_references"]["DEFAULT_MEDIA"];
@@ -466,4 +473,13 @@ fn keeps_what_otio_cannot_represent_in_metadata() {
     assert_eq!(meta["linked_group"], 7);
     assert_eq!(meta["effects"]["gain_db"]["default"], -6.0);
     assert_eq!(meta["display_color"], "Indigo");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_path_exports_as_a_drive_letter_url() {
+    assert_eq!(
+        file_url(Path::new(r"D:\clips\a b.mp4")),
+        "file:///D:/clips/a%20b.mp4"
+    );
 }

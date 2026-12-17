@@ -280,12 +280,17 @@ fn time_range(start: FrameIdx, duration: FrameIdx, fps: Rational) -> Value {
 
 fn file_url(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = absolute.to_string_lossy();
+    // RFC 8089 form, which other editors read: C:\dir → /C:/dir.
+    #[cfg(windows)]
+    let path = format!("/{}", path.replace('\\', "/"));
     let mut url = String::from("file://");
-    for byte in absolute.to_string_lossy().bytes() {
+    for (i, byte) in path.bytes().enumerate() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 url.push(byte as char)
             }
+            b':' if cfg!(windows) && i == 2 => url.push(':'),
             _ => url.push_str(&format!("%{byte:02X}")),
         }
     }
