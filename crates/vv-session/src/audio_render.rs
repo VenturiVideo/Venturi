@@ -4,7 +4,7 @@
 //! the normalizations are rendered the same way, by segment (§3.3).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -600,11 +600,13 @@ impl LevelCache {
             }
             state.parts.remove(&key);
         }
-        let mut bytes = Vec::new();
-        let mut file = std::fs::File::open(self.path(key)?).ok()?;
-        file.read_to_end(&mut bytes).ok()?;
+        let path = self.path(key)?;
+        let bytes = std::fs::read(&path).ok()?;
         // The prune drops by last use, not by when the file was written.
-        let _ = file.set_modified(std::time::SystemTime::now());
+        // Windows changes the time only through a writable handle.
+        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
         let (sources, part) = decode_parts(&bytes)?;
         if sources
             .iter()
