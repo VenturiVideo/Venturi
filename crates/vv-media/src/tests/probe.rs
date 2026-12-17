@@ -69,8 +69,8 @@ fn verify_last_decodable_frame_corrects_an_inflated_nominal() {
     );
 
     let fps = Rational::new(10, 1);
-    let (real, _) = verify_last_decodable_frame(&path, fps, 10);
-    let (corrected, _) = verify_last_decodable_frame(&path, fps, 10_000);
+    let real = verify_last_decodable_frame(&path, fps, 10);
+    let corrected = verify_last_decodable_frame(&path, fps, 10_000);
 
     assert_eq!(
         corrected, real,

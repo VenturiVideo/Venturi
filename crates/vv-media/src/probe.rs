@@ -193,7 +193,7 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
         .streams()
         .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
         .count() as u16;
-    let (fps, coded_width, coded_height, mut orientation) =
+    let (fps, coded_width, coded_height, orientation) =
         video.unwrap_or((AUDIO_ONLY_FPS, 0, 0, Orientation::default()));
     let duration_secs = input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
     let nominal_duration_frames = (duration_secs * fps.as_f64()).round() as i64;
@@ -203,9 +203,7 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
     // `held_timeline_frame`) would get `None` forever if we blindly
     // trusted the arithmetic.
     let duration_frames = if video.is_some() {
-        let (frames, declared) = verify_last_decodable_frame(path, fps, nominal_duration_frames);
-        orientation = declared.unwrap_or(orientation);
-        frames
+        verify_last_decodable_frame(path, fps, nominal_duration_frames)
     } else {
         nominal_duration_frames
     };
@@ -234,21 +232,17 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
 /// really comes out of the decoder. It never raises `nominal`: if something
 /// fails the arithmetic value is kept and the excess, if any, is ignored —
 /// this fix corrects only the overestimate, it does not introduce a new
-/// one. Also the orientation that frame declares, if any.
-fn verify_last_decodable_frame(
-    path: &Path,
-    fps: Rational,
-    nominal: i64,
-) -> (i64, Option<Orientation>) {
+/// one.
+fn verify_last_decodable_frame(path: &Path, fps: Rational, nominal: i64) -> i64 {
     let idx_of = |secs: f64| (secs * fps.as_f64()).round() as FrameIdx;
     let Some((last_packet_secs, last_key_secs)) = scan_tail(path, fps, nominal) else {
-        return (nominal, None);
+        return nominal;
     };
     match decode_from(path, last_key_secs) {
-        Some((secs, orientation)) => ((idx_of(secs) + 1).min(nominal), orientation),
+        Some(secs) => (idx_of(secs) + 1).min(nominal),
         // The final GOP does not decode: stop at the demux, which is
         // closer to the truth than the arithmetic anyway.
-        None => ((idx_of(last_packet_secs) + 1).min(nominal), None),
+        None => (idx_of(last_packet_secs) + 1).min(nominal),
     }
 }
 
@@ -293,9 +287,9 @@ fn scan_tail(path: &Path, fps: Rational, nominal: i64) -> Option<(f64, f64)> {
 }
 
 /// Pts of the last frame the decoder produces starting from the keyframe at
-/// `from_secs`, in seconds, and the orientation it declares. No scaler: the
-/// pixels are not needed.
-fn decode_from(path: &Path, from_secs: f64) -> Option<(f64, Option<Orientation>)> {
+/// `from_secs`, in seconds. No scaler: only the timestamp is needed, not
+/// the pixels.
+fn decode_from(path: &Path, from_secs: f64) -> Option<f64> {
     let mut input = ffmpeg::format::input(&path).ok()?;
     let stream = video_stream(&input)?;
     let stream_index = stream.index();
@@ -312,16 +306,13 @@ fn decode_from(path: &Path, from_secs: f64) -> Option<(f64, Option<Orientation>)
     input.seek(ts, ..ts).ok()?;
 
     let mut frame = ffmpeg::frame::Video::empty();
-    let mut last = None;
-    let mut drain = |decoder: &mut ffmpeg::decoder::Video,
-                     last: &mut Option<(f64, Option<Orientation>)>| {
+    let mut last: Option<f64> = None;
+    let mut drain = |decoder: &mut ffmpeg::decoder::Video, last: &mut Option<f64>| {
         while decoder.receive_frame(&mut frame).is_ok() {
             let Some(secs) = frame.pts().map(|pts| pts as f64 * time_base) else {
                 continue;
             };
-            if last.is_none_or(|(max, _)| secs > max) {
-                *last = Some((secs, Orientation::from_frame(&frame)));
-            }
+            *last = Some(last.map_or(secs, |max: f64| max.max(secs)));
         }
     };
     for (stream, packet) in input.packets() {

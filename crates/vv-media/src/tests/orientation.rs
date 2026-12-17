@@ -318,40 +318,47 @@ fn a_photo_is_as_large_as_its_exif_orientation_shows_it() {
     }
 }
 
-/// H.264 can declare a rotation on some frames only: here the first one.
+/// H.264 can declare a rotation on its frames alone, here on the first one:
+/// the last one too, in the video of one frame.
 #[test]
-fn a_rotation_declared_by_some_frames_leaves_the_video_as_probed() {
+fn a_rotation_declared_by_the_frames_alone_is_ignored() {
     let fixture = Fixture::new();
-    let plain = fixture.0.join("plain.mp4");
-    test_support::ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x48:rate=25:duration=0.2",
-            "-c:v",
-            "libx264",
-        ],
-        &plain,
-    );
-    let path = fixture.0.join("declared.mp4");
-    test_support::ffmpeg(
-        &[
-            "-i",
-            plain.to_str().unwrap(),
-            "-c",
-            "copy",
-            "-bsf:v",
-            "h264_metadata=display_orientation=insert:rotate=90",
-        ],
-        &path,
-    );
-    let meta = probe(&path).unwrap();
-    let mut decoder = Decoder::open_media(&path, &meta, &[], HwPriority::Normal).unwrap();
-    let mut frames = 0;
-    while let Some((_, frame)) = decoder.next_frame().unwrap() {
-        assert_eq!((frame.width, frame.height), (meta.width, meta.height));
-        frames += 1;
+    for count in [1, 5] {
+        let plain = fixture.0.join(format!("plain{count}.mp4"));
+        test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=25",
+                "-frames:v",
+                &count.to_string(),
+                "-c:v",
+                "libx264",
+            ],
+            &plain,
+        );
+        let path = fixture.0.join(format!("declared{count}.mp4"));
+        test_support::ffmpeg(
+            &[
+                "-i",
+                plain.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:v",
+                "h264_metadata=display_orientation=insert:rotate=90",
+            ],
+            &path,
+        );
+        let meta = probe(&path).unwrap();
+        assert_eq!((meta.width, meta.height), (64, 48));
+        assert_eq!(meta.file.turn, Some(vv_core::Turn::None));
+        let mut decoder = Decoder::open_media(&path, &meta, &[], HwPriority::Normal).unwrap();
+        let mut frames = 0;
+        while let Some((_, frame)) = decoder.next_frame().unwrap() {
+            assert_eq!((frame.width, frame.height), (64, 48));
+            frames += 1;
+        }
+        assert_eq!(frames, count);
     }
-    assert_eq!(frames, 5);
 }
