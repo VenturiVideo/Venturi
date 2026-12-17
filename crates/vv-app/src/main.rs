@@ -3235,8 +3235,22 @@ impl VenturiApp {
 
     /// Deleting a compound clip deletes its nested timeline
     /// (`vv_core::RemoveMedia`): if it was being edited, one goes back up to the
-    /// upper level that still exists.
+    /// upper level that still exists. A deleted level above it leaves the
+    /// breadcrumb.
     fn leave_removed_timelines(&mut self) {
+        for level in (0..self.timeline_stack.len()).rev() {
+            let id = self.timeline_stack[level];
+            if self.session.project.timelines.contains_key(id) {
+                continue;
+            }
+            self.timeline_stack.remove(level);
+            self.entered_from.remove(level);
+            // Its clip opened the deleted level, not the one now after it:
+            // the playhead inside no longer maps through it.
+            if let Some(parent) = level.checked_sub(1) {
+                self.entered_from[parent].0 = None;
+            }
+        }
         while self
             .timeline_id
             .is_some_and(|id| !self.session.project.timelines.contains_key(id))
