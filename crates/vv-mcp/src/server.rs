@@ -6,18 +6,20 @@ use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, PromptMessage, Role, ServerCapabilities,
-    ServerConfig,
+    CallToolResult, ContentBlock, Implementation, ProgressNotificationParam, PromptMessage, Role,
+    ServerCapabilities, ServerConfig,
 };
+use rmcp::service::RequestContext;
 use rmcp::{
-    ErrorData, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
+    ErrorData, RoleServer, ServerHandler, ServiceExt, prompt, prompt_handler, prompt_router, tool,
     tool_handler, tool_router,
 };
+use tokio::sync::oneshot;
 use vv_session::Session;
 
 use crate::stdout_guard::ProtocolOut;
 use crate::tools::*;
-use crate::{McpHandle, channel, run_headless};
+use crate::{McpHandle, Progress, channel, run_headless};
 
 /// The recording-cleaning steps: in `INSTRUCTIONS` and in the
 /// `clean_recording` prompt, which puts them in the user turn, where small
@@ -52,6 +54,26 @@ pub struct VenturiServer {
     prompt_router: PromptRouter<Self>,
 }
 
+fn tool_return(result: Result<ToolResult, oneshot::error::RecvError>) -> ToolReturn {
+    let result =
+        result.unwrap_or_else(|_| Err(ToolError("Venturi stopped before answering".into())));
+    Ok(match result {
+        Ok(output) => {
+            let text = serde_json::to_string(&output.value)
+                .unwrap_or_else(|e| format!("unserializable result: {e}"));
+            let mut content = vec![ContentBlock::text(text)];
+            if let Some(png) = output.image_png {
+                content.push(ContentBlock::image(
+                    base64::engine::general_purpose::STANDARD.encode(png),
+                    "image/png",
+                ));
+            }
+            CallToolResult::success(content)
+        }
+        Err(e) => CallToolResult::error(vec![ContentBlock::text(e.0)]),
+    })
+}
+
 #[tool_router]
 impl VenturiServer {
     pub fn new(handle: McpHandle) -> Self {
@@ -63,26 +85,33 @@ impl VenturiServer {
     }
 
     async fn call(&self, call: ToolCall) -> ToolReturn {
-        let result = self
-            .handle
-            .submit(call)
-            .await
-            .unwrap_or_else(|_| Err(ToolError("Venturi stopped before answering".into())));
-        Ok(match result {
-            Ok(output) => {
-                let text = serde_json::to_string(&output.value)
-                    .unwrap_or_else(|e| format!("unserializable result: {e}"));
-                let mut content = vec![ContentBlock::text(text)];
-                if let Some(png) = output.image_png {
-                    content.push(ContentBlock::image(
-                        base64::engine::general_purpose::STANDARD.encode(png),
-                        "image/png",
-                    ));
+        tool_return(self.handle.submit(call).await)
+    }
+
+    /// `call`, sending the progress of the work to a client that asked for it.
+    async fn call_reporting(
+        &self,
+        call: ToolCall,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        let Some(token) = context.meta.get_progress_token() else {
+            return self.call(call).await;
+        };
+        let (progress, mut reports) = Progress::channel();
+        let mut result = self.handle.submit_reporting(call, progress);
+        loop {
+            tokio::select! {
+                // No progress may follow the result.
+                biased;
+                result = &mut result => return tool_return(result),
+                Some(report) = reports.recv(), if !context.ct.is_cancelled() => {
+                    let params = ProgressNotificationParam::new(token.clone(), report.done)
+                        .with_total(report.total)
+                        .with_message(report.message);
+                    let _ = context.peer.notify_progress(params).await;
                 }
-                CallToolResult::success(content)
             }
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.0)]),
-        })
+        }
     }
 
     #[tool(
@@ -301,22 +330,36 @@ impl VenturiServer {
     #[tool(
         description = "Words spoken, as tuples named by `fields`: in an audio stream of a media (its frames), or on an audio track of a timeline (`timeline_id`, `track` default the first with media; its frames, after every cut, with the timeline's `revision`). `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second) or, on a timeline, two clips: enough to spot repeated takes and cut between phrases. The text has no punctuation and no sentence capitals: a phrase ends at a pause or a cut, never at a sentence end, so judge where a sentence ends by its words. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. On a timeline also `repeats`, `[earlier, later, text]` (named by `repeat_fields`; `earlier` and `later` the `[s, e]` of each occurrence): words heard twice close together, case and punctuation ignored, \"[?]\" never — the same word back to back, two words within 3 s, three or more within 10 s. Candidates for a false start or a second take, not orders: some repetitions are wanted. \"[?]\" marks speech the engine did not transcribe, often a mumble or a false start: listen to nothing, just treat it as a fragment to cut, unless the sentence around it does not read whole without it. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; with the per-language models the spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms with the per-language models, about 0.1 s with Parakeet (its frames are 80 ms). Which engine transcribes is a setting of the user: Parakeet (multilingual, on the GPU, CPU as fallback, detects the language and ignores `language`) or the per-language models (`language`, ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el, default the one picked in Venturi's settings; a language not installed is downloaded first, 1.2 GB, once; about 5x real time on the CPU). Either way it runs only on what no earlier request transcribed: the cache is per media (plus language with the per-language models) and shared with the editor's Transcript panel, so what the panel shows, or anything asked before, answers at once, on the timeline too after cutting it. In the cleaning recipe of the server instructions, `transcribe` is steps 1 and 4, and `detail` `words` is how to choose the ranges to drop inside a phrase (repeated words, a restart)."
     )]
-    async fn transcribe(&self, Parameters(args): Parameters<TranscribeArgs>) -> ToolReturn {
-        self.call(ToolCall::Transcribe(args)).await
+    async fn transcribe(
+        &self,
+        Parameters(args): Parameters<TranscribeArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        self.call_reporting(ToolCall::Transcribe(args), context)
+            .await
     }
 
     #[tool(
         description = "The pauses of the speech on a timeline, found as the editor's Remove Silences does: voice activity detection (not loudness, so background noise and breaths are not speech) on the clips of an audio track (`track`, default the first with media) or on `clip_ids`. Returns the `[start, end)` timeline ranges to cut, each already keeping `head_secs`/`tail_secs` of the pause next to the speech, with the timeline's `revision`. A range counts only where every analyzed clip is without speech. Words of an existing transcript are never cut: transcribe first to protect quiet words. With `apply` it removes them too, rippling every unlocked track, in one undo step; else cut them (or some) with delete_ranges and `ripple`. Unset parameters take the dialog's defaults, echoed in `params`. Each media stream is decoded and analyzed whole, once: the analysis is shared with the editor and kept until Venturi quits. For pauses only, when there is no transcript: cleaning a recording that has one is `cut_words`'s job."
     )]
-    async fn find_silences(&self, Parameters(args): Parameters<FindSilencesArgs>) -> ToolReturn {
-        self.call(ToolCall::FindSilences(args)).await
+    async fn find_silences(
+        &self,
+        Parameters(args): Parameters<FindSilencesArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        self.call_reporting(ToolCall::FindSilences(args), context)
+            .await
     }
 
     #[tool(
         description = "The tool for cleaning a recording, in one call: drops the transcribed items you list in `remove` (`[s, e]` timeline frames as `transcribe` returned them, a phrase or a word; every item whose middle is inside is dropped, may be empty) and shortens the pauses between the kept words (`max_pause` seconds, default 0.3). Pauses are measured on the audio, not on the transcript's word bounds: only audio near the recording's noise floor and without speech is a pause, so a breath or a word's tail the transcript missed is never trimmed, and silence the word bounds stretch over is still shortened. Each cut edge lands in quiet audio near the boundary, never inside the core of a kept word — all but its outer 0.1 s (the transcript's timing tolerance on word bounds), or its middle third when very short, less any silence at its ends. Items listed in `not_removed` in the result stayed in the timeline — usually a word whose transcript bounds overlap a kept word with no audible gap between them. `repeats` in the result are those of the timeline after the cut, as `transcribe` lists them. One undo step, rippling every unlocked track; pass the `revision` as `if_revision`. The audio track (`track`, default the first with media) must be transcribed already, in the language `language` names, as `transcribe` was called."
     )]
-    async fn cut_words(&self, Parameters(args): Parameters<CutWordsArgs>) -> ToolReturn {
-        self.call(ToolCall::CutWords(args)).await
+    async fn cut_words(
+        &self,
+        Parameters(args): Parameters<CutWordsArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        self.call_reporting(ToolCall::CutWords(args), context).await
     }
 
     #[tool(

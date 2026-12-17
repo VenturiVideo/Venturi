@@ -8,6 +8,7 @@ mod host;
 mod ids;
 mod json;
 mod media_tools;
+mod progress;
 mod server;
 mod socket;
 mod stdout_guard;
@@ -20,6 +21,7 @@ pub use host::{
 pub use ids::timeline_id as parse_timeline_id;
 pub use json::{GuiState, project_json, state_json};
 pub use media_tools::encode_png;
+pub use progress::{Progress, Report};
 pub use server::{VenturiServer, serve_headless_stdio, serve_stdio};
 pub use socket::{SocketServer, bridge_stdio, socket_dir};
 pub use stdout_guard::{ProtocolOut, protect_stdout};

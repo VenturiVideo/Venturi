@@ -464,7 +464,7 @@ impl SmoothCut {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
+        crate::submit(queue, Some(encoder.finish()));
         // Safe to reuse right away: later work goes on the same queue.
         let mut pool = self.pool.lock().unwrap();
         pool.extend(used);

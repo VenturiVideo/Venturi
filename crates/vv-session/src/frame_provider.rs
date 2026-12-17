@@ -10,6 +10,14 @@ use vv_media::FrameYuv420;
 
 use crate::export::ExportError;
 
+/// A decoded frame, on the GPU when the export's decoders share the
+/// compositor's device.
+#[derive(Clone)]
+pub enum VideoFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(Arc<vv_render::GpuYuvFrame>),
+}
+
 /// `&mut self`: the export keeps the decoders open.
 pub trait FrameProvider {
     /// `Ok(None)` = not available now (preview: not cached yet;
@@ -21,6 +29,18 @@ pub trait FrameProvider {
         clip: &Clip,
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<FrameYuv420>>, ExportError>;
+
+    /// Like `frame_for`, possibly left on the GPU.
+    fn video_frame_for(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<VideoFrame>, ExportError> {
+        Ok(self
+            .frame_for(project, clip, timeline_frame)?
+            .map(VideoFrame::Cpu))
+    }
 
     /// The composed frame of `nested` (the nested timeline of a compound
     /// clip) at `local_frame`, as a GPU texture. `None` from the default
@@ -130,6 +150,11 @@ pub enum OwnedContent {
         /// Native resolution of the media (not of the proxy): the units of the crop.
         source_size: (u32, u32),
     },
+    /// As `Video`, decoded into the compositor's device.
+    GpuVideo {
+        frame: Arc<vv_render::GpuYuvFrame>,
+        source_size: (u32, u32),
+    },
     /// Compound clip composed on the GPU (see `FrameProvider::compound_texture`).
     Texture {
         texture: vv_render::PooledTexture,
@@ -147,6 +172,10 @@ impl OwnedLayer {
         let content = match &self.content {
             OwnedContent::Video { frame, source_size } => vv_render::LayerContent::Video {
                 frame: as_render_yuv_frame(frame),
+                source_size: *source_size,
+            },
+            OwnedContent::GpuVideo { frame, source_size } => vv_render::LayerContent::GpuVideo {
+                frame,
                 source_size: *source_size,
             },
             OwnedContent::Texture {
@@ -182,6 +211,13 @@ impl OwnedLayer {
                     source_size: source_size2,
                 },
             ) => Arc::ptr_eq(frame, frame2) && source_size == source_size2,
+            (
+                OwnedContent::GpuVideo { frame, source_size },
+                OwnedContent::GpuVideo {
+                    frame: frame2,
+                    source_size: source_size2,
+                },
+            ) => Arc::ptr_eq(frame, frame2) && source_size == source_size2,
             (OwnedContent::Solid(color), OwnedContent::Solid(color2)) => color == color2,
             (OwnedContent::Text(title), OwnedContent::Text(title2)) => title == title2,
             // What it adjusts is the rest of the stack, compared on its own.
@@ -213,6 +249,7 @@ pub struct GpuCompounds<'a> {
     compositor: &'a vv_render::Compositor,
     depth: u32,
     preview_divisor: u32,
+    exclusion: Option<Arc<std::sync::Mutex<()>>>,
 }
 
 impl<'a> GpuCompounds<'a> {
@@ -222,7 +259,17 @@ impl<'a> GpuCompounds<'a> {
             compositor,
             depth: 0,
             preview_divisor: 1,
+            exclusion: None,
         }
+    }
+
+    /// Held around each composition: see `FrameImporter::decode_exclusion`.
+    pub fn with_exclusion(self, exclusion: Option<Arc<std::sync::Mutex<()>>>) -> Self {
+        Self { exclusion, ..self }
+    }
+
+    fn exclusive<T>(&self, compose: impl FnOnce() -> T) -> T {
+        crate::export::lock_exclusion(self.exclusion.as_deref(), compose)
     }
 
     /// Composes the compound clips at most at their resolution divided by
@@ -243,6 +290,15 @@ impl FrameProvider for GpuCompounds<'_> {
         timeline_frame: FrameIdx,
     ) -> Result<Option<Arc<FrameYuv420>>, ExportError> {
         self.inner.frame_for(project, clip, timeline_frame)
+    }
+
+    fn video_frame_for(
+        &mut self,
+        project: &Project,
+        clip: &Clip,
+        timeline_frame: FrameIdx,
+    ) -> Result<Option<VideoFrame>, ExportError> {
+        self.inner.video_frame_for(project, clip, timeline_frame)
     }
 
     fn compound_texture(
@@ -266,12 +322,12 @@ impl FrameProvider for GpuCompounds<'_> {
         // Transparent background: where `nested` has nothing to show, what is
         // below in the outer timeline must stay visible. And the texture does
         // not go back to the pool, because we hold it until the pass.
-        Ok(Some(
+        Ok(Some(self.exclusive(|| {
             self.compositor.render_layers_to_owned_texture_transparent(
                 &render_layers,
                 vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-            ),
-        ))
+            )
+        })))
     }
 
     fn smooth_cut_texture(
@@ -281,12 +337,14 @@ impl FrameProvider for GpuCompounds<'_> {
         progress: f32,
         (width, height): (u32, u32),
     ) -> Option<vv_render::PooledTexture> {
-        Some(self.compositor.render_smooth_cut_to_owned_texture(
-            &from.as_render(),
-            &to.as_render(),
-            progress,
-            vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-        ))
+        Some(self.exclusive(|| {
+            self.compositor.render_smooth_cut_to_owned_texture(
+                &from.as_render(),
+                &to.as_render(),
+                progress,
+                vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
+            )
+        }))
     }
 
     fn matte_texture(
@@ -298,12 +356,14 @@ impl FrameProvider for GpuCompounds<'_> {
     ) -> Option<vv_render::PooledTexture> {
         let fill: Vec<_> = fill.iter().map(OwnedLayer::as_render).collect();
         let matte: Vec<_> = matte.iter().map(OwnedLayer::as_render).collect();
-        Some(self.compositor.render_matted_to_owned_texture(
-            &fill,
-            &matte,
-            mode,
-            vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
-        ))
+        Some(self.exclusive(|| {
+            self.compositor.render_matted_to_owned_texture(
+                &fill,
+                &matte,
+                mode,
+                vv_render::OutputFrame::exact(width, height).reduced(self.preview_divisor),
+            )
+        }))
     }
 }
 
@@ -457,14 +517,14 @@ fn clip_content(
         return Ok(ClipContent::Texture(texture));
     }
     Ok(provider
-        .frame_for(project, clip, timeline_frame)?
-        .map_or(ClipContent::None, ClipContent::Yuv))
+        .video_frame_for(project, clip, timeline_frame)?
+        .map_or(ClipContent::None, ClipContent::Frame))
 }
 
 /// The already obtained content of a clip, see `clip_content`.
 enum ClipContent {
     None,
-    Yuv(Arc<FrameYuv420>),
+    Frame(VideoFrame),
     Texture(vv_render::PooledTexture),
 }
 
@@ -512,7 +572,12 @@ fn build_layer(
             let source_size = clip_source_size(project, clip, timeline_size);
             match content {
                 ClipContent::None => return None,
-                ClipContent::Yuv(frame) => OwnedContent::Video { frame, source_size },
+                ClipContent::Frame(VideoFrame::Cpu(frame)) => {
+                    OwnedContent::Video { frame, source_size }
+                }
+                ClipContent::Frame(VideoFrame::Gpu(frame)) => {
+                    OwnedContent::GpuVideo { frame, source_size }
+                }
                 ClipContent::Texture(texture) => OwnedContent::Texture {
                     texture,
                     source_size,
