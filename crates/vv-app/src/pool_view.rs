@@ -1082,7 +1082,8 @@ fn fit_columns(columns: &mut [ColumnSetup], width: f32) {
     let room = (width - MIN_NAME_COL_W - min).max(0.0);
     if spare > room {
         for c in columns {
-            c.width = MIN_COLUMN_W + (c.width - MIN_COLUMN_W) * room / spare;
+            // Divided first: a huge saved width would overflow.
+            c.width = MIN_COLUMN_W + (c.width - MIN_COLUMN_W) / spare * room;
         }
     }
 }

@@ -81,6 +81,7 @@ impl From<serde_json::Value> for PoolColumns {
             .into_iter()
             .flatten()
             .filter_map(|entry| ColumnSetup::deserialize(entry).ok())
+            .filter(|setup| setup.width.is_finite())
             .collect();
         let position = |column| saved.iter().position(|s| s.column == column);
         let mut columns = Self::default();

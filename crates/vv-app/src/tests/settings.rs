@@ -222,6 +222,11 @@ fn unreadable_pool_columns_do_not_lose_the_other_settings() {
     let default = PoolColumns::default();
     assert_eq!(load(r#"{"usage": true, "duration": true}"#), default);
     assert_eq!(load(r#"[{"column": "codec", "shown": true}, 3]"#), default);
+    assert_eq!(
+        load(r#"[{"column": "duration", "shown": true, "width": 1e300}]"#),
+        default,
+        "too wide for an f32"
+    );
 
     let mut expected = default;
     expected.move_to(PoolColumn::Duration, PoolColumn::Usage);

@@ -23,6 +23,8 @@ fn wide_columns_shrink_to_leave_room_to_the_name() {
     assert_eq!(fit(&[56.0, 64.0], 300.0), [56.0, 64.0]);
     assert_eq!(fit(&[240.0, 140.0], 310.0), [140.0, 90.0]);
     assert_eq!(fit(&[240.0, 140.0], 100.0), [MIN_COLUMN_W; 2]);
+    assert_eq!(fit(&[f32::MAX, 40.0], 310.0), [190.0, MIN_COLUMN_W]);
+    assert_eq!(fit(&[f32::MAX; 2], 310.0), [MIN_COLUMN_W; 2]);
     assert!(fit(&[], 300.0).is_empty());
 }
 
