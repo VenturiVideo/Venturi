@@ -141,10 +141,9 @@ fn guess_matrix(space: color::Space, height: u32) -> ColorMatrix {
 /// decode thread (e.g. the decode-ahead in `playback`) owns its own
 /// instance.
 pub struct Decoder {
-    /// The stream's, until a frame declares its own.
+    /// For a video the stream's, as `probe` reports it: the frames' own can
+    /// come and go within it.
     orientation: crate::orientation::Orientation,
-    /// The frames come out as stored, whatever rotation the file declares.
-    as_stored: bool,
     path: PathBuf,
     ictx: ffmpeg::format::context::Input,
     decoder: ffmpeg::codec::decoder::Video,
@@ -253,7 +252,6 @@ impl Decoder {
 
         Ok(Self {
             orientation,
-            as_stored: false,
             path: path.to_path_buf(),
             ictx,
             decoder,
@@ -301,34 +299,34 @@ impl Decoder {
             .cloned()
             .collect();
         let mut decoder = Self::open_with(path, &hw, priority)?;
-        if meta.file.turn.is_none() {
-            decoder.set_as_stored();
+        let as_stored = meta.file.turn.is_none();
+        if as_stored {
+            decoder.orientation = Default::default();
         }
         // Otherwise an image would hit EOF after the first frame.
         if is_image {
-            decoder.into_image()
+            decoder.into_image(as_stored)
         } else {
             Ok(decoder)
         }
     }
 
-    fn set_as_stored(&mut self) {
-        self.as_stored = true;
-        self.orientation = Default::default();
-    }
-
     /// Like `open`, for a still image: decodes the single frame immediately.
     pub fn open_image(path: &Path) -> Result<Self, crate::MediaError> {
-        Self::open(path)?.into_image()
+        Self::open(path)?.into_image(false)
     }
 
-    fn into_image(mut self) -> Result<Self, crate::MediaError> {
+    fn into_image(mut self, as_stored: bool) -> Result<Self, crate::MediaError> {
         // The same fps as `probe_image`, not the demuxer's (fictitious) one, or
         // the seek seconds would not match the media frames.
         self.fps = crate::probe::IMAGE_FPS;
         let (_, mut raw) = self
             .decode_next_raw()?
             .ok_or_else(|| crate::MediaError::NoStream(self.path.display().to_string()))?;
+        // The EXIF tag of a photo is on its frame, not on the stream.
+        if !as_stored && let Some(declared) = crate::orientation::Orientation::from_frame(&raw) {
+            self.orientation = declared;
+        }
         self.still_image = Some(self.convert(&mut raw)?);
         Ok(self)
     }
@@ -724,11 +722,9 @@ impl Decoder {
         );
         crate::hw::mark_failed(&self.path);
         let (transfer_time, observed_gop) = (self.transfer_time, self.observed_gop);
-        let as_stored = self.as_stored;
+        let orientation = self.orientation;
         *self = Self::open(&self.path)?;
-        if as_stored {
-            self.set_as_stored();
-        }
+        self.orientation = orientation;
         self.transfer_time = transfer_time;
         self.observed_gop = observed_gop;
         Ok(())
@@ -826,13 +822,6 @@ impl Decoder {
         self.max_size = max;
     }
 
-    fn frame_orientation(&self, decoded: &ffmpeg::frame::Video) -> crate::orientation::Orientation {
-        if self.as_stored {
-            return self.orientation;
-        }
-        crate::orientation::Orientation::from_frame(decoded).unwrap_or(self.orientation)
-    }
-
     fn convert_any(
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
@@ -845,7 +834,7 @@ impl Decoder {
         );
         if self.keep_on_gpu
             && shared
-            && self.frame_orientation(decoded) == Default::default()
+            && self.orientation == Default::default()
             && crate::hw::is_single_nv12_vulkan(decoded)
         {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
@@ -861,8 +850,7 @@ impl Decoder {
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
     ) -> Result<Arc<FrameYuv420>, crate::MediaError> {
-        let orientation = self.frame_orientation(decoded);
-        self.orientation = orientation;
+        let orientation = self.orientation;
         let mut downloaded;
         let decoded = if crate::hw::is_hw_frame(decoded) {
             downloaded = crate::hw::download(decoded, &mut self.transfer_time)?;

@@ -48,7 +48,7 @@ impl Orientation {
         (a * c + b * d == 0).then_some(Self(axes))
     }
 
-    /// The one a decoded frame declares itself: the EXIF tag of a photo.
+    /// The one a decoded frame declares itself, like the EXIF tag of a photo.
     pub(crate) fn from_frame(frame: &ffmpeg_next::frame::Video) -> Option<Self> {
         frame
             .side_data(ffmpeg_next::util::frame::side_data::Type::DisplayMatrix)
