@@ -42,9 +42,10 @@ pub struct ExportDialog {
     gpu_decoders: Vec<HwDevice>,
     /// `None` decodes on the CPU.
     decoder: Option<HwDevice>,
-    /// Switch to NVENC once its check passes, unless an encoder was picked
-    /// meanwhile (`ExportSettings::preferred` without blocking the UI).
-    nvenc_pending: bool,
+    /// Switch to the first `VideoCodec::preferred` whose check passes,
+    /// unless an encoder was picked meanwhile (`ExportSettings::preferred`
+    /// without blocking the UI).
+    encoder_pending: bool,
     /// File dialog opened on a separate thread (on the GNOME/Wayland event
     /// loop thread it marks the app as unresponsive).
     browsing: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
@@ -64,7 +65,7 @@ impl ExportDialog {
             gpu_decoders,
             remembered_custom_size: settings.custom_size,
             settings,
-            nvenc_pending: false,
+            encoder_pending: false,
             whole_timeline: false,
             browsing: None,
         }
@@ -73,20 +74,34 @@ impl ExportDialog {
     /// With the settings of `ExportSettings::preferred`.
     pub fn preferred(output_path: PathBuf, gpu_decoders: Vec<HwDevice>) -> Self {
         let settings = ExportSettings::with_preferred_audio(output_path);
+        // Only Vulkan decoding keeps the frames on the GPU through the export.
+        let decoder = gpu_decoders
+            .iter()
+            .find(|device| matches!(device, HwDevice::Vulkan(_)))
+            .cloned();
         Self {
-            nvenc_pending: true,
+            encoder_pending: true,
+            decoder,
             ..Self::new(settings, gpu_decoders)
         }
     }
 
     /// Starts the encoders' checks; `true` while some is still running.
     fn poll_encoder_checks(&mut self) -> bool {
-        if self.nvenc_pending
-            && let Some(available) = VideoCodec::Nvenc.availability()
-        {
-            self.nvenc_pending = false;
-            if available {
-                self.settings.video = VideoSettings::for_codec(VideoCodec::Nvenc);
+        if self.encoder_pending {
+            // Stops at the first check still running: a later encoder must
+            // not win over an earlier one that is about to pass.
+            let checked = VideoCodec::preferred()
+                .iter()
+                .map(|codec| (codec, codec.availability()))
+                .find(|(_, available)| *available != Some(false));
+            match checked {
+                Some((_, None)) => {}
+                Some((&codec, _)) => {
+                    self.encoder_pending = false;
+                    self.settings.video = VideoSettings::for_codec(codec);
+                }
+                None => self.encoder_pending = false,
             }
         }
         // Not `any`: every check must start now, not one after the other.
@@ -268,7 +283,7 @@ impl ExportDialog {
                 );
                 if video.codec != before {
                     *video = VideoSettings::for_codec(video.codec);
-                    self.nvenc_pending = false;
+                    self.encoder_pending = false;
                 }
                 ui.end_row();
 

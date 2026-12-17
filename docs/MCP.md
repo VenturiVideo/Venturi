@@ -411,10 +411,21 @@ language keeps Parakeet's times.
   words are placed again from the same cache.
 - **Cost.** Each model is downloaded once from Hugging Face, into
   `$XDG_CACHE_HOME/venturi/models` (1.2 GB for each language's). The
-  per-language models run on the CPU, at about 5× real time on a desktop
-  machine, also to place Parakeet's words; Parakeet runs on the GPU and
-  falls back to the CPU. Loading the
-  model takes a few seconds per call.
+  models run on the GPU or the CPU, as the settings say (Transcript), or
+  the `VV_TRANSCRIBE_DEVICE` environment variable (`gpu` or `cpu`). On the
+  CPU a per-language model runs at about 5× real time on a desktop
+  machine, also to place Parakeet's words; on the GPU, many times faster.
+  When the video memory cannot hold both, Parakeet and the per-language
+  model take turns; with too little for one, it runs on the CPU. Loading
+  the models takes a few seconds; they stay loaded a minute after the
+  last transcription, or for good if the settings say so.
+- **It reports its progress.** To a client that asks for it (a
+  `progressToken`), about once a second while it works: the seconds of audio
+  done of the total, and the stage (downloading or loading the model,
+  transcribing, analyzing the speech). The last one covers the whole files
+  and follows the transcription, so a call goes on a little after every word
+  is there. It is about a hundred times faster, and the total counts it so.
+  `find_silences` and `cut_words` report their speech analysis too.
 - **Cut with media frames.** On a media transcript, `delete_ranges` with
   `media_id` takes those frames as they are and finds the material on the
   timeline, even after earlier cuts.

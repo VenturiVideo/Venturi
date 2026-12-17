@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use vv_session::transcript::{self, Engine, Language};
+use vv_session::transcript_models::{self, Device};
 
 /// What `in_use` holds while a Parakeet job runs, and what the settings
 /// confirm against: no language code can be it.
@@ -33,6 +34,8 @@ pub(crate) struct Langpacks {
     installed: Vec<&'static Language>,
     default: Option<&'static Language>,
     engine: Engine,
+    device: Option<Device>,
+    keep_loaded: bool,
     downloads: Vec<Download>,
     parakeet: Option<ParakeetDownload>,
     /// Of the transcription going on: removing it would make the job
@@ -68,6 +71,8 @@ impl Langpacks {
         self.installed = transcript::installed_languages();
         self.default = transcript::default_language();
         self.engine = transcript::engine();
+        self.device = Some(transcript_models::device());
+        self.keep_loaded = transcript_models::keep_loaded();
     }
 
     /// In the order of `transcript::LANGUAGES`.
@@ -87,6 +92,37 @@ impl Langpacks {
             // The effective engine, not the picked one: `VV_TRANSCRIBE_ENGINE`
             // overrides it, and an unavailable choice falls back.
             Ok(()) => self.engine = transcript::engine(),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub(crate) fn device(&mut self) -> Device {
+        self.load();
+        self.device.unwrap_or(Device::Cpu)
+    }
+
+    pub(crate) fn set_device(&mut self, device: Device) {
+        match transcript_models::set_device(device) {
+            // `VV_TRANSCRIBE_DEVICE` overrides the choice.
+            Ok(()) => {
+                self.device = Some(transcript_models::device());
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub(crate) fn keep_loaded(&mut self) -> bool {
+        self.load();
+        self.keep_loaded
+    }
+
+    pub(crate) fn set_keep_loaded(&mut self, keep: bool) {
+        match transcript_models::set_keep_loaded(keep) {
+            Ok(()) => {
+                self.keep_loaded = keep;
+                self.error = None;
+            }
             Err(e) => self.error = Some(e),
         }
     }
@@ -222,6 +258,8 @@ impl Langpacks {
         }
         // The effective engine can change with the model gone.
         self.engine = transcript::engine();
+        self.device = Some(transcript_models::device());
+        self.keep_loaded = transcript_models::keep_loaded();
     }
 
     /// Picks up the downloads that ended.

@@ -173,3 +173,78 @@ fn a_blank_timeline_argument_is_no_argument() {
 fn a_timeline_argument_goes_in_as_given() {
     assert!(clean_recording_text(Some(" Take ")).contains("timeline ` Take `"));
 }
+
+#[derive(Clone, Default)]
+struct ProgressClient(std::sync::Arc<std::sync::Mutex<Vec<ProgressNotificationParam>>>);
+
+impl ClientHandler for ProgressClient {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _: rmcp::service::NotificationContext<rmcp::RoleClient>,
+    ) {
+        self.0.lock().unwrap().push(params);
+    }
+}
+
+#[tokio::test]
+async fn a_long_call_sends_its_progress() {
+    let dir = crate::dispatch::tests::test_dir("server-progress");
+    // Its own audio: the speech analyses are cached for the whole process.
+    let audio = dir.join("tone.wav");
+    vv_media::test_support::ffmpeg(
+        &["-f", "lavfi", "-i", "sine=frequency=330:duration=3"],
+        &audio,
+    );
+    let (handle, inbox) = channel(|| {});
+    let host = std::thread::spawn(move || {
+        run_headless(Session::default(), inbox);
+    });
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let service = VenturiServer::new(handle).serve(server_io).await?;
+        service.waiting().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    let received = ProgressClient::default();
+    let client = received.clone().serve(client_io).await.unwrap();
+    let call = async |name: &'static str, args: serde_json::Value| {
+        let args = args.as_object().unwrap().clone();
+        let result = client
+            .call_tool(CallToolRequestParams::new(name).with_arguments(args))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "{}", text(&result));
+        serde_json::from_str::<serde_json::Value>(text(&result)).unwrap()
+    };
+
+    let imported = call("import_media", serde_json::json!({ "paths": [audio] })).await;
+    let media = &imported["media"][0]["id"];
+    let timeline = call(
+        "create_timeline",
+        serde_json::json!({ "name": "T", "from_media": media }),
+    )
+    .await;
+    call(
+        "insert_clip",
+        serde_json::json!({
+            "timeline_id": timeline["id"], "media_id": media, "at": 0
+        }),
+    )
+    .await;
+    assert!(received.0.lock().unwrap().is_empty());
+    call(
+        "find_silences",
+        serde_json::json!({ "timeline_id": timeline["id"] }),
+    )
+    .await;
+
+    let reports = received.0.lock().unwrap().clone();
+    assert!(!reports.is_empty());
+    assert_eq!(reports[0].message.as_deref(), Some("Analyzing the speech"));
+    assert!((reports[0].total.unwrap() - 3.0).abs() < 0.1);
+
+    client.cancel().await.unwrap();
+    let _ = server.await;
+    host.join().unwrap();
+}

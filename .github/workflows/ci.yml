@@ -5,24 +5,35 @@ on:
   push:
     branches: [master]
 
+# A new push to a PR supersedes the run still going for the old one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-24.04
     # Same distro and packages as container/Containerfile: Fedora's FFmpeg
     # (RPM Fusion) is the one the project is developed against.
     container: fedora:44
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Install dependencies
         run: |
           dnf install -y \
             https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-44.noarch.rpm
           dnf install -y \
-            rust cargo clippy rustfmt git \
+            rust cargo clippy rustfmt git mold \
             ffmpeg ffmpeg-devel \
             clang clang-devel \
             wayland-devel libxkbcommon-devel libxkbcommon-x11 libX11-devel \
             vulkan-loader-devel mesa-vulkan-drivers \
             alsa-lib-devel
+          # The image's zstd binary must match the libzstd dnf just upgraded,
+          # or rust-cache's tar fails and the cache is silently never saved.
+          dnf upgrade -y zstd
+          echo ok | zstdmt -q | zstd -dq
           # No sound card on the runner: a null device keeps cpal happy.
           printf 'pcm.!default {\n  type null\n}\nctl.!default {\n  type null\n}\n' \
             > /etc/asound.conf
@@ -40,6 +51,8 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.hash }}
           cache-on-failure: true
+          # PR caches are visible only to their own PR and would evict master's.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Format
         run: cargo fmt --check
@@ -62,9 +75,38 @@ jobs:
             --skip preview_mix_follows_audio_clip_edits \
             --skip space_plays_the_media_pool_preview
 
-  # The macOS loader, the native editor and the fixture bundle: the Linux job
+  # macOS runners are scarce and queue for up to half an hour: on PRs the
+  # macOS job runs only when vv-plugin, vv-render or their dependencies change.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      plugin: ${{ steps.filter.outputs.plugin }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            plugin:
+              - 'crates/vv-plugin/**'
+              - 'crates/vv-plugin-fixture/**'
+              - 'crates/vv-audio/**'
+              - 'crates/vv-core/**'
+              - 'crates/vv-render/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/ci.yml'
+
+  # The macOS loader, the native editor and the fixture bundle, and vv-render,
+  # whose Vulkan-only code must stay out of the macOS build: the Linux job
   # covers the rest of the workspace.
   vv-plugin-macos:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.plugin == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -76,3 +118,6 @@ jobs:
 
       - name: Test
         run: cargo test -p vv-plugin
+
+      - name: Clippy (vv-render)
+        run: cargo clippy -p vv-render --all-targets -- -D warnings
