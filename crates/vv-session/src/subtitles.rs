@@ -69,8 +69,7 @@ fn cues(words: &[TimelineWord], fps: f64) -> Vec<Cue<'_>> {
     let longest = MAX_CUE_SECS * fps;
     let mut cues: Vec<Cue> = Vec::new();
     let mut previous: Option<&TimelineWord> = None;
-    // Speech the engine could not transcribe has no text to show.
-    for word in words.iter().filter(|w| w.text != "[?]") {
+    for word in words.iter().filter(|w| has_text(w)) {
         let piece = (word.text.as_str(), word.text.chars().count());
         let continues = previous.is_some_and(|p| {
             p.clip == word.clip && word.start - p.end < pause && !ends_sentence(&p.text)
@@ -95,6 +94,16 @@ fn cues(words: &[TimelineWord], fps: f64) -> Vec<Cue<'_>> {
         previous = Some(word);
     }
     cues
+}
+
+/// Whether `srt` has anything to write of `words`.
+pub fn any_text(words: &[TimelineWord]) -> bool {
+    words.iter().any(has_text)
+}
+
+/// Speech the engine could not transcribe has no text to show.
+fn has_text(word: &TimelineWord) -> bool {
+    word.text != "[?]"
 }
 
 fn ends_sentence(text: &str) -> bool {

@@ -562,7 +562,7 @@ impl VenturiApp {
         let has_words = panel
             .doc
             .as_ref()
-            .is_some_and(|(key, doc)| *key == doc_key && !doc.words.is_empty());
+            .is_some_and(|(key, doc)| *key == doc_key && subtitles::any_text(&doc.words));
         ui.horizontal_wrapped(|ui| {
             let mut chosen = track;
             egui::ComboBox::from_id_salt("transcript_track")
