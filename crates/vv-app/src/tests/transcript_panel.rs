@@ -223,6 +223,43 @@ fn clicking_a_word_jumps_to_it_and_del_cuts_the_selected_words() {
 }
 
 #[test]
+fn detached_transcript_cuts_once_after_the_text_widget_handles_delete() {
+    let mut app = app_with_spoken_clip();
+    let mut driver = driver();
+    let output = driver.settle(&mut app);
+    driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
+    driver.click(&mut app, center_of(&output, "tre"), egui::Modifiers::SHIFT);
+    let child = egui::RawInput {
+        events: vec![DELETE],
+        ..Default::default()
+    };
+    driver
+        .ctx
+        .run_ui(child, |ui| {
+            app.show_properties_panel(ui, &[], &[]);
+            crate::panel_window::record_input(ui, "properties");
+        })
+        .textures_delta
+        .clear();
+    assert!(app.transcript_panel.text_focused);
+    app.settings.panels.inspector_window.detached = true;
+    driver.ctx.set_embed_viewports(false);
+    let mut input = egui::RawInput {
+        focused: false,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &driver.ctx, &mut input);
+    driver
+        .ctx
+        .run_ui(input, |ui| app.handle_shortcuts(ui))
+        .textures_delta
+        .clear();
+    assert_eq!(clips(&app), [(0, 43), (43, 188)]);
+    app.undo();
+    assert_eq!(clips(&app), [(0, 250)]);
+}
+
+#[test]
 fn a_selected_pause_is_cut_down_to_a_short_silence() {
     let mut app = app_with_spoken_clip();
     let mut driver = driver();
@@ -610,41 +647,4 @@ fn transcript_frame_cost() {
         measure(&mut driver, &mut app, "selection, static", &mut |_| {});
         println!();
     }
-}
-
-#[test]
-fn detached_transcript_cuts_once_after_the_text_widget_handles_delete() {
-    let mut app = app_with_spoken_clip();
-    let mut driver = driver();
-    let output = driver.settle(&mut app);
-    driver.click(&mut app, center_of(&output, "due"), egui::Modifiers::NONE);
-    driver.click(&mut app, center_of(&output, "tre"), egui::Modifiers::SHIFT);
-    let child = egui::RawInput {
-        events: vec![DELETE],
-        ..Default::default()
-    };
-    driver
-        .ctx
-        .run_ui(child, |ui| {
-            app.show_properties_panel(ui, &[], &[]);
-            crate::panel_window::record_input(ui, "properties");
-        })
-        .textures_delta
-        .clear();
-    assert!(app.transcript_panel.text_focused);
-    app.settings.panels.inspector_window.detached = true;
-    driver.ctx.set_embed_viewports(false);
-    let mut input = egui::RawInput {
-        focused: false,
-        ..Default::default()
-    };
-    eframe::App::raw_input_hook(&mut app, &driver.ctx, &mut input);
-    driver
-        .ctx
-        .run_ui(input, |ui| app.handle_shortcuts(ui))
-        .textures_delta
-        .clear();
-    assert_eq!(clips(&app), [(0, 43), (43, 188)]);
-    app.undo();
-    assert_eq!(clips(&app), [(0, 250)]);
 }
