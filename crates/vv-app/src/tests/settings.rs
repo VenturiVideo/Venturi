@@ -430,7 +430,9 @@ fn a_blocked_bundle_is_retried_only_once_it_changed_on_disk() {
 
     let later = std::time::SystemTime::UNIX_EPOCH
         + std::time::Duration::from_secs(recorded.unwrap() + 1000);
-    std::fs::File::open(&binary)
+    std::fs::File::options()
+        .write(true)
+        .open(&binary)
         .unwrap()
         .set_modified(later)
         .unwrap();
