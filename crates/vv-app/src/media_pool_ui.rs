@@ -567,7 +567,13 @@ impl VenturiApp {
             }
         }
         // From inside a compound clip still the whole timeline around it.
-        let timeline = self.timeline_stack.first().copied().or(self.timeline_id);
+        // The outer ones may have been deleted from the pool meanwhile.
+        let timeline = self
+            .timeline_stack
+            .iter()
+            .copied()
+            .chain(self.timeline_id)
+            .find(|&id| self.session.project.timelines.contains_key(id));
         let usage = timeline
             .map(|id| self.session.project.media_usage(id))
             .unwrap_or_default();

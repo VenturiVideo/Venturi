@@ -349,4 +349,15 @@ fn the_pool_counts_the_uses_in_the_whole_timeline_even_inside_a_compound_clip() 
     assert!(shows_count(&mut app));
     app.timeline_stack.clear();
     assert!(!shows_count(&mut app));
+
+    // With the root deleted from the pool the outermost one left counts.
+    let mut empty = app.session.project.timelines[nested].clone();
+    empty.name = "deleted".into();
+    let deleted = app.session.project.timelines.insert(empty);
+    app.session.project.timelines.remove(deleted);
+    app.timeline_stack = vec![deleted, timeline];
+    assert!(shows_count(&mut app));
+    app.timeline_stack = vec![deleted];
+    app.timeline_id = Some(timeline);
+    assert!(shows_count(&mut app));
 }

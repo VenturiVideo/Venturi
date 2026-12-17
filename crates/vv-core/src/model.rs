@@ -3191,16 +3191,17 @@ impl Timeline {
     fn direct_media_usage(&self) -> std::collections::HashMap<MediaId, usize> {
         let mut usage = std::collections::HashMap::new();
         // Any clips can be linked, even several of the same media: in a group
-        // the video clips are separate uses, the audio tracks parallel streams.
+        // the clips of one stream are separate uses, different streams parallel.
         let mut linked = std::collections::HashMap::new();
-        for (i, track) in self.tracks.iter().enumerate() {
-            let audio_track = (track.kind == TrackKind::Audio).then_some(i);
+        for track in &self.tracks {
             for clip in &track.clips {
                 let ClipSource::Media(media) = clip.source else {
                     continue;
                 };
+                let audio_stream =
+                    (track.kind == TrackKind::Audio).then_some(clip.audio_stream_index);
                 let count: &mut usize = match clip.linked_group {
-                    Some(group) => linked.entry((group, media, audio_track)).or_default(),
+                    Some(group) => linked.entry((group, media, audio_stream)).or_default(),
                     None => usage.entry(media).or_default(),
                 };
                 *count += 1;

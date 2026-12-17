@@ -387,6 +387,9 @@ fn linked_clips_of_a_media_are_one_use_per_video_clip() {
     let first: Vec<_> = (0..3)
         .map(|track| (track, place(&mut project, timeline, track, media)))
         .collect();
+    let (track, id) = first[2];
+    let clip = project.timelines[timeline].clip_mut(track, id).unwrap();
+    clip.audio_stream_index = 1;
     assert_eq!(usage(&project), Some(3), "unlinked");
     LinkClips::new(timeline, first.clone()).apply(&mut project);
     assert_eq!(usage(&project), Some(1), "a video with two audio streams");
@@ -399,6 +402,17 @@ fn linked_clips_of_a_media_are_one_use_per_video_clip() {
     LinkClips::new(timeline, [first, second].concat()).apply(&mut project);
     assert_eq!(usage(&project), Some(2), "all in one group");
     assert!(!project.media_usage(timeline).contains_key(&unused));
+}
+
+#[test]
+fn linked_placements_of_one_audio_stream_are_separate_uses_on_any_track() {
+    let (mut project, timeline) = project_with_tracks(&[TrackKind::Audio, TrackKind::Audio]);
+    let media = insert_media(&mut project, None);
+    let clips: Vec<_> = (0..2)
+        .map(|track| (track, place(&mut project, timeline, track, media)))
+        .collect();
+    LinkClips::new(timeline, clips).apply(&mut project);
+    assert_eq!(project.media_usage(timeline)[&media], 2);
 }
 
 #[test]
