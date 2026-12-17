@@ -116,6 +116,14 @@ fn sentences_starting_together_share_a_cue() {
 }
 
 #[test]
+fn words_starting_together_share_a_cue_even_past_two_lines() {
+    let long = "a".repeat(40);
+    let words = [0.1, 0.2, 0.3].map(|end| word(1.0, 1.0 + end, &long));
+    assert_eq!(cues(&words, FPS).len(), 1);
+    assert_eq!(srt(&words, FPS).matches(&long).count(), 3);
+}
+
+#[test]
 fn a_word_slowed_past_seven_seconds_is_shown_for_seven() {
     assert!(srt(&[word(1.0, 11.0, "slow")], FPS).contains("00:00:01,000 --> 00:00:08,000"));
 }
