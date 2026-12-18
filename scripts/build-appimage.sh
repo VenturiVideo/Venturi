@@ -2,7 +2,7 @@
 # AppImage with FFmpeg (libx264, NVENC) and libx264 bundled as shared
 # libraries. glibc, ALSA, Vulkan and the NVIDIA driver stay the system ones.
 #
-# Usage: scripts/build-appimage.sh
+# Usage: scripts/build-appimage.sh [--without-parakeet]
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -14,10 +14,23 @@ if [ -z "${VV_APPIMAGE_CONTAINER:-}" ]; then
 fi
 
 ARCH="$(uname -m)"
+BUNDLE="Venturi-$ARCH"
+WEBGPU=0
+if [ "$#" -eq 0 ]; then
+    # The prebuilt WebGPU runtime is only available on x86_64.
+    if [ "$ARCH" = x86_64 ]; then
+        WEBGPU=1
+    fi
+elif [ "$#" -eq 1 ] && [ "$1" = --without-parakeet ] && [ "$ARCH" = x86_64 ]; then
+    BUNDLE="$BUNDLE-no-parakeet"
+else
+    echo "Usage: $0 [--without-parakeet (x86_64 only)]" >&2
+    exit 2
+fi
 TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
 FFMPEG_PREFIX="$TARGET_DIR/ffmpeg-shared"
 APPDIR="$TARGET_DIR/appimage/AppDir"
-OUT="$TARGET_DIR/appimage/Venturi-$ARCH.AppImage"
+OUT="$TARGET_DIR/appimage/$BUNDLE.AppImage"
 
 scripts/build-ffmpeg.sh "$FFMPEG_PREFIX"
 
@@ -40,9 +53,7 @@ export RUSTFLAGS="-L native=$FFMPEG_PREFIX/lib -C link-arg=-Wl,-rpath-link,$FFMP
 # Changing RUSTFLAGS/FFMPEG_DIR is not enough to make vv-app relink if a release
 # artifact is already cached: we force it by cleaning the ffmpeg chain.
 cargo clean --release -p ffmpeg-sys-next -p vv-media -p vv-app
-# Parakeet runs on the GPU where the prebuilt WebGPU backend exists: on
-# x86_64. Other architectures keep the build without the Parakeet engine.
-if [ "$ARCH" = "x86_64" ]; then
+if [ "$WEBGPU" = 1 ]; then
     cargo build -p vv-app --release --features parakeet-webgpu
 else
     cargo build -p vv-app --release
@@ -52,7 +63,7 @@ rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
 cp "$TARGET_DIR/release/vv-app" "$APPDIR/usr/bin/"
 cp -a "$FFMPEG_PREFIX"/lib/*.so.* "$APPDIR/usr/lib/"
-if [ "$ARCH" = "x86_64" ]; then
+if [ "$WEBGPU" = 1 ]; then
     # ort's copy-dylibs leaves libwebgpu_dawn.so a symlink into its cache.
     cp -L "$TARGET_DIR/release/libwebgpu_dawn.so" "$APPDIR/usr/lib/"
 fi
@@ -118,7 +129,7 @@ if [ ! -x "$TOOL" ]; then
     chmod +x "$TOOL"
 fi
 # No FUSE in containers: appimagetool extracts itself.
-UPDATE_INFO="gh-releases-zsync|VenturiVideo|Venturi|latest|Venturi-$ARCH.AppImage.zsync"
+UPDATE_INFO="gh-releases-zsync|VenturiVideo|Venturi|latest|$BUNDLE.AppImage.zsync"
 (
     # appimagetool writes the .zsync sidecar in its working directory.
     cd "$(dirname "$OUT")"

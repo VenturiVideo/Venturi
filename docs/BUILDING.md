@@ -190,8 +190,29 @@ libvorbis): the target machine needs neither FFmpeg nor RPM Fusion.
 glibc, ALSA, Vulkan and the NVIDIA driver, if any (NVENC requires >= 550),
 stay the system ones.
 
-Each AppImage produces a `Venturi-<arch>.AppImage.zsync` sidecar for delta updates.
-The first release with update metadata is the baseline for subsequent deltas.
+On x86_64, Parakeet's prebuilt ONNX Runtime can execute BMI2 instructions
+before the editor starts. Changing Rust CPU flags alone cannot rebuild
+that runtime. On an older CPU such as Ivy Bridge, use the following build
+to keep the other transcription engine and omit Parakeet.
+
+```sh
+scripts/build-appimage.sh --without-parakeet
+```
+
+To check startup without a display, extract the package in an empty
+directory and run the MCP handshake with QEMU user mode. Expect a JSON
+response containing `serverInfo`.
+
+```sh
+./Venturi-x86_64-no-parakeet.AppImage --appimage-extract >/dev/null
+qemu-x86_64 -cpu IvyBridge squashfs-root/usr/bin/vv-app mcp <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}
+EOF
+```
+
+Each AppImage has a matching `.zsync` sidecar for delta updates.
+The variants have separate update filenames. Delta updates require
+the matching sidecar to be published.
 
 The script re-runs itself inside a Debian 13 container
 (`container/Containerfile.appimage`, built on first use): a glibc binary only
