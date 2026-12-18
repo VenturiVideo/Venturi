@@ -189,6 +189,48 @@ fn loading_legacy_shortcuts_prioritizes_saved_bindings_over_defaults() {
 }
 
 #[test]
+fn earlier_floating_window_settings_keep_properties_embedded() {
+    let dir = TempDir::new("vv-settings-earlier-panels");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.panels.floating_windows[1] = crate::panel_window::Placement {
+        detached: true,
+        size: [500.0, 560.0],
+    };
+    settings.panels.left_column_width = 345.0;
+    settings.save(&path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["panels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("inspector_window");
+    std::fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(Settings::load(&path), settings);
+}
+
+#[test]
+fn earlier_floating_window_settings_keep_new_docked_panels_embedded() {
+    let dir = TempDir::new("vv-settings-earlier-panels");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.panels.floating_windows[1] = crate::panel_window::Placement {
+        detached: true,
+        size: [500.0, 560.0],
+    };
+    settings.panels.left_column_width = 345.0;
+    settings.save(&path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["panels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("docked_windows");
+    std::fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(Settings::load(&path), settings);
+}
+
+#[test]
 fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
     let dir = TempDir::new("vv-settings-panels");
     let path = dir.join("settings.json");
@@ -243,48 +285,6 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
     std::fs::write(&path, "{}").unwrap();
     let loaded = Settings::load(&path);
     assert_eq!(loaded.panels, PanelLayout::default());
-}
-
-#[test]
-fn earlier_floating_window_settings_keep_properties_embedded() {
-    let dir = TempDir::new("vv-settings-earlier-panels");
-    let path = dir.join("settings.json");
-    let mut settings = Settings::default();
-    settings.panels.floating_windows[1] = crate::panel_window::Placement {
-        detached: true,
-        size: [500.0, 560.0],
-    };
-    settings.panels.left_column_width = 345.0;
-    settings.save(&path).unwrap();
-    let mut json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    json["panels"]
-        .as_object_mut()
-        .unwrap()
-        .remove("inspector_window");
-    std::fs::write(&path, json.to_string()).unwrap();
-    assert_eq!(Settings::load(&path), settings);
-}
-
-#[test]
-fn earlier_floating_window_settings_keep_new_docked_panels_embedded() {
-    let dir = TempDir::new("vv-settings-earlier-panels");
-    let path = dir.join("settings.json");
-    let mut settings = Settings::default();
-    settings.panels.floating_windows[1] = crate::panel_window::Placement {
-        detached: true,
-        size: [500.0, 560.0],
-    };
-    settings.panels.left_column_width = 345.0;
-    settings.save(&path).unwrap();
-    let mut json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    json["panels"]
-        .as_object_mut()
-        .unwrap()
-        .remove("docked_windows");
-    std::fs::write(&path, json.to_string()).unwrap();
-    assert_eq!(Settings::load(&path), settings);
 }
 
 #[test]
