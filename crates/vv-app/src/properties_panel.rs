@@ -835,6 +835,60 @@ fn move_filter_commands(
         .collect()
 }
 
+fn filter_drag_active(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<FilterDrag>(ctx)
+}
+
+/// egui ignores the wheel over a scroll area while any widget is dragged, so
+/// a filter drag scrolls the panel itself: by wheel, or held near an edge
+/// (the only way on a touchscreen).
+fn filter_drag_scroll(ui: &egui::Ui) {
+    if !filter_drag_active(ui.ctx()) {
+        return;
+    }
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let view = ui.clip_rect();
+    if !view.x_range().contains(pointer.x) {
+        return;
+    }
+    let (wheel, dt) = ui.input(|i| (i.smooth_scroll_delta().y, i.stable_dt));
+    let mut delta = if view.contains(pointer) { wheel } else { 0.0 };
+    let speed = edge_scroll_speed(pointer.y, view.y_range());
+    if speed != 0.0 {
+        // Capped: a stalled frame must not jump the panel.
+        delta += speed * dt.min(0.1);
+        ui.ctx().request_repaint();
+    }
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, delta),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+}
+
+/// Points per second to scroll (positive reveals what is above) with the
+/// pointer at `y`, faster the deeper into the edge band or past the edge.
+fn edge_scroll_speed(y: f32, view: egui::Rangef) -> f32 {
+    const BAND: f32 = 40.0;
+    const MAX_SPEED: f32 = 900.0;
+    let band = BAND.min(view.span() / 4.0);
+    if band <= 0.0 {
+        return 0.0;
+    }
+    let up = (view.min + band - y) / band;
+    let down = (y - (view.max - band)) / band;
+    if up > 0.0 {
+        MAX_SPEED * up.min(1.0)
+    } else if down > 0.0 {
+        -MAX_SPEED * down.min(1.0)
+    } else {
+        0.0
+    }
+}
+
 fn paint_filter_drag_ghost(ui: &egui::Ui, title: &str) {
     let Some(pointer) = ui.ctx().pointer_interact_pos() else {
         return;
@@ -1416,7 +1470,9 @@ where
         })
         .response;
 
-    if !was_open && response.contains_pointer() {
+    // During a filter drag the wheel belongs to the panel, which scrolls to
+    // the drop slot: a combo passed over must neither step nor swallow it.
+    if !was_open && response.contains_pointer() && !filter_drag_active(ui.ctx()) {
         let notches: i32 = ui.input(|i| {
             i.raw
                 .events
@@ -3131,6 +3187,8 @@ impl VenturiApp {
                         } else {
                             ui.label(t!("props.import_to_start"));
                         }
+                        // Last, so that this area and not a nested one takes the delta.
+                        filter_drag_scroll(ui);
                         });
                 });
             if let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("properties")) {
