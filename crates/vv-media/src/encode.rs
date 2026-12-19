@@ -605,6 +605,19 @@ impl Encoder {
         self.octx.write_trailer()?;
         Ok(())
     }
+
+    /// Releases the pending video packets after a failed export.
+    pub fn discard_video_tail(mut self) -> Result<(), crate::MediaError> {
+        self.video.encoder.send_eof()?;
+        let mut packet = ffmpeg::Packet::empty();
+        loop {
+            match self.video.encoder.receive_packet(&mut packet) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 }
 
 fn write_audio_chunk(
@@ -769,6 +782,27 @@ fn vulkan_frames(
             .into());
         }
         let frames_ctx = &mut *((*frames).data as *mut ffi::AVHWFramesContext);
+        let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
+        let device = &*(*frames_ctx.device_ctx)
+            .hwctx
+            .cast::<ffi::AVVulkanDeviceContext>();
+        if device.nb_enabled_dev_extensions > 0
+            && !device.enabled_dev_extensions.is_null()
+            && std::slice::from_raw_parts(
+                device.enabled_dev_extensions,
+                device.nb_enabled_dev_extensions as usize,
+            )
+            .iter()
+            .any(|name| std::ffi::CStr::from_ptr(*name) == ash::khr::video_maintenance1::NAME)
+        {
+            use ash::vk;
+
+            // Mutable-format images can be incompatible with the H.264 encode profile.
+            let usage =
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
+            vulkan.usage = usage.as_raw() as _;
+            vulkan.img_flags = vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR.as_raw();
+        }
         frames_ctx.format = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
         frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
         frames_ctx.width = width;
