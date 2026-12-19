@@ -128,6 +128,79 @@ fn cancelling_a_resolution_preview_preserves_the_custom_dimensions() {
 }
 
 #[test]
+fn choosing_a_bitrate_replaces_the_quality_slider() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: false,
+        waits_for_scan: false,
+    };
+    let mut dialog = ExportDialog::new(
+        ExportSettings::new(std::env::temp_dir().join("bitrate.mp4")),
+        Vec::new(),
+    );
+    let ctx = egui::Context::default();
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    label_center(&output, &t!("export.quality_crf"));
+    let point = label_center(&output, &t!("export.rate_quality"));
+    video_click(&ctx, &mut dialog, &info, point);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let point = label_center(&output, &t!("export.rate_bitrate"));
+    video_click(&ctx, &mut dialog, &info, point);
+
+    assert_eq!(
+        dialog.settings.video.bitrate_kbps,
+        Some(VideoSettings::DEFAULT_BITRATE_KBPS)
+    );
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    label_center(&output, &t!("export.video_bitrate"));
+}
+
+/// The rate control combo applies on hover: going over "Constant quality"
+/// and back must not lose the bitrate typed in.
+#[test]
+fn previewing_the_rate_control_keeps_the_bitrate_target() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: false,
+        waits_for_scan: false,
+    };
+    let mut settings = ExportSettings::new(std::env::temp_dir().join("bitrate-preview.mp4"));
+    settings.video.bitrate_kbps = Some(5000);
+    let mut dialog = ExportDialog::new(settings, Vec::new());
+    let ctx = egui::Context::default();
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let point = label_center(&output, &t!("export.rate_bitrate"));
+    video_click(&ctx, &mut dialog, &info, point);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let quality = label_center(&output, &t!("export.rate_quality"));
+    video_frame(
+        &ctx,
+        &mut dialog,
+        &info,
+        vec![egui::Event::PointerMoved(quality)],
+    );
+    assert_eq!(dialog.settings.video.bitrate_kbps, None, "previewed");
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let bitrate = label_center(&output, &t!("export.rate_bitrate"));
+    video_frame(
+        &ctx,
+        &mut dialog,
+        &info,
+        vec![egui::Event::PointerMoved(bitrate)],
+    );
+
+    assert_eq!(dialog.settings.video.bitrate_kbps, Some(5000));
+}
+
+#[test]
 fn custom_dimensions_are_preserved_and_invalid_dimensions_disable_export() {
     let info = TimelineInfo {
         resolution: (1920, 1080),
