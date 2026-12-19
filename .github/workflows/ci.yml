@@ -75,6 +75,10 @@ jobs:
             --skip preview_mix_follows_audio_clip_edits \
             --skip space_plays_the_media_pool_preview
 
+      # The default features leave the Parakeet code out.
+      - name: Test (parakeet-webgpu)
+        run: cargo test -p vv-transcribe --features parakeet-webgpu
+
   # macOS runners are scarce and queue for up to half an hour: on PRs the
   # macOS job runs only when vv-plugin, vv-render or their dependencies change.
   changes:

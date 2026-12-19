@@ -53,8 +53,8 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
 cp "$TARGET_DIR/release/vv-app" "$APPDIR/usr/bin/"
 cp -a "$FFMPEG_PREFIX"/lib/*.so.* "$APPDIR/usr/lib/"
 if [ "$ARCH" = "x86_64" ]; then
-    # ort's copy-dylibs leaves libwebgpu_dawn.so a symlink into its cache.
-    cp -L "$TARGET_DIR/release/libwebgpu_dawn.so" "$APPDIR/usr/lib/"
+    scripts/fetch-onnxruntime.sh "$TARGET_DIR/lib/venturi"
+    cp -r "$TARGET_DIR/lib/venturi" "$APPDIR/usr/lib/"
 fi
 cp packaging/appimage/venturi.desktop "$APPDIR/"
 mkdir -p "$APPDIR/usr/share/applications"
@@ -106,13 +106,28 @@ done
 
 # The GPU drivers belong to the system: FFmpeg must load them with dlopen,
 # or the AppImage would not start where they are missing.
-for so in $(patchelf --print-needed "$APPDIR/usr/bin/vv-app" "$APPDIR"/usr/lib/*.so.*); do
+for so in $(patchelf --print-needed "$APPDIR/usr/bin/vv-app" "$APPDIR"/usr/lib/*.so.* \
+    $(find "$APPDIR/usr/lib/venturi" -name '*.so' 2>/dev/null)); do
     case "$so" in
         libva*|libcuda*|libnvcuvid*|libvulkan*|libdrm*)
             echo "GPU driver library linked instead of loaded at run time: $so" >&2
             exit 1 ;;
     esac
 done
+
+# Code that runs before main, or a library, built for a newer CPU crashes on
+# the older ones (#198): a handshake and a load on an emulated Ivy Bridge.
+if [ "$ARCH" = "x86_64" ]; then
+    OLD_CPU=(qemu-x86_64 -cpu IvyBridge)
+    INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"build","version":"0"}}}'
+    if ! HOME="$(mktemp -d)" "${OLD_CPU[@]}" "$APPDIR/usr/bin/vv-app" mcp <<<"$INIT" | grep -q serverInfo; then
+        echo "vv-app does not start on an emulated Ivy Bridge" >&2
+        exit 1
+    fi
+    for so in "$APPDIR"/usr/lib/venturi/*.so; do
+        "${OLD_CPU[@]}" "$(command -v python3)" -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$so"
+    done
+fi
 
 TOOL="$TARGET_DIR/appimage/appimagetool-$ARCH.AppImage"
 if [ ! -x "$TOOL" ]; then
