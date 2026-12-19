@@ -11,7 +11,7 @@ set -euo pipefail
 mkdir -p "$1"
 PREFIX="$(cd "$1" && pwd)"
 
-FFMPEG_TAG="n9.0.1"
+FFMPEG_TAG="n9.1"
 # NVENC SDK 12.2: an NVIDIA driver >= 550 is enough.
 NV_HEADERS_TAG="n12.2.72.0"
 X264_BRANCH="stable"
