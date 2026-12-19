@@ -350,3 +350,83 @@ fn plan_keeps_the_nested_track_gains_relative_to_the_host_track() {
         .collect();
     assert_eq!(gains, [0.0, 9.0]);
 }
+
+fn place(project: &mut Project, timeline: TimelineId, track: usize, media: MediaId) -> ClipId {
+    let start = project.timelines[timeline].tracks[track]
+        .clips
+        .iter()
+        .map(|c| c.timeline_start + c.timeline_len)
+        .max()
+        .unwrap_or(0);
+    let id = insert_clip(project, timeline, track, start, 10);
+    let clip = project.timelines[timeline].clip_mut(track, id).unwrap();
+    clip.source = ClipSource::Media(media);
+    id
+}
+
+fn insert_media(project: &mut Project, compound: Option<TimelineId>) -> MediaId {
+    let meta = project.timelines.values().next().unwrap().compound_meta();
+    project.media_pool.insert(MediaItem {
+        path: "x".into(),
+        meta,
+        content_hash: 0,
+        compound,
+        folder: None,
+    })
+}
+
+#[test]
+fn linked_clips_of_a_media_are_one_use_per_video_clip() {
+    let (mut project, timeline) =
+        project_with_tracks(&[TrackKind::Video, TrackKind::Audio, TrackKind::Audio]);
+    let media = insert_media(&mut project, None);
+    let unused = insert_media(&mut project, None);
+    let usage = |project: &Project| project.media_usage(timeline).get(&media).copied();
+    assert_eq!(usage(&project), None);
+
+    let first: Vec<_> = (0..3)
+        .map(|track| (track, place(&mut project, timeline, track, media)))
+        .collect();
+    let (track, id) = first[2];
+    let clip = project.timelines[timeline].clip_mut(track, id).unwrap();
+    clip.audio_stream_index = 1;
+    assert_eq!(usage(&project), Some(3), "unlinked");
+    LinkClips::new(timeline, first.clone()).apply(&mut project);
+    assert_eq!(usage(&project), Some(1), "a video with two audio streams");
+
+    let second: Vec<_> = (0..2)
+        .map(|track| (track, place(&mut project, timeline, track, media)))
+        .collect();
+    LinkClips::new(timeline, second.clone()).apply(&mut project);
+    assert_eq!(usage(&project), Some(2));
+    LinkClips::new(timeline, [first, second].concat()).apply(&mut project);
+    assert_eq!(usage(&project), Some(2), "all in one group");
+    assert!(!project.media_usage(timeline).contains_key(&unused));
+}
+
+#[test]
+fn linked_placements_of_one_audio_stream_are_separate_uses_on_any_track() {
+    let (mut project, timeline) = project_with_tracks(&[TrackKind::Audio, TrackKind::Audio]);
+    let media = insert_media(&mut project, None);
+    let clips: Vec<_> = (0..2)
+        .map(|track| (track, place(&mut project, timeline, track, media)))
+        .collect();
+    LinkClips::new(timeline, clips).apply(&mut project);
+    assert_eq!(project.media_usage(timeline)[&media], 2);
+}
+
+#[test]
+fn media_inside_a_compound_clip_is_used_once_however_often_it_is_placed() {
+    let (mut project, timeline) = project_with_tracks(&[TrackKind::Video]);
+    let nested = project.timelines[timeline].clone();
+    let nested = project.timelines.insert(nested);
+    let media = insert_media(&mut project, None);
+    let compound = insert_media(&mut project, Some(nested));
+    place(&mut project, nested, 0, media);
+    assert!(project.media_usage(timeline).is_empty());
+
+    place(&mut project, timeline, 0, compound);
+    place(&mut project, timeline, 0, compound);
+    let usage = project.media_usage(timeline);
+    assert_eq!((usage[&compound], usage[&media]), (2, 1));
+}

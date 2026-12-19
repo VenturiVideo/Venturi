@@ -3,7 +3,7 @@
 //! project's pool and carries them like pool items.
 
 use super::*;
-use media_pool::{PoolState, RenameTarget};
+use media_pool::{PoolColumn, PoolState, RenameTarget};
 use pool_view::{MenuChoice, PoolEntry, PoolEvent, PoolFolder, PoolMenus, PoolView, Thumb};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -411,6 +411,7 @@ impl VenturiApp {
                 name: asset.name.clone(),
                 folder: asset.folder.clone(),
                 meta: item.meta.clone(),
+                usage: 0,
                 thumb,
                 proxy: None,
                 renamable: true,
@@ -435,6 +436,8 @@ impl VenturiApp {
                 menus: &LibraryMenus,
                 kinetic_scroll: self.settings.kinetic_scroll_media_pool,
                 layout: &mut self.settings.panels.library_layout,
+                available_columns: &[PoolColumn::Duration],
+                columns: &mut self.settings.panels.library_columns,
                 item_hint: t!("library.item_hint"),
                 empty_hint: Some(t!("library.empty_hint")),
             },

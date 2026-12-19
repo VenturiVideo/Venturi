@@ -79,7 +79,7 @@ fn names(items: &[(&str, f64)]) -> Vec<(String, f64)> {
 
 fn sorted(items: &[(&str, f64)], sort: Sort) -> Vec<String> {
     let mut rows = names(items);
-    sort_items(&mut rows, sort, |r| r.0.as_str(), |r| r.1);
+    sort_items(&mut rows, sort, |r| r.0.as_str(), |r| r.1, |r| r.1 as usize);
     rows.into_iter().map(|r| r.0).collect()
 }
 
@@ -110,7 +110,7 @@ fn sorts_by_name_and_duration_in_both_directions() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: true
             }
         ),
@@ -120,7 +120,7 @@ fn sorts_by_name_and_duration_in_both_directions() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: false
             }
         ),
@@ -135,12 +135,32 @@ fn equal_durations_keep_the_name_order() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: true
             }
         ),
         ["a.mp4", "b.mp4"]
     );
+}
+
+#[test]
+fn sorting_by_usage_puts_the_unused_first_by_name() {
+    let items = [("c.mp4", 2.0), ("b.mp4", 0.0), ("a.mp4", 0.0)];
+    let sort = Sort {
+        key: SortKey::Column(PoolColumn::Usage),
+        ascending: true,
+    };
+    assert_eq!(sorted(&items, sort), ["a.mp4", "b.mp4", "c.mp4"]);
+}
+
+#[test]
+fn hiding_the_sorted_column_goes_back_to_the_name() {
+    let mut state = MediaPoolState::default();
+    state.toggle_sort(SortKey::Column(PoolColumn::Usage));
+    state.column_hidden(PoolColumn::Duration);
+    assert_eq!(state.sort.key, SortKey::Column(PoolColumn::Usage));
+    state.column_hidden(PoolColumn::Usage);
+    assert_eq!(state.sort, Sort::default());
 }
 
 #[test]
@@ -161,19 +181,19 @@ fn clicking_the_same_column_inverts_the_order() {
             ascending: false
         }
     );
-    state.toggle_sort(SortKey::Duration);
+    state.toggle_sort(SortKey::Column(PoolColumn::Duration));
     assert_eq!(
         state.sort,
         Sort {
-            key: SortKey::Duration,
+            key: SortKey::Column(PoolColumn::Duration),
             ascending: true
         }
     );
-    state.toggle_sort(SortKey::Duration);
+    state.toggle_sort(SortKey::Column(PoolColumn::Duration));
     assert_eq!(
         state.sort,
         Sort {
-            key: SortKey::Duration,
+            key: SortKey::Column(PoolColumn::Duration),
             ascending: false
         }
     );
