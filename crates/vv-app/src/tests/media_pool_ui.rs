@@ -307,3 +307,57 @@ fn revealing_a_media_opens_its_folders_and_drops_a_hiding_search() {
     );
     assert_eq!(app.media_pool_state.reveal, Some(item));
 }
+
+#[test]
+fn the_pool_counts_the_uses_in_the_whole_timeline_even_inside_a_compound_clip() {
+    let mut app = VenturiApp::default();
+    let timeline = app.ensure_timeline();
+    app.settings.panels.media_pool_layout = media_pool::PoolLayout::List;
+    let mut item = app.session.project.media_pool[timeline_item(&app, timeline)].clone();
+    item.path = "footage.mp4".into();
+    item.compound = None;
+    let media = app.session.project.media_pool.insert(item);
+    for start in [0, 10, 20] {
+        let clip = vv_core::Clip::from_source_range(
+            app.session.project.alloc_clip_id(),
+            vv_core::ClipSource::Media(media),
+            0,
+            10,
+            start,
+            vv_core::Rational::one(),
+        );
+        app.session.project.timelines[timeline].tracks[0].insert_sorted(clip);
+    }
+    let shows_count = |app: &mut VenturiApp| {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(column_input(vec![]), |ui| {
+            app.show_project_pool(ui, &mut None)
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "3"))
+    };
+    assert!(shows_count(&mut app));
+
+    let mut empty = app.session.project.timelines[timeline].clone();
+    empty.tracks.iter_mut().for_each(|t| t.clips.clear());
+    let nested = app.session.project.timelines.insert(empty);
+    app.timeline_stack.push(timeline);
+    app.timeline_id = Some(nested);
+    assert!(shows_count(&mut app));
+    app.timeline_stack.clear();
+    assert!(!shows_count(&mut app));
+
+    // With the root deleted from the pool the outermost one left counts.
+    let mut empty = app.session.project.timelines[nested].clone();
+    empty.name = "deleted".into();
+    let deleted = app.session.project.timelines.insert(empty);
+    app.session.project.timelines.remove(deleted);
+    app.timeline_stack = vec![deleted, timeline];
+    assert!(shows_count(&mut app));
+    app.timeline_stack = vec![deleted];
+    app.timeline_id = Some(timeline);
+    assert!(shows_count(&mut app));
+}

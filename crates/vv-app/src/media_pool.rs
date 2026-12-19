@@ -21,10 +21,26 @@ pub enum PoolLayout {
     Grid,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum SortKey {
     Name,
+    Column(PoolColumn),
+}
+
+/// The columns after the name, which always comes first.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PoolColumn {
+    Usage,
     Duration,
+}
+
+impl PoolColumn {
+    pub fn width(self) -> f32 {
+        match self {
+            PoolColumn::Usage => 56.0,
+            PoolColumn::Duration => 64.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,11 +106,11 @@ pub struct PoolState<I, F> {
     /// Thumbnail size of the grid tiles, as the grid last laid them out.
     pub grid_thumb: egui::Vec2,
     /// Set by dragging the header's divider; `None`: all the room the
-    /// duration leaves.
+    /// other columns leave.
     pub name_col_w: Option<f32>,
-    /// Screen x where the name column ends, as the header last laid it out:
+    /// Screen x where the last column ends, as the header last laid it out:
     /// the rows line up with it.
-    pub name_col_right: f32,
+    pub columns_right: f32,
 }
 
 impl<I, F> Default for PoolState<I, F> {
@@ -119,7 +135,7 @@ impl<I, F> Default for PoolState<I, F> {
             grid_folder: None,
             grid_thumb: egui::Vec2::ZERO,
             name_col_w: None,
-            name_col_right: f32::INFINITY,
+            columns_right: f32::INFINITY,
         }
     }
 }
@@ -301,19 +317,21 @@ impl<I: PoolId, F: PoolId> PoolState<I, F> {
     }
 }
 
-/// Sorts the panel items according to `sort`. On equal duration the order
+/// Sorts the panel items according to `sort`. On equal values the order
 /// stays the one by name, so the list does not jump on every redraw.
 pub fn sort_items<T>(
     items: &mut [T],
     sort: Sort,
     name: impl Fn(&T) -> &str,
     duration_secs: impl Fn(&T) -> f64,
+    usage: impl Fn(&T) -> usize,
 ) {
     items.sort_by(|a, b| {
         let by_name = natural_cmp(name(a), name(b));
         let ord = match sort.key {
             SortKey::Name => by_name,
-            SortKey::Duration => duration_secs(a)
+            SortKey::Column(PoolColumn::Usage) => usage(a).cmp(&usage(b)).then(by_name),
+            SortKey::Column(PoolColumn::Duration) => duration_secs(a)
                 .partial_cmp(&duration_secs(b))
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then(by_name),

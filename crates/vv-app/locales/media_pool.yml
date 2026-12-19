@@ -12,6 +12,14 @@ pool.duration:
   en: "Duration"
   it: "Durata"
 
+pool.usage:
+  en: "Usage"
+  it: "Usi"
+
+pool.usage_hint:
+  en: "How many times it is used in the open timeline, compound clips included"
+  it: "Quante volte è usato nella timeline aperta, compound clip comprese"
+
 pool.resume:
   en: "Resume"
   it: "Riprendi"

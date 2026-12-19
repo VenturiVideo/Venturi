@@ -1,16 +1,16 @@
 use super::*;
 
 #[test]
-fn the_name_column_fills_what_the_duration_leaves_unless_resized() {
-    assert_eq!(name_col_width(None, 300.0), 300.0 - DURATION_COL_W);
-    assert_eq!(name_col_width(Some(150.0), 300.0), 150.0);
+fn the_name_column_fills_what_the_others_leave_unless_resized() {
+    assert_eq!(name_col_width(None, 120.0, 300.0), 180.0);
+    assert_eq!(name_col_width(Some(150.0), 120.0, 300.0), 150.0);
     assert_eq!(
-        name_col_width(Some(1000.0), 300.0),
-        300.0 - DURATION_COL_W,
-        "the duration stays inside the panel"
+        name_col_width(Some(1000.0), 120.0, 300.0),
+        180.0,
+        "the other columns stay inside the panel"
     );
-    assert_eq!(name_col_width(Some(10.0), 300.0), MIN_NAME_COL_W);
-    assert_eq!(name_col_width(Some(150.0), 100.0), 100.0 - DURATION_COL_W);
+    assert_eq!(name_col_width(Some(10.0), 120.0, 300.0), MIN_NAME_COL_W);
+    assert_eq!(name_col_width(Some(150.0), 120.0, 150.0), 30.0);
 }
 
 struct NoMenus;
@@ -36,6 +36,9 @@ struct Pool {
     /// Folder ids with their parent; the name is the id.
     folders: Vec<(String, Option<String>)>,
     layout: PoolLayout,
+    columns: &'static [PoolColumn],
+    /// What the last frame painted, with the centers.
+    texts: Vec<(String, egui::Pos2)>,
     /// Width the pool took in the last frame.
     used_width: f32,
     time: f64,
@@ -49,6 +52,8 @@ impl Pool {
             items: vec![("in".into(), Some("f".into())), ("out".into(), None)],
             folders: vec![("f".into(), None)],
             layout: PoolLayout::Details,
+            columns: &[PoolColumn::Usage, PoolColumn::Duration],
+            texts: Vec::new(),
             used_width: 0.0,
             time: 0.0,
         }
@@ -88,6 +93,7 @@ impl Pool {
                         audio_streams: 0,
                         file: Default::default(),
                     },
+                    usage: 7,
                     thumb: Thumb::None,
                     proxy: None,
                     renamable: true,
@@ -96,33 +102,43 @@ impl Pool {
         );
         self.time += 1.0 / 60.0;
         let mut events = Vec::new();
-        self.ctx
-            .run_ui(input, |ui| {
-                events = show_pool(
-                    ui,
-                    &mut self.state,
-                    PoolView {
-                        folders: self
-                            .folders
-                            .iter()
-                            .map(|(id, parent)| PoolFolder {
-                                id: id.clone(),
-                                name: id.clone(),
-                                parent: parent.clone(),
-                            })
-                            .collect(),
-                        entries: entries.take().unwrap_or_default(),
-                        menus: &NoMenus,
-                        kinetic_scroll: false,
-                        layout: &mut self.layout,
-                        item_hint: "".into(),
-                        empty_hint: None,
-                    },
-                );
-                self.used_width = ui.min_rect().width();
+        let mut output = self.ctx.run_ui(input, |ui| {
+            events = show_pool(
+                ui,
+                &mut self.state,
+                PoolView {
+                    folders: self
+                        .folders
+                        .iter()
+                        .map(|(id, parent)| PoolFolder {
+                            id: id.clone(),
+                            name: id.clone(),
+                            parent: parent.clone(),
+                        })
+                        .collect(),
+                    entries: entries.take().unwrap_or_default(),
+                    menus: &NoMenus,
+                    kinetic_scroll: false,
+                    layout: &mut self.layout,
+                    columns: self.columns,
+                    item_hint: "".into(),
+                    empty_hint: None,
+                },
+            );
+            self.used_width = ui.min_rect().width();
+        });
+        output.textures_delta.clear();
+        self.texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                _ => None,
             })
-            .textures_delta
-            .clear();
+            .collect();
         for event in events {
             if let PoolEvent::MoveItems(ids, folder) = event {
                 for (id, f) in &mut self.items {
@@ -137,6 +153,12 @@ impl Pool {
     fn hover_files(&mut self, pos: egui::Pos2) -> Option<String> {
         self.frame(vec![egui::Event::PointerMoved(pos)], true);
         self.state.file_drop_folder.clone()
+    }
+
+    /// Where `text` was painted in the last frame, the last one if repeated.
+    fn text(&self, text: &str) -> Option<egui::Pos2> {
+        let found = self.texts.iter().rev().find(|(t, _)| t == text);
+        found.map(|&(_, pos)| pos)
     }
 
     fn click(&mut self, pos: egui::Pos2) {
@@ -340,4 +362,25 @@ fn grid_folders_are_tiles_opened_by_a_double_click() {
         pool.hover_files(egui::pos2(150.0, 500.0)).as_deref(),
         Some("f")
     );
+}
+
+#[test]
+fn every_layout_shows_the_usage_only_in_a_pool_with_that_column() {
+    for layout in [PoolLayout::Details, PoolLayout::List, PoolLayout::Grid] {
+        let mut pool = root_items(layout);
+        pool.frame(Vec::new(), false);
+        pool.frame(Vec::new(), false);
+        let header = pool.text(&t!("pool.usage")).expect("the usage header");
+        let value = pool.text("7").expect("the usage of an item");
+        if layout == PoolLayout::List {
+            assert!((value.x - header.x).abs() < 20.0, "{value:?} {header:?}");
+        }
+        pool.click(header);
+        assert_eq!(pool.state.sort.key, SortKey::Column(PoolColumn::Usage));
+
+        pool.columns = &[PoolColumn::Duration];
+        pool.frame(Vec::new(), false);
+        assert_eq!(pool.text(&t!("pool.usage")), None, "{layout:?}");
+        assert_eq!(pool.text("7"), None, "{layout:?}");
+    }
 }

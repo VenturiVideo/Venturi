@@ -3186,6 +3186,38 @@ impl Timeline {
             .collect()
     }
 
+    /// Uses of each media by the clips right on this timeline. The linked
+    /// video and audio of a media are a single use.
+    fn direct_media_usage(&self) -> std::collections::HashMap<MediaId, usize> {
+        let mut usage = std::collections::HashMap::new();
+        // Any clips can be linked, even several of the same media: in a group
+        // the clips of one stream are separate uses, different streams parallel.
+        let mut linked = std::collections::HashMap::new();
+        for track in &self.tracks {
+            for clip in &track.clips {
+                let ClipSource::Media(media) = clip.source else {
+                    continue;
+                };
+                let audio_stream =
+                    (track.kind == TrackKind::Audio).then_some(clip.audio_stream_index);
+                let count: &mut usize = match clip.linked_group {
+                    Some(group) => linked.entry((group, media, audio_stream)).or_default(),
+                    None => usage.entry(media).or_default(),
+                };
+                *count += 1;
+            }
+        }
+        let mut groups = std::collections::HashMap::new();
+        for ((group, media, _), count) in linked {
+            let uses: &mut usize = groups.entry((group, media)).or_default();
+            *uses = count.max(*uses);
+        }
+        for ((_, media), count) in groups {
+            *usage.entry(media).or_default() += count;
+        }
+        usage
+    }
+
     /// The other members of the linked group of a clip, excluding it.
     pub fn linked_members(&self, track_index: usize, clip_id: ClipId) -> Vec<(usize, ClipId)> {
         let Some(group) = self.clip(track_index, clip_id).and_then(|c| c.linked_group) else {
@@ -3274,6 +3306,27 @@ impl Project {
                     _ => None,
                 })
                 .any(|nested| self.holds_enabled_plugin(nested, depth + 1))
+    }
+
+    /// How many times each media is used in `timeline`, the content of its
+    /// compound clips included (once, however many times they are placed).
+    pub fn media_usage(&self, timeline: TimelineId) -> std::collections::HashMap<MediaId, usize> {
+        let mut usage = std::collections::HashMap::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![timeline];
+        while let Some(current) = stack.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            let Some(timeline) = self.timelines.get(current) else {
+                continue;
+            };
+            for (media, count) in timeline.direct_media_usage() {
+                *usage.entry(media).or_default() += count;
+                stack.extend(self.media_pool.get(media).and_then(|m| m.compound));
+            }
+        }
+        usage
     }
 
     pub fn alloc_clip_id(&mut self) -> ClipId {
