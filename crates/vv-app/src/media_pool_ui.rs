@@ -566,6 +566,10 @@ impl VenturiApp {
                 }
             }
         }
+        let usage = self
+            .settings
+            .show_media_usage
+            .then(|| vv_core::used_source_ranges_by_media(&self.session.project));
         let entries = self
             .session
             .project
@@ -592,6 +596,10 @@ impl VenturiApp {
                         .proxy_worker
                         .as_ref()
                         .and_then(|w| w.state(item.content_hash)),
+                    usage: usage.as_ref().map(|by_media| {
+                        let used = by_media.get(&id).map_or(&[][..], Vec::as_slice);
+                        media_pool::displayed_usage(&item.meta, used)
+                    }),
                     renamable: item.compound.is_some(),
                 }
             })

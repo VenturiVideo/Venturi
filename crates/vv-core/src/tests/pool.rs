@@ -430,3 +430,89 @@ fn rename_folder_undo_restores_the_name() {
 
     assert_eq!(project.folders[folder].name, "old");
 }
+
+fn media_clip(media: MediaId, source_in: FrameIdx, source_out: FrameIdx, id: u64) -> Clip {
+    Clip::from_source_range(
+        ClipId(id),
+        ClipSource::Media(media),
+        source_in,
+        source_out,
+        0,
+        Rational::one(),
+    )
+}
+
+#[test]
+fn used_source_ranges_merges_the_clips_of_every_timeline() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let other = project.media_pool.insert(media_item("/b.mp4"));
+    let first = project.media_pool[timeline_item].compound.unwrap();
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![
+        media_clip(media, 50, 60, 100),
+        media_clip(media, 0, 10, 101),
+        media_clip(other, 10, 40, 102),
+    ];
+    project.timelines[first].tracks.push(track);
+    let mut second = project.timelines[first].clone();
+    let mut overlapping = Track::new(TrackKind::Audio);
+    overlapping.clips = vec![
+        media_clip(media, 5, 20, 103),
+        media_clip(media, 20, 25, 104),
+    ];
+    second.tracks = vec![overlapping];
+    project.timelines.insert(second);
+
+    assert_eq!(used_source_ranges(&project, media), vec![(0, 25), (50, 60)]);
+    assert_eq!(used_source_ranges(&project, other), vec![(10, 40)]);
+}
+
+#[test]
+fn used_source_ranges_follow_speed_and_freeze() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let fast = Clip::new(
+        ClipId(100),
+        ClipSource::Media(media),
+        10,
+        0,
+        10,
+        Rational::one(),
+        Rational::new(2, 1),
+    );
+    let mut frozen = media_clip(media, 100, 200, 101);
+    frozen.freeze = Some(150);
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![fast, frozen];
+    project.timelines[timeline].tracks = vec![track];
+
+    assert_eq!(
+        used_source_ranges(&project, media),
+        vec![(20, 39), (150, 151)]
+    );
+}
+
+#[test]
+fn used_source_ranges_by_media_matches_the_single_media_query() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let other = project.media_pool.insert(media_item("/b.mp4"));
+    let unused = project.media_pool.insert(media_item("/c.mp4"));
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![
+        media_clip(media, 30, 40, 100),
+        media_clip(media, 0, 35, 101),
+        media_clip(other, 5, 6, 102),
+    ];
+    project.timelines[timeline].tracks = vec![track];
+
+    let by_media = used_source_ranges_by_media(&project);
+
+    assert_eq!(by_media[&media], used_source_ranges(&project, media));
+    assert_eq!(by_media[&media], vec![(0, 40)]);
+    assert_eq!(by_media[&other], vec![(5, 6)]);
+    assert!(!by_media.contains_key(&unused));
+}

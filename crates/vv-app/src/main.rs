@@ -714,6 +714,24 @@ impl VenturiApp {
         self.preview(&Browsed::Media(media_id));
     }
 
+    /// Parts of the previewed pool media the timelines use, for the
+    /// playback bar.
+    fn browse_used_ranges(&self) -> Vec<(FrameIdx, FrameIdx)> {
+        if !self.settings.show_media_usage {
+            return Vec::new();
+        }
+        let Some(Browsed::Media(id)) = self.browsing else {
+            return Vec::new();
+        };
+        let Some(item) = self.session.project.media_pool.get(id) else {
+            return Vec::new();
+        };
+        media_pool::displayed_usage(
+            &item.meta,
+            &vv_core::used_source_ranges(&self.session.project, id),
+        )
+    }
+
     /// The pool item or the library asset's media.
     fn browsed_item(&self, browsed: &Browsed) -> Option<&vv_core::MediaItem> {
         match browsed {
@@ -2833,7 +2851,14 @@ impl VenturiApp {
                         .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(170));
                     let inner = bar.shrink2(egui::vec2(24.0, 24.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        action = transport::show_transport(ui, total, playhead, marks, playing);
+                        action = transport::show_transport(
+                            ui,
+                            total,
+                            playhead,
+                            marks,
+                            &self.browse_used_ranges(),
+                            playing,
+                        );
                     });
                 }
             });
@@ -5065,11 +5090,12 @@ impl VenturiApp {
                     });
                 });
             let (total, playhead, marks, playing) = self.transport_state();
+            let used = self.browse_used_ranges();
             egui::Panel::bottom("transport")
                 .resizable(false)
                 .show(ui, |ui| {
                     transport_action =
-                        transport::show_transport(ui, total, playhead, marks, playing);
+                        transport::show_transport(ui, total, playhead, marks, &used, playing);
                 });
             egui::Panel::top("viewer_zoom_bar")
                 .resizable(false)

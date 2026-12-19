@@ -35,6 +35,7 @@ pub use otio::{
 pub use persistence::{PersistenceError, load_project, save_project};
 pub use pool::{
     AddEntities, DeleteFolder, MoveFolder, RenameFolder, RenameTimeline, SetMediaFolder,
+    used_source_ranges, used_source_ranges_by_media,
 };
 pub use stable_hash::{StableHasher, stable_hash};
 

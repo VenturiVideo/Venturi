@@ -371,3 +371,38 @@ fn grid_rows_show_one_level_folders_first() {
     );
     assert_eq!(folder_path(&folders, &"sub"), ["a", "sub"]);
 }
+
+fn meta(duration_frames: vv_core::FrameIdx, has_audio: bool) -> vv_core::MediaMeta {
+    vv_core::MediaMeta {
+        duration_frames,
+        fps: vv_core::Rational::new(25, 1),
+        width: 0,
+        height: 0,
+        has_video: true,
+        has_audio,
+        sample_rate: 0,
+        channels: 0,
+        audio_streams: 0,
+        file: Default::default(),
+    }
+}
+
+#[test]
+fn displayed_usage_clamps_to_the_media_length() {
+    let video = meta(100, true);
+    assert_eq!(
+        displayed_usage(&video, &[(10, 20), (90, 120), (150, 160)]),
+        vec![(10, 20), (90, 100)]
+    );
+    assert!(displayed_usage(&video, &[]).is_empty());
+}
+
+#[test]
+fn an_image_is_used_whole_or_not_at_all() {
+    let image = meta(vv_core::IMAGE_DURATION_FRAMES, false);
+    assert_eq!(
+        displayed_usage(&image, &[(3, 4)]),
+        vec![(0, vv_core::IMAGE_DURATION_FRAMES)]
+    );
+    assert!(displayed_usage(&image, &[]).is_empty());
+}

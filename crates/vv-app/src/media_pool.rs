@@ -555,6 +555,26 @@ fn apply_click<I: PoolId>(
     }
 }
 
+/// The used ranges of a media as its usage bar shows them, within
+/// `0..duration_frames`: an image is used whole or not at all.
+pub fn displayed_usage(
+    meta: &vv_core::MediaMeta,
+    used: &[(vv_core::FrameIdx, vv_core::FrameIdx)],
+) -> Vec<(vv_core::FrameIdx, vv_core::FrameIdx)> {
+    let total = meta.duration_frames;
+    if meta.is_image() {
+        return if used.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0, total)]
+        };
+    }
+    used.iter()
+        .map(|&(start, end)| (start.min(total), end.min(total)))
+        .filter(|(start, end)| start < end)
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "tests/media_pool.rs"]
 mod tests;

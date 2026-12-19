@@ -684,6 +684,8 @@ pub struct Settings {
     pub recording_dir: Option<PathBuf>,
     /// Serve MCP on a local socket for `vv-app mcp --attach`.
     pub mcp_enabled: bool,
+    /// Usage bars on the pool items and on the preview's playback bar.
+    pub show_media_usage: bool,
     /// Caches moved out of their default folder, by `vv_media::disk_cache` name.
     pub cache_dirs: BTreeMap<String, PathBuf>,
 }
@@ -766,6 +768,7 @@ impl Default for Settings {
             recording_format: None,
             recording_dir: None,
             mcp_enabled: false,
+            show_media_usage: false,
             cache_dirs: BTreeMap::new(),
         }
     }
@@ -870,6 +873,8 @@ struct SettingsFile {
     recording_dir: Option<PathBuf>,
     #[serde(default)]
     mcp_enabled: Option<bool>,
+    #[serde(default)]
+    show_media_usage: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cache_dirs: BTreeMap<String, PathBuf>,
 }
@@ -1074,6 +1079,7 @@ impl Settings {
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
         settings.vst3_blocklist = readable_entries(file.vst3_blocklist);
         settings.mcp_enabled = file.mcp_enabled.unwrap_or(false);
+        settings.show_media_usage = file.show_media_usage.unwrap_or(false);
         settings.cache_dirs = file.cache_dirs;
         let defaults = PanelLayout::default();
         settings.panels = PanelLayout {
@@ -1207,6 +1213,7 @@ impl Settings {
             recording_format: self.recording_format.map(|f| f.id().to_owned()),
             recording_dir: self.recording_dir.clone(),
             mcp_enabled: Some(self.mcp_enabled),
+            show_media_usage: Some(self.show_media_usage),
             cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;

@@ -90,6 +90,7 @@ impl Pool {
                     },
                     thumb: Thumb::None,
                     proxy: None,
+                    usage: None,
                     renamable: true,
                 })
                 .collect(),

@@ -5916,3 +5916,31 @@ fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
     let tl = &app.session.project.timelines[timeline_id];
     assert_eq!(tl.tracks[3].kind, TrackKind::Video);
 }
+
+#[test]
+fn the_playback_bar_shows_the_usage_of_the_previewed_media_only_when_enabled() {
+    let fps = vv_core::Rational::new(25, 1);
+    let (mut app, media_id) = app_with_media_at(fps, fps, 100);
+    let timeline_id = app.timeline_id.unwrap();
+    let clip_id = app.session.project.alloc_clip_id();
+    app.session.project.timelines[timeline_id].tracks[0]
+        .clips
+        .push(vv_core::Clip::from_source_range(
+            clip_id,
+            vv_core::ClipSource::Media(media_id),
+            20,
+            40,
+            0,
+            vv_core::Rational::one(),
+        ));
+
+    app.browsing = Some(Browsed::Media(media_id));
+    app.settings.show_media_usage = false;
+    assert!(app.browse_used_ranges().is_empty());
+
+    app.settings.show_media_usage = true;
+    assert_eq!(app.browse_used_ranges(), vec![(20, 40)]);
+
+    app.stop_browsing();
+    assert!(app.browse_used_ranges().is_empty());
+}

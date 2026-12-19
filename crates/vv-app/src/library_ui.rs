@@ -413,6 +413,7 @@ impl VenturiApp {
                 meta: item.meta.clone(),
                 thumb,
                 proxy: None,
+                usage: None,
                 renamable: true,
             });
         }

@@ -43,6 +43,9 @@ pub(crate) struct PoolEntry<I, F> {
     pub meta: vv_core::MediaMeta,
     pub thumb: Thumb,
     pub proxy: Option<proxy_worker::ProxyState>,
+    /// Ranges used in the timelines, as `media_pool::displayed_usage`
+    /// gives them; `None` shows no usage bar.
+    pub usage: Option<Vec<(FrameIdx, FrameIdx)>>,
     /// A slow double click on the name starts a rename.
     pub renamable: bool,
 }
@@ -886,7 +889,8 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
             ui.group(|ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    paint_thumb(ui, &entry.thumb, meta, DETAILS_THUMB);
+                    let thumb = paint_thumb(ui, &entry.thumb, meta, DETAILS_THUMB);
+                    paint_usage_bar(ui, entry, thumb);
                     let name_right = name_col_right.min(ui.max_rect().right() - DURATION_COL_W);
                     let name_w = name_width(ui, entry, name_right);
                     ui.vertical(|ui| {
@@ -904,7 +908,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
             .rect
         }),
         PoolLayout::List => indented(ui, depth, |ui| {
-            egui::Frame::NONE
+            let rect = egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(4, 1))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -924,7 +928,9 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                     });
                 })
                 .response
-                .rect
+                .rect;
+            paint_usage_bar(ui, entry, rect.shrink2(egui::vec2(4.0, 0.0)));
+            rect
         }),
         PoolLayout::Grid => {
             egui::Frame::NONE
@@ -932,7 +938,8 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                 .show(ui, |ui| {
                     ui.set_width(grid_thumb.x);
                     ui.vertical(|ui| {
-                        paint_thumb(ui, &entry.thumb, meta, grid_thumb);
+                        let thumb = paint_thumb(ui, &entry.thumb, meta, grid_thumb);
+                        paint_usage_bar(ui, entry, thumb);
                         name(ui);
                     });
                 })
@@ -1124,12 +1131,39 @@ fn paint_selected(ui: &egui::Ui, rect: egui::Rect, rounding: f32) {
         .rect_filled(rect, rounding, egui::Color32::from_white_alpha(18));
 }
 
+/// Along the bottom of `rect`: the used ranges over a dark track. An unused
+/// image shows nothing, as it cannot be used in part.
+fn paint_usage_bar<I, F>(ui: &egui::Ui, entry: &PoolEntry<I, F>, rect: egui::Rect) {
+    const HEIGHT: f32 = 3.0;
+    let Some(used) = &entry.usage else {
+        return;
+    };
+    let total = entry.meta.duration_frames;
+    if total == 0 || (used.is_empty() && entry.meta.is_image()) {
+        return;
+    }
+    let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - HEIGHT), rect.max);
+    let painter = ui.painter();
+    painter.rect_filled(track, 0.0, egui::Color32::from_black_alpha(160));
+    let x_of = |frame: FrameIdx| track.left() + track.width() * (frame as f32 / total as f32);
+    for &(start, end) in used {
+        let left = x_of(start);
+        // At least a pixel wide, or a single frame of a long media vanishes.
+        let right = x_of(end).max(left + 1.0);
+        painter.rect_filled(
+            egui::Rect::from_x_y_ranges(left..=right, track.y_range()),
+            0.0,
+            crate::theme::ACCENT,
+        );
+    }
+}
+
 fn paint_thumb(
     ui: &mut egui::Ui,
     thumb: &Thumb,
     meta: &vv_core::MediaMeta,
     thumb_size: egui::Vec2,
-) {
+) -> egui::Rect {
     let (rect, _) = ui.allocate_exact_size(thumb_size, egui::Sense::hover());
     if let Thumb::Texture(texture) = thumb {
         let tex_size = texture.size_vec2();
@@ -1141,7 +1175,7 @@ fn paint_thumb(
                 ui,
                 egui::Rect::from_center_size(rect.center(), tex_size * scale),
             );
-        return;
+        return rect;
     }
     ui.painter()
         .rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
@@ -1164,6 +1198,7 @@ fn paint_thumb(
         }
         _ => {}
     }
+    rect
 }
 
 fn meta_line<I, F>(entry: &PoolEntry<I, F>) -> std::borrow::Cow<'static, str> {

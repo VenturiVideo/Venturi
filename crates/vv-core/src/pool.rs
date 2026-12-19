@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::{
-    ClipSource, Command, CommandLabel, FolderId, MediaFolder, MediaId, MediaItem, Project,
-    Timeline, TimelineId,
+    Clip, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MediaFolder, MediaId, MediaItem,
+    Project, Timeline, TimelineId,
 };
 
 /// Folders, timelines and media added to the project.
@@ -176,6 +176,63 @@ pub fn duplicate_timeline(
     let mut add = AddEntities::new(CommandLabel::DuplicateTimeline);
     let (_, media_id) = add.timeline(project, timeline, folder);
     Some((media_id, add))
+}
+
+/// The source frame ranges (`in..out`, sorted, merged) of `media` that
+/// clips show in any timeline of the project.
+pub fn used_source_ranges(project: &Project, media: MediaId) -> Vec<(FrameIdx, FrameIdx)> {
+    merge_ranges(
+        media_clips(project)
+            .filter(|(m, _)| *m == media)
+            .map(|(_, c)| used_range(c))
+            .collect(),
+    )
+}
+
+/// [`used_source_ranges`] of every media in use, in a single pass.
+pub fn used_source_ranges_by_media(
+    project: &Project,
+) -> HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> {
+    let mut by_media: HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
+    for (media, clip) in media_clips(project) {
+        by_media.entry(media).or_default().push(used_range(clip));
+    }
+    by_media
+        .into_iter()
+        .map(|(media, ranges)| (media, merge_ranges(ranges)))
+        .collect()
+}
+
+fn media_clips(project: &Project) -> impl Iterator<Item = (MediaId, &Clip)> {
+    project
+        .timelines
+        .values()
+        .flat_map(|t| &t.tracks)
+        .flat_map(|t| &t.clips)
+        .filter(|c| c.timeline_len > 0)
+        .filter_map(|c| match c.source {
+            ClipSource::Media(m) => Some((m, c)),
+            _ => None,
+        })
+}
+
+fn used_range(clip: &Clip) -> (FrameIdx, FrameIdx) {
+    match clip.freeze {
+        Some(frame) => (frame, frame + 1),
+        None => (clip.source_in(), clip.source_out()),
+    }
+}
+
+fn merge_ranges(mut ranges: Vec<(FrameIdx, FrameIdx)>) -> Vec<(FrameIdx, FrameIdx)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(FrameIdx, FrameIdx)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 /// Renames a compound pool item together with its timeline.
