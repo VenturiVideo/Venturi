@@ -40,6 +40,7 @@ refresh_caches() {
 if [ "$UNINSTALL" -eq 1 ]; then
     rm -f "$PREFIX/bin/vv-app" "$BIN" "$DESKTOP" "$MIME/packages/venturi.xml" \
         "$PREFIX/lib/libwebgpu_dawn.so"
+    rm -rf "$PREFIX/lib/venturi"
     for icon in "$ICONS"/*/apps/venturi.{png,svg}; do
         rm -f -- "$icon"
     done
@@ -59,13 +60,12 @@ if [ ! -x "$TARGET_DIR/release/vv-app" ]; then
     fi
 fi
 
-install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
-if [ -e "$TARGET_DIR/release/libwebgpu_dawn.so" ]; then
-    # Where the binary's runpath ($ORIGIN/../lib) looks for it; install
-    # follows the symlink ort's copy-dylibs leaves into its cache.
-    install -Dm644 "$TARGET_DIR/release/libwebgpu_dawn.so" \
-        "$PREFIX/lib/libwebgpu_dawn.so"
+# Before the binary: if the download fails, the installed version still works.
+if [ "$(uname -m)" = "x86_64" ]; then
+    scripts/fetch-onnxruntime.sh "$TARGET_DIR/lib/venturi"
+    install -Dm644 -t "$PREFIX/lib/venturi" "$TARGET_DIR"/lib/venturi/*
 fi
+install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
 LEGACY_REPLACED=0
 if [ -e "$PREFIX/bin/vv-app" ]; then
     rm -f "$PREFIX/bin/vv-app"
