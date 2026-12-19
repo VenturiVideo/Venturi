@@ -34,8 +34,15 @@ fn pause_holds_the_queue_and_resume_completes_it() {
 
     let worker = ProxyWorker::spawn(ProxyQuality::Low);
     worker.set_paused(true);
-    worker.enqueue(path.clone(), content_hash, 25);
-    worker.enqueue(path, content_hash, 25);
+    let item = vv_core::MediaItem {
+        meta: vv_media::probe(&path).unwrap(),
+        path,
+        content_hash,
+        compound: None,
+        folder: None,
+    };
+    worker.enqueue(&item);
+    worker.enqueue(&item);
     assert_eq!(
         worker.progress().total,
         1,

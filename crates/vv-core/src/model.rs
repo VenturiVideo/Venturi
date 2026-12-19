@@ -239,6 +239,21 @@ pub struct MediaFileInfo {
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artist: Option<String>,
+    /// `None` in projects saved before the decoder applied it: their edits
+    /// are on the picture as stored, which is how it keeps being shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Turn>,
+}
+
+/// What the rotation declared by a file (a phone held upright, the EXIF tag
+/// of a photo) does to its stored picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Turn {
+    None,
+    /// Upside down or mirrored.
+    SameSize,
+    /// On its side: width and height trade places.
+    SwapsSides,
 }
 
 impl MediaMeta {
@@ -249,6 +264,20 @@ impl MediaMeta {
         } else {
             0
         }
+    }
+
+    /// Whether the picture is shown otherwise than as stored in the file.
+    pub fn is_turned(&self) -> bool {
+        matches!(self.file.turn, Some(Turn::SameSize | Turn::SwapsSides))
+    }
+
+    /// For the picture as stored, like the media of older projects: see
+    /// `MediaFileInfo::turn`.
+    pub fn as_stored(mut self) -> Self {
+        if self.file.turn.take() == Some(Turn::SwapsSides) {
+            std::mem::swap(&mut self.width, &mut self.height);
+        }
+        self
     }
 
     /// A still image imported into the pool: it has video but no audio, and
@@ -281,6 +310,18 @@ pub struct MediaItem {
     /// `None`, or a folder no longer in `Project::folders`: the pool root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<FolderId>,
+}
+
+impl MediaItem {
+    /// `content_hash` for what is made from the picture (proxies, thumbnails):
+    /// the same file can be turned in one media and as stored in another.
+    pub fn picture_hash(&self) -> u64 {
+        if self.meta.is_turned() {
+            crate::stable_hash((self.content_hash, "turned"))
+        } else {
+            self.content_hash
+        }
+    }
 }
 
 /// Nesting limit for whoever walks into compound clips: a safety net

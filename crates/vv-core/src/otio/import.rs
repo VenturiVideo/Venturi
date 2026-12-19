@@ -7,9 +7,9 @@
 use super::{MeasureTitle, OtioError, generator, resolve};
 use crate::model::{
     Clip, ClipId, ClipSource, CrossTransition, Ease, EffectStack, FrameIdx, IMAGE_DURATION_FRAMES,
-    Interpolation, Keyframed, LinkGroupId, MAX_COMPOUND_DEPTH, MediaId, MediaItem, MediaMeta,
-    Project, PushDirection, Rational, Rgba, Timeline, TimelineId, TitleParams, Track, TrackKind,
-    TransformParam, Transition, TransitionKind,
+    Interpolation, Keyframed, LinkGroupId, MAX_COMPOUND_DEPTH, MediaFileInfo, MediaId, MediaItem,
+    MediaMeta, Project, PushDirection, Rational, Rgba, Timeline, TimelineId, TitleParams, Track,
+    TrackKind, TransformParam, Transition, TransitionKind, Turn,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -1145,7 +1145,10 @@ fn offline_meta(reference: &Value, kind: TrackKind) -> MediaMeta {
         sample_rate: if has_audio { 48_000 } else { 0 },
         channels: if has_audio { 2 } else { 0 },
         audio_streams: has_audio as u16,
-        file: Default::default(),
+        file: MediaFileInfo {
+            turn: Some(Turn::None),
+            ..Default::default()
+        },
     }
 }
 

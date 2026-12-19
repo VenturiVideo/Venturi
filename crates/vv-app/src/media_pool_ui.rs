@@ -577,7 +577,7 @@ impl VenturiApp {
                 } else if self.media_pool_state.is_offline(&id) {
                     Thumb::Offline
                 } else {
-                    match self.thumbnails.get(&item.content_hash).cloned().flatten() {
+                    match self.thumbnails.get(&item.picture_hash()).cloned().flatten() {
                         Some(texture) => Thumb::Texture(texture),
                         None => Thumb::None,
                     }
@@ -591,7 +591,7 @@ impl VenturiApp {
                     proxy: self
                         .proxy_worker
                         .as_ref()
-                        .and_then(|w| w.state(item.content_hash)),
+                        .and_then(|w| w.state(item.picture_hash())),
                     renamable: item.compound.is_some(),
                 }
             })

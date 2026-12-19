@@ -357,7 +357,7 @@ struct VenturiApp {
     /// import.
     waveform_worker: Option<waveform_worker::WaveformWorker>,
     thumbnail_worker: Option<thumbnail_worker::ThumbnailWorker>,
-    /// Media pool thumbnails per `content_hash`; `None` = request in
+    /// Media pool thumbnails per `picture_hash`; `None` = request in
     /// progress or failed (avoids requeuing it on every frame).
     thumbnails: HashMap<u64, Option<egui::TextureHandle>>,
     /// Waveforms read from the cache files, per `(content_hash, stream_index)`:
@@ -1328,7 +1328,7 @@ impl VenturiApp {
                     .media_pool
                     .get(*media_id)
                     .is_some_and(|item| {
-                        proxy_worker.state(item.content_hash)
+                        proxy_worker.state(item.picture_hash())
                             == Some(proxy_worker::ProxyState::Ready)
                     })
             })

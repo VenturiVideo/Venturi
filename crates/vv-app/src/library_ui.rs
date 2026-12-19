@@ -385,23 +385,19 @@ impl VenturiApp {
             if item.compound.is_none()
                 && item.meta.has_video
                 && !offline
-                && !self.thumbnails.contains_key(&item.content_hash)
+                && !self.thumbnails.contains_key(&item.picture_hash())
             {
-                self.thumbnails.insert(item.content_hash, None);
+                self.thumbnails.insert(item.picture_hash(), None);
                 self.thumbnail_worker
                     .get_or_insert_with(thumbnail_worker::ThumbnailWorker::spawn)
-                    .enqueue(
-                        item.path.clone(),
-                        item.content_hash,
-                        item.meta.duration_frames as f64 / item.meta.fps.as_f64(),
-                    );
+                    .enqueue(item);
             }
             let thumb = if item.compound.is_some() {
                 Thumb::Timeline
             } else if offline {
                 Thumb::Offline
             } else {
-                match self.thumbnails.get(&item.content_hash).cloned().flatten() {
+                match self.thumbnails.get(&item.picture_hash()).cloned().flatten() {
                     Some(texture) => Thumb::Texture(texture),
                     None => Thumb::None,
                 }

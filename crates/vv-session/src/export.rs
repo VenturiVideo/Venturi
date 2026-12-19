@@ -245,17 +245,13 @@ impl ActiveClipDecoder {
     fn open_for(
         path: &Path,
         target_source_frame: FrameIdx,
-        is_image: bool,
+        meta: &vv_core::MediaMeta,
         hw: &[vv_media::HwDevice],
         importer: Option<&FrameImporter>,
     ) -> Result<Self, ExportError> {
-        // `Decoder::open` on an image would hit EOF after the first frame.
-        let mut decoder = if is_image {
-            vv_media::Decoder::open_image(path)
-        } else {
-            vv_media::Decoder::open_with(path, hw, vv_media::HwPriority::Normal)
-        }
-        .map_err(ExportError::failed)?;
+        let mut decoder =
+            vv_media::Decoder::open_media(path, meta, hw, vv_media::HwPriority::Normal)
+                .map_err(ExportError::failed)?;
         decoder.set_keep_on_gpu(importer.is_some());
         let secs = target_source_frame as f64 / decoder.fps().as_f64().max(1e-9);
         let exclusion = importer.and_then(|i| i.decode_exclusion.as_deref());
@@ -558,9 +554,6 @@ impl FrameProvider for StreamingFrameProvider {
             return Ok(None);
         }
 
-        let path = item.path.clone();
-        let is_image = item.meta.is_image();
-
         let transferred = self
             .active
             .get(&clip.id)
@@ -568,9 +561,9 @@ impl FrameProvider for StreamingFrameProvider {
         let decoder = match self.active.entry(clip.id) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => e.insert(ActiveClipDecoder::open_for(
-                &path,
+                &item.path,
                 source_frame,
-                is_image,
+                &item.meta,
                 &self.hw,
                 self.importer.as_ref(),
             )?),
@@ -578,7 +571,7 @@ impl FrameProvider for StreamingFrameProvider {
         let frame = decoder.advance_to(source_frame, self.importer.as_ref())?;
         self.transfer_time += decoder.decoder.transfer_time().saturating_sub(transferred);
         let device = decoder.decoder.hw_device();
-        if !is_image && !self.used.iter().any(|used| used.as_ref() == device) {
+        if !item.meta.is_image() && !self.used.iter().any(|used| used.as_ref() == device) {
             self.used.push(device.cloned());
         }
         Ok(frame)

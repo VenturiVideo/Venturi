@@ -141,6 +141,9 @@ fn guess_matrix(space: color::Space, height: u32) -> ColorMatrix {
 /// decode thread (e.g. the decode-ahead in `playback`) owns its own
 /// instance.
 pub struct Decoder {
+    /// For a video the stream's, as `probe` reports it: the frames' own can
+    /// come and go within it.
+    orientation: crate::orientation::Orientation,
     path: PathBuf,
     ictx: ffmpeg::format::context::Input,
     decoder: ffmpeg::codec::decoder::Video,
@@ -201,15 +204,17 @@ impl Decoder {
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
     ) -> Result<Self, crate::MediaError> {
-        Self::open_with_threads(path, hw, priority, 0)
+        Self::open_with_threads(path, hw, priority, false, 0)
     }
 
+    /// `as_stored`: the picture as stored, without the turn the file declares.
     /// `software_threads`: 0 = one per core. Tests pin it so that what
     /// depends on the thread count does not depend on the machine.
     fn open_with_threads(
         path: &Path,
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
+        as_stored: bool,
         software_threads: usize,
     ) -> Result<Self, crate::MediaError> {
         crate::probe::ensure_init();
@@ -220,9 +225,26 @@ impl Decoder {
         let video_stream_index = video_stream.index();
         let time_base = video_stream.time_base();
         let fps = crate::probe::media_fps(path, &video_stream);
+        let orientation = if as_stored {
+            Default::default()
+        } else {
+            crate::orientation::Orientation::from_stream(&video_stream)
+        };
 
         let mut decoder_ctx =
             ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())?.decoder();
+        // A turned picture has to be downloaded, which on the shared device
+        // would submit to the compositor's queue without FFmpeg's lock.
+        let hw = if orientation == Default::default() {
+            std::borrow::Cow::Borrowed(hw)
+        } else {
+            std::borrow::Cow::Owned(
+                hw.iter()
+                    .filter(|device| !matches!(device, crate::hw::HwDevice::VulkanShared(_)))
+                    .cloned()
+                    .collect(),
+            )
+        };
         let lease = if hw.is_empty() || crate::hw::has_failed(path) {
             None
         } else {
@@ -236,7 +258,7 @@ impl Decoder {
         let hw = lease
             .as_ref()
             // SAFETY: the context is not opened yet.
-            .and_then(|_| unsafe { crate::hw::attach(decoder_ctx.as_mut_ptr(), hw) });
+            .and_then(|_| unsafe { crate::hw::attach(decoder_ctx.as_mut_ptr(), &hw) });
         let lease = lease.filter(|_| hw.is_some());
         // Multithreaded decode: a seek decodes from the last keyframe up to
         // the target, in parallel it is much faster.
@@ -247,6 +269,7 @@ impl Decoder {
         let decoder = decoder_ctx.video()?;
 
         Ok(Self {
+            orientation,
             path: path.to_path_buf(),
             ictx,
             decoder,
@@ -274,25 +297,60 @@ impl Decoder {
         })
     }
 
+    /// Opens `path`, the file of a media described by `meta` or its proxy,
+    /// for the picture the project knows: see `MediaFileInfo::turn`.
+    pub fn open_media(
+        path: &Path,
+        meta: &vv_core::MediaMeta,
+        hw: &[crate::hw::HwDevice],
+        priority: crate::hw::HwPriority,
+    ) -> Result<Self, crate::MediaError> {
+        let is_image = meta.is_image();
+        let as_stored = meta.file.turn.is_none();
+        let hw: &[crate::hw::HwDevice] = if is_image { &[] } else { hw };
+        let decoder = Self::open_with_threads(path, hw, priority, as_stored, 0)?;
+        // Otherwise an image would hit EOF after the first frame.
+        if is_image {
+            decoder.into_image(as_stored)
+        } else {
+            Ok(decoder)
+        }
+    }
+
     /// Like `open`, for a still image: decodes the single frame immediately.
     pub fn open_image(path: &Path) -> Result<Self, crate::MediaError> {
-        let mut decoder = Self::open(path)?;
+        Self::open(path)?.into_image(false)
+    }
+
+    fn into_image(mut self, as_stored: bool) -> Result<Self, crate::MediaError> {
         // The same fps as `probe_image`, not the demuxer's (fictitious) one, or
         // the seek seconds would not match the media frames.
-        decoder.fps = crate::probe::IMAGE_FPS;
-        let (_, mut raw) = decoder
+        self.fps = crate::probe::IMAGE_FPS;
+        let (_, mut raw) = self
             .decode_next_raw()?
-            .ok_or_else(|| crate::MediaError::NoStream(path.display().to_string()))?;
-        decoder.still_image = Some(decoder.convert(&mut raw)?);
-        Ok(decoder)
+            .ok_or_else(|| crate::MediaError::NoStream(self.path.display().to_string()))?;
+        // The EXIF tag of a photo is on its frame, not on the stream.
+        if !as_stored && let Some(declared) = crate::orientation::Orientation::from_frame(&raw) {
+            self.orientation = declared;
+        }
+        self.still_image = Some(self.convert(&mut raw)?);
+        Ok(self)
     }
 
     pub fn width(&self) -> u32 {
-        self.decoder.width()
+        self.orientation
+            .dimensions(self.decoder.width(), self.decoder.height())
+            .0
     }
 
     pub fn height(&self) -> u32 {
-        self.decoder.height()
+        self.orientation
+            .dimensions(self.decoder.width(), self.decoder.height())
+            .1
+    }
+
+    pub(crate) fn turn(&self) -> vv_core::Turn {
+        self.orientation.turn()
     }
 
     pub fn fps(&self) -> vv_core::Rational {
@@ -670,7 +728,9 @@ impl Decoder {
         );
         crate::hw::mark_failed(&self.path);
         let (transfer_time, observed_gop) = (self.transfer_time, self.observed_gop);
+        let orientation = self.orientation;
         *self = Self::open(&self.path)?;
+        self.orientation = orientation;
         self.transfer_time = transfer_time;
         self.observed_gop = observed_gop;
         Ok(())
@@ -778,7 +838,11 @@ impl Decoder {
             self.hw.as_ref().map(|hw| &hw.device),
             Some(crate::hw::HwDevice::VulkanShared(_))
         );
-        if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
+        if self.keep_on_gpu
+            && shared
+            && self.orientation == Default::default()
+            && crate::hw::is_single_nv12_vulkan(decoded)
+        {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
             let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
@@ -792,6 +856,7 @@ impl Decoder {
         &mut self,
         decoded: &mut ffmpeg::frame::Video,
     ) -> Result<Arc<FrameYuv420>, crate::MediaError> {
+        let orientation = self.orientation;
         let mut downloaded;
         let decoded = if crate::hw::is_hw_frame(decoded) {
             downloaded = crate::hw::download(decoded, &mut self.transfer_time)?;
@@ -809,9 +874,9 @@ impl Decoder {
             && (decoded.color_range() == color::Range::JPEG
                 || without_deprecated_range(format) != format);
         decoded.set_format(without_deprecated_range(format));
-        let frame =
-            yuv420_from_decoded(&mut self.scaler, decoded, matrix, full_range, self.max_size)?;
-        Ok(Arc::new(frame))
+        let max_size = self.max_size.map(|(w, h)| orientation.dimensions(w, h));
+        let frame = yuv420_from_decoded(&mut self.scaler, decoded, matrix, full_range, max_size)?;
+        Ok(Arc::new(orientation.apply(frame)))
     }
 }
 
