@@ -807,10 +807,20 @@ fn a_degraded_result_from_before_a_rescan_is_asked_again() {
     cache.stretched.insert(4, Stretch::Pending(Arc::default()));
     let blocks = SampleBlocks::contiguous(Arc::new(Vec::new()), 0, 1);
     level_tx
-        .send((1, None, LevelOutcome::Measured(1.0), Some(generation - 1)))
+        .send(level_result(
+            1,
+            None,
+            LevelOutcome::Measured(1.0),
+            Some(generation - 1),
+        ))
         .unwrap();
     level_tx
-        .send((2, None, LevelOutcome::Measured(1.0), Some(generation)))
+        .send(level_result(
+            2,
+            None,
+            LevelOutcome::Measured(1.0),
+            Some(generation),
+        ))
         .unwrap();
     stretch_tx
         .send((3, Ok(blocks.clone()), Some(generation - 1)))
@@ -830,6 +840,7 @@ fn queued(slot: AnalysisSlot, key: u64) -> OwnedAnalysis {
     OwnedAnalysis {
         key,
         slot: Some(slot),
+        slot_generation: 0,
         timeline: queued_timeline(),
         measured: Measured {
             channel: vv_core::MixerChannel::Master,
@@ -842,6 +853,77 @@ fn queued(slot: AnalysisSlot, key: u64) -> OwnedAnalysis {
         dry: Vec::new(),
         scope: 0,
     }
+}
+
+fn level_result(
+    key: u64,
+    slot: Option<AnalysisSlot>,
+    outcome: LevelOutcome,
+    degraded: Option<u64>,
+) -> LevelResult {
+    (key, slot.map(|slot| (slot, 0)), outcome, degraded)
+}
+
+#[test]
+fn moving_audio_tracks_invalidates_fallback_levels_and_ignores_old_slots() {
+    let mut cache = MixBufferCache::spawn(48_000, 1);
+    let (level_tx, level_rx) = mpsc::channel();
+    cache.level_rx = level_rx;
+    let mut project = Project::default();
+    let id = project.timelines.insert(queued_timeline());
+    let other_id = project.timelines.insert(queued_timeline());
+    let timeline = &project.timelines[id];
+    let slot = (
+        id,
+        vv_core::MixerChannel::Track(1),
+        0,
+        0,
+        NormalizeMode::SamplePeak,
+    );
+    let moved = (
+        id,
+        vv_core::MixerChannel::Track(2),
+        0,
+        0,
+        NormalizeMode::SamplePeak,
+    );
+    let other = (other_id, slot.1, 0, 0, slot.4);
+    let make = |slot, key| LevelAnalysis {
+        slot: Some(slot),
+        ..analysis(&project, timeline, key)
+    };
+
+    cache
+        .last_level
+        .extend([(slot, 0.25), (moved, 0.75), (other, 0.1)]);
+    assert!(matches!(
+        cache.level(make(slot, 1)),
+        LevelReading::Pending(Some(0.25))
+    ));
+    let old = cache.queued_levels.pop().unwrap();
+    cache.invalidate_track_levels(id);
+    assert!(matches!(
+        cache.level(make(moved, 2)),
+        LevelReading::Pending(None)
+    ));
+    level_tx
+        .send(old.result(LevelOutcome::Measured(0.5), None))
+        .unwrap();
+    assert!(cache.poll());
+    assert!(matches!(
+        cache.level(make(slot, 3)),
+        LevelReading::Pending(None)
+    ));
+    assert_eq!(cache.last_level[&other], 0.1);
+
+    assert!(matches!(
+        cache.level(make(moved, 1)),
+        LevelReading::Ready(0.5)
+    ));
+    assert!(matches!(
+        cache.level(make(moved, 4)),
+        LevelReading::Pending(Some(0.5))
+    ));
 }
 
 #[test]
@@ -1035,7 +1117,9 @@ fn a_failed_level_measure_is_asked_again_only_after_its_backoff() {
     assert_eq!(cache.queued_levels.len(), 1);
     cache.queued_levels.clear();
 
-    level_tx.send((key, None, level_failed(), None)).unwrap();
+    level_tx
+        .send(level_result(key, None, level_failed(), None))
+        .unwrap();
     assert!(!cache.poll(), "nothing to rebuild before the backoff");
     assert!(matches!(
         cache.level(analysis(&project, &timeline, 1)),
@@ -1051,7 +1135,9 @@ fn a_failed_level_measure_is_asked_again_only_after_its_backoff() {
     assert_eq!(cache.queued_levels.len(), 1);
     assert_eq!(cache.levels[&key], None);
 
-    level_tx.send((key, None, level_failed(), None)).unwrap();
+    level_tx
+        .send(level_result(key, None, level_failed(), None))
+        .unwrap();
     cache.poll();
     assert_eq!(
         cache.level_failures[&key].backoff.delay,
@@ -1059,7 +1145,7 @@ fn a_failed_level_measure_is_asked_again_only_after_its_backoff() {
         "failed again: waits longer"
     );
     level_tx
-        .send((key, None, LevelOutcome::Measured(-3.0), None))
+        .send(level_result(key, None, LevelOutcome::Measured(-3.0), None))
         .unwrap();
     cache.levels.insert(key, None);
     cache.poll();
@@ -1142,9 +1228,11 @@ fn a_failed_level_measure_is_reported_with_its_strip_until_measured() {
     cache.level(analysis(&project, &timeline, 2));
 
     level_tx
-        .send((key, Some(slot), level_failed(), None))
+        .send(level_result(key, Some(slot), level_failed(), None))
         .unwrap();
-    level_tx.send((nested, None, level_failed(), None)).unwrap();
+    level_tx
+        .send(level_result(nested, None, level_failed(), None))
+        .unwrap();
     cache.poll();
     let failures: Vec<_> = cache.level_failures().collect();
     assert_eq!(
@@ -1167,7 +1255,12 @@ fn a_failed_level_measure_is_reported_with_its_strip_until_measured() {
     assert_eq!(cache.level_failures().count(), 1);
 
     level_tx
-        .send((key, Some(slot), LevelOutcome::Measured(-3.0), None))
+        .send(level_result(
+            key,
+            Some(slot),
+            LevelOutcome::Measured(-3.0),
+            None,
+        ))
         .unwrap();
     cache.poll();
     assert_eq!(cache.level_failures().count(), 0);
@@ -1194,7 +1287,7 @@ fn a_superseded_level_measure_is_asked_again_at_once() {
     cache.queued_levels.clear();
 
     level_tx
-        .send((key, None, LevelOutcome::Superseded, None))
+        .send(level_result(key, None, LevelOutcome::Superseded, None))
         .unwrap();
     assert!(cache.poll());
     assert!(cache.level_failures.is_empty());

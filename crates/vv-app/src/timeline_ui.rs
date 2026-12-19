@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use crate::timeline_audio::ClipAudioFailure;
 
+use vv_core::command::MoveTrack;
 use vv_core::{
     Clip, ClipId, ClipSource, FadeEdge, FrameIdx, History, Keyframed, Project, TimelineId, Track,
     TrackFlag, TrackKind, TrimEdge,
@@ -87,6 +88,7 @@ pub struct TimelineState {
     /// Arming was refused for that: the app shows why.
     pub record_needs_save: bool,
     pub recording: Option<RecordingView>,
+    pub(crate) track_move_requested: Option<MoveTrack>,
     /// Origin of the shift+click. A shift+click does not move it, as in
     /// file managers.
     selection_anchor: Option<ClipKey>,
@@ -424,6 +426,7 @@ impl Default for TimelineState {
             can_record: false,
             record_needs_save: false,
             recording: None,
+            track_move_requested: None,
             selection_anchor: None,
             playhead: 0,
             pixels_per_sec: 60.0,
@@ -584,6 +587,21 @@ impl TimelineState {
         self.selected_transition = None;
     }
 
+    pub(crate) fn remap_track_selection(&mut self, movement: MoveTrack) {
+        let map_clip = |(track, clip)| (movement.map_index(track), clip);
+        self.selected = self.selected.iter().copied().map(map_clip).collect();
+        self.selection_anchor = self.selection_anchor.map(map_clip);
+        self.selected_gap = self
+            .selected_gap
+            .map(|(track, start, end)| (movement.map_index(track), start, end));
+        self.selected_transition = self.selected_transition.map(|transition| match transition {
+            TransitionSelection::Edge(key, edge) => TransitionSelection::Edge(map_clip(key), edge),
+            TransitionSelection::Crossing(track, clip) => {
+                TransitionSelection::Crossing(movement.map_index(track), clip)
+            }
+        });
+    }
+
     /// Horizontal zoom anchored to the playhead.
     pub fn zoom_in(&mut self) {
         self.set_pixels_per_sec(self.pixels_per_sec * ZOOM_STEP);
@@ -701,6 +719,10 @@ enum PendingAction {
     Link(Vec<ClipKey>),
     /// Removes the track at this index (and its clips).
     RemoveTrack(usize),
+    MoveTrack {
+        from: usize,
+        to: usize,
+    },
     AddTrack(TrackKind),
     /// Arming for recording asked on a project with no folder yet.
     ArmNeedsSave,
@@ -747,6 +769,21 @@ fn track_row_order(track_kinds: &[TrackKind]) -> Vec<usize> {
     order.reverse();
     order.extend((0..track_kinds.len()).filter(|&i| track_kinds[i] == TrackKind::Audio));
     order
+}
+
+fn track_move_neighbors(
+    track_kinds: &[TrackKind],
+    row_order: &[usize],
+    row: usize,
+) -> [Option<usize>; 2] {
+    let kind = track_kinds[row_order[row]];
+    let neighbor = |row| {
+        row_order
+            .get(row)
+            .copied()
+            .filter(|&i| track_kinds[i] == kind)
+    };
+    [row.checked_sub(1).and_then(neighbor), neighbor(row + 1)]
 }
 
 /// Vertical geometry (`y` local to the content) of the two boxes, Video
@@ -1036,6 +1073,7 @@ fn draw_track_headers(
     playhead: FrameIdx,
     fps: f64,
     can_record: bool,
+    can_move_tracks: bool,
 ) {
     let (rect, _resp) = ui.allocate_exact_size(
         egui::vec2(TRACK_HEADER_WIDTH, RULER_HEIGHT),
@@ -1059,7 +1097,7 @@ fn draw_track_headers(
         egui::Color32::WHITE,
     );
 
-    for &track_index in row_order {
+    for (row, &track_index) in row_order.iter().enumerate() {
         let kind = track_kinds[track_index];
         let pane = layout.pane(kind);
         ui.set_clip_rect(full_clip.intersect(egui::Rect::from_x_y_ranges(
@@ -1077,6 +1115,37 @@ fn draw_track_headers(
             egui::FontId::proportional(14.0),
             text_color,
         );
+        let label_rect = egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(row_rect.left() + 28.0, row_rect.bottom()),
+        );
+        let response = ui.interact(
+            label_rect,
+            ui.id().with(("track_label", track_index)),
+            egui::Sense::click(),
+        );
+        let [up, down] = track_move_neighbors(track_kinds, row_order, row);
+        response.context_menu(|ui| {
+            for (target, label) in [
+                (up, t!("timeline.move_track_up")),
+                (down, t!("timeline.move_track_down")),
+            ] {
+                if ui
+                    .add_enabled(
+                        can_move_tracks && target.is_some(),
+                        egui::Button::new(label),
+                    )
+                    .clicked()
+                    && let Some(to) = target
+                {
+                    *pending = Some(PendingAction::MoveTrack {
+                        from: track_index,
+                        to,
+                    });
+                    ui.close();
+                }
+            }
+        });
 
         let flags = track_flags[track_index];
         let toggle = |x: f32, id: &str, hover: &str, paint: &dyn Fn(&egui::Painter, egui::Rect)| {
@@ -2185,6 +2254,7 @@ pub fn show_timeline(
             kinetic_scroll_enabled,
         );
 
+        let can_move_tracks = !state.gesture_active() && state.recording.is_none();
         draw_track_headers(
             ui,
             &track_kinds,
@@ -2198,6 +2268,7 @@ pub fn show_timeline(
             state.playhead,
             fps,
             state.can_record,
+            can_move_tracks,
         );
 
         egui::ScrollArea::horizontal()
@@ -5873,6 +5944,13 @@ fn apply_pending_action(
             );
             // The track indices of the selection are no longer valid: it is cleared.
             state.clear_selection();
+        }
+        PendingAction::MoveTrack { from, to } => {
+            state.track_move_requested = Some(MoveTrack {
+                timeline: timeline_id,
+                from,
+                to,
+            });
         }
         PendingAction::MakeCompound(clips) => {
             make_compound_clip(project, history, timeline_id, clips);
