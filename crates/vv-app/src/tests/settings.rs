@@ -28,6 +28,33 @@ fn every_action_label_is_translated() {
 }
 
 #[test]
+fn a_quick_fullscreen_shortcut_keeps_its_modifiers_until_the_press_is_handled() {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    raw.events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+    }
+    raw.events
+        .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    ctx.run_ui(raw, |ui| {
+        ui.input(|input| {
+            assert!(Shortcut::ctrl(egui::Key::F).pressed(input));
+            assert!(!Shortcut::plain(egui::Key::F).pressed(input));
+        })
+    })
+    .textures_delta
+    .clear();
+}
+
+#[test]
 fn default_shortcuts_are_unique() {
     let keymap = Keymap::default();
     let mut seen = Vec::new();
@@ -162,11 +189,75 @@ fn loading_legacy_shortcuts_prioritizes_saved_bindings_over_defaults() {
 }
 
 #[test]
+fn earlier_floating_window_settings_keep_properties_embedded() {
+    let dir = TempDir::new("vv-settings-earlier-panels");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.panels.floating_windows[1] = crate::panel_window::Placement {
+        detached: true,
+        size: [500.0, 560.0],
+    };
+    settings.panels.left_column_width = 345.0;
+    settings.save(&path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["panels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("inspector_window");
+    std::fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(Settings::load(&path), settings);
+}
+
+#[test]
+fn earlier_floating_window_settings_keep_new_docked_panels_embedded() {
+    let dir = TempDir::new("vv-settings-earlier-panels");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.panels.floating_windows[1] = crate::panel_window::Placement {
+        detached: true,
+        size: [500.0, 560.0],
+    };
+    settings.panels.left_column_width = 345.0;
+    settings.save(&path).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["panels"]
+        .as_object_mut()
+        .unwrap()
+        .remove("docked_windows");
+    std::fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(Settings::load(&path), settings);
+}
+
+#[test]
 fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
     let dir = TempDir::new("vv-settings-panels");
     let path = dir.join("settings.json");
     let mut settings = Settings::default();
     settings.panels = PanelLayout {
+        inspector_window: crate::panel_window::Placement {
+            detached: true,
+            size: [800.0, 600.0],
+        },
+        docked_windows: [crate::panel_window::Placement {
+            detached: true,
+            size: [800.0, 600.0],
+        }; 4],
+        floating_windows: [
+            crate::panel_window::Placement {
+                detached: true,
+                size: [720.0, 340.0],
+            },
+            crate::panel_window::Placement {
+                detached: false,
+                size: [420.0, 480.0],
+            },
+            crate::panel_window::Placement {
+                detached: true,
+                size: [760.0, 640.0],
+            },
+        ],
         media_pool_open: false,
         effects_open: true,
         inspector_open: false,

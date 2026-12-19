@@ -175,6 +175,7 @@ impl MixerPanelState {
 pub(crate) fn show_mixer(
     ctx: &egui::Context,
     open: &mut bool,
+    placement: &mut crate::panel_window::Placement,
     state: &mut MixerPanelState,
     project: &Project,
     timeline_id: Option<TimelineId>,
@@ -183,14 +184,17 @@ pub(crate) fn show_mixer(
     chain: &ChainView,
 ) -> Vec<BoxedCommand> {
     let mut commands: Vec<BoxedCommand> = Vec::new();
-    egui::Window::new(t!("mixer.title"))
-        .id(egui::Id::new("audio_mixer"))
-        .open(open)
-        .default_width(420.0)
-        .show(ctx, |ui| {
-            let Some((timeline_id, timeline)) =
-                timeline_id.and_then(|id| project.timelines.get(id).map(|t| (id, t)))
-            else {
+    let active = timeline_id.and_then(|id| project.timelines.get(id).map(|t| (id, t)));
+    let mut effect_drawn = false;
+    crate::panel_window::show(
+        ctx,
+        "audio_mixer",
+        &t!("mixer.title"),
+        [420.0, 480.0],
+        open,
+        placement,
+        |ui| {
+            let Some((timeline_id, timeline)) = active else {
                 ui.label(t!("mixer.no_timeline"));
                 return;
             };
@@ -271,13 +275,31 @@ pub(crate) fn show_mixer(
                 );
                 commands.extend(edit.into_commands(timeline_id, channel));
             }
-        });
-    save_chain_dialog(ctx, state, project, &mut presets);
-    match timeline_id.and_then(|id| project.timelines.get(id).map(|t| (id, t))) {
-        Some((id, timeline)) => {
-            commands.extend(effect_window(ctx, state, id, timeline, meters, presets));
+            commands.extend(effect_window(
+                ui.ctx(),
+                state,
+                timeline_id,
+                timeline,
+                meters,
+                &mut presets,
+            ));
+            save_chain_dialog(ui.ctx(), state, project, &mut presets);
+            effect_drawn = true;
+        },
+    );
+    match active {
+        Some((id, timeline)) if !effect_drawn => {
+            commands.extend(effect_window(
+                ctx,
+                state,
+                id,
+                timeline,
+                meters,
+                &mut presets,
+            ));
         }
         None => state.open_effect = None,
+        _ => {}
     }
     commands
 }
@@ -489,7 +511,7 @@ fn effect_window(
     timeline_id: TimelineId,
     timeline: &Timeline,
     meters: Option<&MixMeters>,
-    presets: EffectPresets,
+    presets: &mut EffectPresets,
 ) -> Vec<BoxedCommand> {
     let mut commands: Vec<BoxedCommand> = Vec::new();
     let Some((open_timeline, channel, index)) = state.open_effect else {

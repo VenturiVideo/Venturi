@@ -2165,11 +2165,20 @@ impl VenturiApp {
             self.transcript_panel.text_focused = false;
         }
 
-        if self.settings.panels.inspector_open {
-            egui::Panel::right("properties")
-                .resizable(true)
-                .default_size(self.settings.panels.inspector_width)
-                .show(ui, |ui| {
+        let mut placement = self.settings.panels.inspector_window;
+        let mut open = self.settings.panels.inspector_open;
+        if open {
+            crate::panel_window::docked(
+                ui,
+                crate::panel_window::DockedPanel {
+                    id: "properties",
+                    title: &t!("menu.inspector"),
+                    size: [420.0, 700.0],
+                    dock: crate::panel_window::Dock::Right(self.settings.panels.inspector_width),
+                },
+                &mut open,
+                &mut placement,
+                |ui| {
                     // Without it, the panel would shrink to its content and its resize
                     // would spring back.
                     ui.set_min_width(ui.available_width());
@@ -3190,11 +3199,16 @@ impl VenturiApp {
                         // Last, so that this area and not a nested one takes the delta.
                         filter_drag_scroll(ui);
                         });
-                });
-            if let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("properties")) {
+                },
+            );
+            if !placement.native(ui.ctx())
+                && let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("properties"))
+            {
                 self.settings.panels.inspector_width = state.size().x;
             }
         }
+        self.settings.panels.inspector_open = open;
+        self.settings.panels.inspector_window = placement;
         (pending_effects, pending_playhead)
     }
 }
