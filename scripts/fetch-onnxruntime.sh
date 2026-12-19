@@ -26,8 +26,10 @@ manifest() {
     sha256sum libonnxruntime.so libonnxruntime_providers_webgpu.so \
         ThirdPartyNotices-onnxruntime-webgpu.txt ThirdPartyNotices-onnxruntime.txt
 }
-if [ -f "$STAMP" ] && CURRENT="$(cd "$DEST" && manifest 2>/dev/null)" &&
-    [ "$CURRENT" = "$(cat "$STAMP")" ]; then
+# Older stamps listed the notices in the locale's glob order.
+if [ -f "$STAMP" ] &&
+    CURRENT="$(cd "$DEST" && manifest 2>/dev/null | LC_ALL=C sort)" &&
+    [ "$CURRENT" = "$(LC_ALL=C sort "$STAMP")" ]; then
     exit 0
 fi
 
