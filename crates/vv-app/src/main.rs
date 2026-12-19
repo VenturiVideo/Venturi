@@ -83,6 +83,15 @@ const DEFAULT_CACHE_BUDGET_BYTES: usize = 1_200_000_000;
 /// Floor of the shrunk lookahead: below this playback stutters anyway.
 const MIN_LOOKAHEAD_SECS: f64 = 0.5;
 
+/// Cache bytes of the media playing in a prefetch window: `per_frame` for
+/// every frame the videos cache, `stills` once, as an image caches one frame
+/// however long its clip lasts.
+#[derive(Debug, Default)]
+struct WindowBytes {
+    per_frame: usize,
+    stills: usize,
+}
+
 /// After how long (s) an arrow held down stops doing the single
 /// step and starts scrolling at `ARROW_HOLD_SPEED`.
 const ARROW_HOLD_DELAY_SECS: f64 = 0.3;
@@ -1802,12 +1811,13 @@ impl VenturiApp {
         let playhead = self.timeline_state.playhead;
         let from = (playhead - (self.settings.behind_secs * fps).ceil() as FrameIdx).max(0);
         let to = playhead + (wanted_ahead * fps).ceil() as FrameIdx;
-        let frame_bytes = self.window_frame_bytes(timeline_id, from, to).max(1);
+        let bytes = self.window_bytes(timeline_id, from, to);
         // Headroom: the transit frames decoded before a segment sit in the
         // cache until the next reconcile.
         let cached_per_sec = fps / self.playback_frame_stride() as f64;
-        let affordable =
-            self.settings.cache_budget_bytes as f64 * 0.85 / (frame_bytes as f64 * cached_per_sec);
+        let affordable = (self.settings.cache_budget_bytes as f64 * 0.85 - bytes.stills as f64)
+            .max(0.0)
+            / (bytes.per_frame.max(1) as f64 * cached_per_sec);
         let wanted_total = wanted_ahead + self.settings.behind_secs;
         if wanted_total <= affordable {
             return (wanted_ahead, self.settings.behind_secs);
@@ -1830,16 +1840,19 @@ impl VenturiApp {
     /// Bytes one frame of each distinct media playing in `[from, to)` takes in
     /// the cache: the media inside compound clips, at the size the preview
     /// resolution decodes them to.
-    fn window_frame_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> usize {
+    fn window_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> WindowBytes {
         let sizes = render_ahead::DecodeSizes {
             divisor: self.preview_divisor(),
             shown: render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale),
         };
         let mut seen = std::collections::HashSet::new();
-        self.frame_bytes_within(timeline_id, from, to, &sizes, &mut seen, 0)
+        let mut bytes = WindowBytes::default();
+        self.add_window_bytes(timeline_id, from, to, &sizes, &mut seen, 0, &mut bytes);
+        bytes
     }
 
-    fn frame_bytes_within(
+    #[allow(clippy::too_many_arguments)]
+    fn add_window_bytes(
         &self,
         timeline_id: TimelineId,
         from: FrameIdx,
@@ -1847,14 +1860,14 @@ impl VenturiApp {
         sizes: &render_ahead::DecodeSizes,
         seen: &mut std::collections::HashSet<MediaId>,
         depth: u32,
-    ) -> usize {
+        bytes: &mut WindowBytes,
+    ) {
         let Some(timeline) = self.session.project.timelines.get(timeline_id) else {
-            return 0;
+            return;
         };
         if depth >= vv_core::MAX_COMPOUND_DEPTH {
-            return 0;
+            return;
         }
-        let mut bytes = 0;
         for (_, clip) in timeline.visible_video_clips() {
             let vv_core::ClipSource::Media(media_id) = clip.source else {
                 continue;
@@ -1869,15 +1882,18 @@ impl VenturiApp {
                 let a = clip.picture_frame_at(clip.timeline_start.max(from));
                 let b = clip.picture_frame_at(clip.timeline_end().min(to) - 1);
                 let (start, end) = (a.min(b), a.max(b) + 1);
-                bytes += self.frame_bytes_within(nested_id, start, end, sizes, seen, depth + 1);
+                self.add_window_bytes(nested_id, start, end, sizes, seen, depth + 1, bytes);
             } else if seen.insert(media_id) {
-                let (w, h) = sizes
-                    .max_size(media_id, item)
-                    .unwrap_or((item.meta.width, item.meta.height));
-                bytes += vv_media::yuv420_frame_bytes(w, h);
+                let native = (item.meta.width, item.meta.height);
+                if item.meta.is_image() {
+                    // Decoded once at its own size, whatever the preview resolution.
+                    bytes.stills += vv_media::yuv420_frame_bytes(native.0, native.1);
+                } else {
+                    let (w, h) = sizes.max_size(media_id, item).unwrap_or(native);
+                    bytes.per_frame += vv_media::yuv420_frame_bytes(w, h);
+                }
             }
         }
-        bytes
     }
 
     /// Drop of an effect from the Effects panel: the generator clip goes on the
