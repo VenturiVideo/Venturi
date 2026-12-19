@@ -283,9 +283,34 @@ pub(crate) fn file_label(path: &std::path::Path) -> String {
         .to_string()
 }
 
+/// Where the clips showing `media` start in `timeline`, sorted: theirs and
+/// those of the compound clips containing them.
+fn media_starts(
+    project: &vv_core::Project,
+    timeline: TimelineId,
+    media: &[MediaId],
+) -> Vec<FrameIdx> {
+    let Some(timeline) = project.timelines.get(timeline) else {
+        return Vec::new();
+    };
+    let sources = project.sources_using(media);
+    let mut starts: Vec<FrameIdx> = timeline
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .filter(|c| matches!(c.source, vv_core::ClipSource::Media(m) if sources.contains(&m)))
+        .map(|c| c.timeline_start)
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
 /// Context menu entries of the project's pool.
 struct ProjectMenus<'a> {
     keymap: &'a settings::Keymap,
+    project: &'a vv_core::Project,
+    /// The timeline open in the timeline panel.
+    timeline: Option<TimelineId>,
 }
 
 enum ProjectAction {
@@ -293,6 +318,7 @@ enum ProjectAction {
     DuplicateTimeline(MediaId),
     Relink,
     AddToLibrary,
+    ShowInTimeline,
     RelinkFolder(FolderId),
     ImportOtio,
     NewTimeline,
@@ -324,6 +350,24 @@ impl PoolMenus<MediaId, FolderId> for ProjectMenus<'_> {
             pool_view::rename_button(ui, entry, out);
             ui.separator();
         }
+        let in_timeline = self
+            .timeline
+            .is_some_and(|timeline| !media_starts(self.project, timeline, &[entry.id]).is_empty());
+        let show = if selected > 1 {
+            t!("pool.show_in_timeline_many", count = selected)
+        } else {
+            t!("pool.show_in_timeline")
+        };
+        if ui
+            .add_enabled(in_timeline || selected > 1, egui::Button::new(show))
+            .on_hover_text(t!("pool.show_in_timeline_hint"))
+            .on_disabled_hover_text(t!("pool.not_in_timeline"))
+            .clicked()
+        {
+            out.push(MenuChoice::Action(ProjectAction::ShowInTimeline));
+            ui.close();
+        }
+        ui.separator();
         let relink = if selected > 1 {
             t!("pool.relink_many", count = selected)
         } else {
@@ -418,6 +462,24 @@ impl VenturiApp {
             self.open_timeline(timeline_id);
         }
         compound.is_some()
+    }
+
+    /// Highlights the clips of `media` in the open timeline and moves the
+    /// playhead to the next one, so asking again steps through them.
+    pub(crate) fn show_in_timeline(&mut self, media: Vec<MediaId>) {
+        let Some(timeline_id) = self.timeline_id else {
+            return;
+        };
+        let starts = media_starts(&self.session.project, timeline_id, &media);
+        self.timeline_state.highlight = media;
+        let playhead = self.timeline_state.playhead;
+        let next = starts.iter().find(|&&s| s > playhead).or(starts.first());
+        if let Some(&frame) = next {
+            self.stop_browsing();
+            self.timeline_state.playhead = frame;
+            self.timeline_state.reveal_playhead = true;
+            self.ensure_active_clip_matches_playhead(true);
+        }
     }
 
     /// Selects `media` and makes it visible: opens the pool and the folders
@@ -615,6 +677,8 @@ impl VenturiApp {
                 entries,
                 menus: &ProjectMenus {
                     keymap: &self.settings.keymap,
+                    project: &self.session.project,
+                    timeline: self.timeline_id,
                 },
                 kinetic_scroll: self.settings.kinetic_scroll_media_pool,
                 layout: &mut self.settings.panels.media_pool_layout,
@@ -672,6 +736,10 @@ impl VenturiApp {
                 }
                 PoolEvent::Action(ProjectAction::RelinkFolder(folder)) => {
                     self.relink_folder_dialog(folder)
+                }
+                PoolEvent::Action(ProjectAction::ShowInTimeline) => {
+                    let media = self.media_pool_state.selected.iter().copied().collect();
+                    self.show_in_timeline(media);
                 }
                 PoolEvent::Action(ProjectAction::ImportOtio) => self.import_otio_dialog(),
                 PoolEvent::Action(ProjectAction::NewTimeline) => self.open_new_timeline_dialog(),
