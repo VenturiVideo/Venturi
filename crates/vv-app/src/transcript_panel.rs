@@ -7,10 +7,10 @@ use std::rc::Rc;
 use super::*;
 use crate::settings::TranscriptProgress;
 use vv_core::Timeline;
-use vv_session::silence;
 use vv_session::transcript::{
     self, Cache, Engine, Language, Need, Progress, StreamKey, TimelineWord, Token, media_clips,
 };
+use vv_session::{silence, subtitles};
 
 /// A pause this long sits on a line of its own.
 const PARAGRAPH_SECS: f64 = 1.5;
@@ -100,6 +100,7 @@ struct Look {
 struct HeaderAction {
     transcribe: bool,
     cut: bool,
+    export_srt: bool,
     persist: bool,
     open_settings: bool,
 }
@@ -430,6 +431,26 @@ impl VenturiApp {
         self.timeline_state.playhead = cut.0;
     }
 
+    fn export_srt_dialog(&mut self, timeline_id: TimelineId, track: usize) {
+        let timeline = &self.session.project.timelines[timeline_id];
+        let file_name = format!("{}.srt", timeline.name);
+        let srt = subtitles::srt(
+            &self.transcript_words(timeline_id, track),
+            timeline.fps.as_f64(),
+        );
+        self.spawn_file_dialog(DialogKind::ExportSrt(srt), move |dlg| {
+            dlg.set_file_name(file_name)
+                .add_filter("SubRip", &["srt"])
+                .save_file()
+        });
+    }
+
+    pub(crate) fn export_srt_to(&mut self, srt: &str, path: &Path) {
+        self.project_error = std::fs::write(path, srt)
+            .err()
+            .map(|e| t!("transcript.srt_export_failed", error = e).into_owned());
+    }
+
     /// The Transcript tab of the properties panel. Returns where to move
     /// the playhead, if a word was clicked.
     pub(crate) fn show_transcript_tab(&mut self, ui: &mut egui::Ui) -> Option<FrameIdx> {
@@ -508,6 +529,9 @@ impl VenturiApp {
             if action.cut {
                 self.cut_transcript_selection();
             }
+            if action.export_srt {
+                self.export_srt_dialog(timeline_id, track);
+            }
             if action.persist {
                 self.persist_settings();
             }
@@ -526,12 +550,19 @@ impl VenturiApp {
     ) -> HeaderAction {
         let mut action = HeaderAction::default();
         let cut = self.transcript_cut();
+        let doc_key = self.transcript_doc_key(timeline_id, track);
         let installed = self.langpacks.installed().to_vec();
         let engine = self.langpacks.engine();
         let tl = &self.session.project.timelines[timeline_id];
         let tracks = audio_tracks(tl);
+        let plays_compounds =
+            transcript::plays_compounds(&self.session.project, timeline_id, track);
         let panel = &mut self.transcript_panel;
         let progress = &mut self.settings.panels.transcript_progress;
+        let has_words = panel
+            .doc
+            .as_ref()
+            .is_some_and(|(key, doc)| *key == doc_key && subtitles::any_text(&doc.words));
         ui.horizontal_wrapped(|ui| {
             let mut chosen = track;
             egui::ComboBox::from_id_salt("transcript_track")
@@ -634,6 +665,15 @@ impl VenturiApp {
                         ui.colored_label(theme::ERROR, t!("transcript.failed", error = error));
                     }
                     if missing_secs <= 0.0 {
+                        action.export_srt = has_words
+                            && ui
+                                .add_enabled(
+                                    !plays_compounds,
+                                    egui::Button::new(t!("transcript.export_srt")),
+                                )
+                                .on_hover_text(t!("transcript.export_srt_hint"))
+                                .on_disabled_hover_text(t!("transcript.export_srt_compound"))
+                                .clicked();
                         return;
                     }
                     let label = t!("transcript.transcribe", secs = format!("{missing_secs:.0}"));

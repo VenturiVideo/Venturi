@@ -959,6 +959,19 @@ pub fn track_needs(
     needs
 }
 
+/// Whether `track` plays compound clips, which `track_needs` and
+/// `track_words` leave out.
+pub fn plays_compounds(project: &Project, timeline: TimelineId, track: usize) -> bool {
+    media_clips(&project.timelines[timeline], track).any(|(clip, media)| {
+        !clip.disabled
+            && clip.freeze.is_none()
+            && project
+                .media_pool
+                .get(media)
+                .is_some_and(|item| item.compound.is_some())
+    })
+}
+
 /// Whether `after` continues `before` as a plain split: the timeline picks
 /// up where `before` ends, the source where `before`'s source ends, at the
 /// same speed.

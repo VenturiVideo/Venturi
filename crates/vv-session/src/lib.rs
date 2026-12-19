@@ -13,6 +13,7 @@ pub mod relink_job;
 pub mod repeats;
 mod session;
 pub mod silence;
+pub mod subtitles;
 pub mod transcript;
 pub mod transcript_models;
 #[cfg(any(test, feature = "parakeet-webgpu"))]

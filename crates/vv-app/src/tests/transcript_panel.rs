@@ -611,3 +611,20 @@ fn transcript_frame_cost() {
         println!();
     }
 }
+
+#[test]
+fn a_track_with_only_unrecognized_speech_has_no_srt_to_export() {
+    let export_shown = |text: &str| {
+        let word = Word {
+            start: 1.0,
+            end: 1.4,
+            text: text.into(),
+            confidence: 1.0,
+        };
+        let mut app = app_with_words(10.0, vec![word]);
+        let output = driver().settle(&mut app);
+        transcript_text(&output).contains(&*t!("transcript.export_srt"))
+    };
+    assert!(export_shown("uno"));
+    assert!(!export_shown("[?]"));
+}
