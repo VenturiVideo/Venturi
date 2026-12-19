@@ -68,18 +68,7 @@ pub fn adopt(name: &str, dir: &Path) -> Result<(), AdoptError> {
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the path contains ..").into());
     }
-    let resolved = resolve(dir);
-    let overlaps = |other: &Path| {
-        let other = resolve(other);
-        resolved.starts_with(&other) || other.starts_with(&resolved)
-    };
-    // The speech models are not cleared here, but clearing a cache must not
-    // reach them either.
-    if let Some(other) = NAMES.into_iter().chain(["models"]).find(|&other| {
-        other != name && (overlaps(&default_dir(other)) || overlaps(&self::dir(other)))
-    }) {
-        return Err(AdoptError::OtherCache(other.to_owned()));
-    }
+    check_overlap(name, dir)?;
     std::fs::create_dir_all(dir)?;
     if let Some(owner) = owner(dir) {
         return if owner == name {
@@ -92,6 +81,22 @@ pub fn adopt(name: &str, dir: &Path) -> Result<(), AdoptError> {
         return Err(AdoptError::NotEmpty);
     }
     std::fs::write(dir.join(MARKER), name)?;
+    Ok(())
+}
+
+fn check_overlap(name: &str, dir: &Path) -> Result<(), AdoptError> {
+    let resolved = resolve(dir);
+    let overlaps = |other: &Path| {
+        let other = resolve(other);
+        resolved.starts_with(&other) || other.starts_with(&resolved)
+    };
+    // The speech models are not cleared here, but clearing a cache must not
+    // reach them either.
+    if let Some(other) = NAMES.into_iter().chain(["models"]).find(|&other| {
+        other != name && (overlaps(&default_dir(other)) || overlaps(&self::dir(other)))
+    }) {
+        return Err(AdoptError::OtherCache(other.to_owned()));
+    }
     Ok(())
 }
 
@@ -142,7 +147,16 @@ pub fn clear(name: &str, dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         entries => entries?,
     };
-    if dir != default_dir(name) && owner(dir).as_deref() != Some(name) {
+    // A folder or its neighbours may have been redirected since adoption.
+    check_overlap(name, dir).map_err(io::Error::other)?;
+    let owned = match std::fs::read_to_string(dir.join(MARKER)) {
+        Ok(marker) => marker.trim() == name,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            dir == default_dir(name) && !dir.symlink_metadata()?.is_symlink()
+        }
+        Err(e) => return Err(e),
+    };
+    if !owned {
         return Err(io::Error::other(format!(
             "{} is not the {name} cache",
             dir.display()
