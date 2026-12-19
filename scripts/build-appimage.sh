@@ -83,6 +83,9 @@ ln -s usr/bin/vv-app "$APPDIR/AppRun"
 # the cache. --force-rpath => DT_RPATH (not RUNPATH), so it applies to
 # indirect dependencies too, e.g. libavcodec -> libx264.
 patchelf --force-rpath --set-rpath '$ORIGIN:$ORIGIN/../lib' "$APPDIR/usr/bin/vv-app"
+# A library with a RUNPATH ignores that rpath: libvorbis has the build prefix
+# as its own, and would not find the bundled libogg.
+patchelf --remove-rpath "$APPDIR"/usr/lib/*.so.*
 
 # Honest bundle check: the build machine has system ffmpeg, so `ldd` would
 # resolve the libav from there, masking a broken bundle (missing rpath or
