@@ -21,8 +21,9 @@ fi
 mkdir -p "$1"
 DEST="$(cd "$1" && pwd)"
 STAMP="$DEST/.onnxruntime-stamp"
-WANT="$ORT_SHA256 $WEBGPU_SHA256"
-if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ]; then
+WANT="# $ORT_SHA256 $WEBGPU_SHA256"
+if [ -f "$STAMP" ] && [ "$(head -n 1 "$STAMP")" = "$WANT" ] &&
+    (cd "$DEST" && sha256sum -c --status "$STAMP"); then
     exit 0
 fi
 
@@ -44,9 +45,13 @@ if command -v unzip >/dev/null; then
 else
     python3 -m zipfile -e webgpu.whl webgpu
 fi
+# Written back last: an interrupted update is not taken for a complete one.
+rm -f "$STAMP"
 install -m644 "$ORT/lib/libonnxruntime.so.$ORT_VERSION" "$DEST/libonnxruntime.so"
 install -m644 webgpu/onnxruntime_ep_webgpu/libonnxruntime_providers_webgpu.so "$DEST/"
 install -m644 "$ORT/ThirdPartyNotices.txt" "$DEST/ThirdPartyNotices-onnxruntime.txt"
 install -m644 webgpu/*.dist-info/licenses/ThirdPartyNotices.txt \
     "$DEST/ThirdPartyNotices-onnxruntime-webgpu.txt"
-echo "$WANT" > "$STAMP"
+cd "$DEST"
+SUMS="$(sha256sum libonnxruntime.so libonnxruntime_providers_webgpu.so ThirdPartyNotices-*.txt)"
+printf '%s\n' "$WANT" "$SUMS" > "$STAMP"

@@ -124,8 +124,9 @@ if [ "$ARCH" = "x86_64" ]; then
         echo "vv-app does not start on an emulated Ivy Bridge" >&2
         exit 1
     fi
-    for so in "$APPDIR"/usr/lib/venturi/*.so; do
-        "${OLD_CPU[@]}" "$(command -v python3)" -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "$so"
+    for name in onnxruntime onnxruntime_providers_webgpu; do
+        "${OLD_CPU[@]}" "$(command -v python3)" -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' \
+            "$APPDIR/usr/lib/venturi/lib$name.so"
     done
 fi
 

@@ -84,7 +84,7 @@ from `../lib/venturi` next to the binary's folder, or from `VV_ORT_DIR`. For
 the cargo builds, download it once (Linux x86_64 only):
 
 ```sh
-scripts/fetch-onnxruntime.sh target/lib/venturi
+scripts/fetch-onnxruntime.sh "${CARGO_TARGET_DIR:-target}/lib/venturi"
 ```
 
 It is not linked because the prebuilt static library needs a CPU with BMI2

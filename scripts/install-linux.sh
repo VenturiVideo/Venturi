@@ -60,11 +60,14 @@ if [ ! -x "$TARGET_DIR/release/vv-app" ]; then
     fi
 fi
 
-install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
+# Before the binary: if the download fails, the installed version still works.
 if [ "$(uname -m)" = "x86_64" ]; then
     scripts/fetch-onnxruntime.sh "$TARGET_DIR/lib/venturi"
     install -Dm644 -t "$PREFIX/lib/venturi" "$TARGET_DIR"/lib/venturi/*
 fi
+install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
+# Only the versions up to 0.8.8 used it.
+rm -f "$PREFIX/lib/libwebgpu_dawn.so"
 LEGACY_REPLACED=0
 if [ -e "$PREFIX/bin/vv-app" ]; then
     rm -f "$PREFIX/bin/vv-app"

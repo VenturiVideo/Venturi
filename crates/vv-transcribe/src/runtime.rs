@@ -70,18 +70,23 @@ mod webgpu {
             .ok_or_else(|| "no WebGPU device".into())
     }
 
-    /// In `VV_ORT_DIR`, else in the `../lib/venturi` of the binary: the
-    /// layout of the installs and, for `target/lib`, of the cargo builds.
+    /// In `VV_ORT_DIR`, else in the `default_dir` of the binary.
     pub fn library(name: &str) -> Result<PathBuf, String> {
         let dir = match std::env::var_os("VV_ORT_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => std::env::current_exe()
-                .map_err(|e| e.to_string())?
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("../lib/venturi"),
+            None => default_dir(&std::env::current_exe().map_err(|e| e.to_string())?),
         };
         library_in(&dir, name)
+    }
+
+    /// `../lib/venturi`: the layout of the installs and, for `target/lib`,
+    /// of the cargo builds, whose examples and tests are a folder deeper.
+    pub fn default_dir(exe: &Path) -> PathBuf {
+        let mut dir = exe.parent().unwrap_or(Path::new("."));
+        if dir.ends_with("examples") || dir.ends_with("deps") {
+            dir = dir.parent().unwrap_or(dir);
+        }
+        dir.join("../lib/venturi")
     }
 
     pub fn library_in(dir: &Path, name: &str) -> Result<PathBuf, String> {
