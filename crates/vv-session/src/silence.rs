@@ -35,6 +35,9 @@ const EDGE_DROP_DB: f32 = 12.0;
 pub struct SpeechAnalysis {
     pub probabilities: Vec<f32>,
     pub levels_db: Vec<f32>,
+    /// Sign changes per sample of the same windows: high for breaths and
+    /// fricatives, low for voiced sound (see `breaths`).
+    pub crossing_rates: Vec<f32>,
 }
 
 fn to_db(sum_squares: f64, samples: usize) -> f32 {
@@ -53,7 +56,9 @@ pub fn media_speech(
     let mut mono = Vec::new();
     let mut frames = 0usize;
     let mut levels_db = Vec::new();
+    let mut crossing_rates = Vec::new();
     let (mut sum_squares, mut in_window) = (0.0_f64, 0usize);
+    let (mut crossings, mut previous) = (0usize, 0.0_f32);
     let mut error = None;
     let mut cancelled = false;
     let formats = vv_media::decode_audio_streams_streaming(
@@ -70,10 +75,13 @@ pub fn media_speech(
             );
             for &sample in &mono {
                 sum_squares += (sample as f64) * (sample as f64);
+                crossings += usize::from((sample >= 0.0) != (previous >= 0.0));
+                previous = sample;
                 in_window += 1;
                 if in_window == vv_vad::CHUNK {
                     levels_db.push(to_db(sum_squares, in_window));
-                    (sum_squares, in_window) = (0.0, 0);
+                    crossing_rates.push(crossings as f32 / in_window as f32);
+                    (sum_squares, in_window, crossings) = (0.0, 0, 0);
                 }
             }
             if let Err(e) = vad.push(&mono) {
@@ -98,10 +106,12 @@ pub fn media_speech(
     }
     if in_window > 0 {
         levels_db.push(to_db(sum_squares, in_window));
+        crossing_rates.push(crossings as f32 / in_window as f32);
     }
     Ok(SpeechAnalysis {
         probabilities: vad.finish()?,
         levels_db,
+        crossing_rates,
     })
 }
 

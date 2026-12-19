@@ -15,6 +15,7 @@ fn analysis(runs: &[(f32, f32, usize)]) -> SpeechAnalysis {
     SpeechAnalysis {
         probabilities: repeat(|r| r.0),
         levels_db: repeat(|r| r.1),
+        crossing_rates: Vec::new(),
     }
 }
 
@@ -504,6 +505,7 @@ fn caching_an_analysis_bumps_the_speech_generation() {
         Arc::new(SpeechAnalysis {
             probabilities: Vec::new(),
             levels_db: Vec::new(),
+            crossing_rates: Vec::new(),
         }),
     );
     assert_eq!(speech_generation(), before + 1);
