@@ -22,6 +22,8 @@ pub(crate) const HEADER_HEIGHT: f32 = 22.0;
 /// Horizontal step per folder level.
 const FOLDER_INDENT: f32 = 14.0;
 
+const USAGE_BAR_HEIGHT: f32 = 3.0;
+
 const DETAILS_THUMB: egui::Vec2 = egui::vec2(64.0, 36.0);
 /// Grid tiles grow from this width to fill the row.
 const MIN_GRID_TILE_W: f32 = 80.0;
@@ -889,19 +891,32 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
             ui.group(|ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let thumb = paint_thumb(ui, &entry.thumb, meta, DETAILS_THUMB);
-                    paint_usage_bar(ui, entry, thumb);
+                    paint_thumb(ui, &entry.thumb, meta, DETAILS_THUMB);
                     let name_right = name_col_right.min(ui.max_rect().right() - DURATION_COL_W);
                     let name_w = name_width(ui, entry, name_right);
-                    ui.vertical(|ui| {
+                    let details = ui.vertical(|ui| {
                         ui.set_width(name_w);
                         name(ui);
                         ui.add(
                             egui::Label::new(egui::RichText::new(meta_line(entry)).small())
                                 .truncate(),
                         );
+                        if entry.usage.is_some() {
+                            ui.add_space(USAGE_BAR_HEIGHT);
+                        }
                     });
                     duration_column(ui, entry, name_right);
+                    // Under the details, as long as the row: wider than the
+                    // name column, so painted over the space kept for it.
+                    let details = details.response.rect;
+                    paint_usage_bar(
+                        ui,
+                        entry,
+                        egui::Rect::from_x_y_ranges(
+                            details.left()..=ui.min_rect().right(),
+                            details.y_range(),
+                        ),
+                    );
                 });
             })
             .response
@@ -1134,7 +1149,6 @@ fn paint_selected(ui: &egui::Ui, rect: egui::Rect, rounding: f32) {
 /// Along the bottom of `rect`: the used ranges over a dark track. An unused
 /// image shows nothing, as it cannot be used in part.
 fn paint_usage_bar<I, F>(ui: &egui::Ui, entry: &PoolEntry<I, F>, rect: egui::Rect) {
-    const HEIGHT: f32 = 3.0;
     let Some(used) = &entry.usage else {
         return;
     };
@@ -1142,7 +1156,10 @@ fn paint_usage_bar<I, F>(ui: &egui::Ui, entry: &PoolEntry<I, F>, rect: egui::Rec
     if total == 0 || (used.is_empty() && entry.meta.is_image()) {
         return;
     }
-    let track = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - HEIGHT), rect.max);
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.bottom() - USAGE_BAR_HEIGHT),
+        rect.max,
+    );
     let painter = ui.painter();
     painter.rect_filled(track, 0.0, egui::Color32::from_black_alpha(160));
     let x_of = |frame: FrameIdx| track.left() + track.width() * (frame as f32 / total as f32);
