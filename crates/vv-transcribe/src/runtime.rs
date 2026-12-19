@@ -70,7 +70,6 @@ mod webgpu {
             .ok_or_else(|| "no WebGPU device".into())
     }
 
-    /// In `VV_ORT_DIR`, else in the `default_dir` of the binary.
     pub fn library(name: &str) -> Result<PathBuf, String> {
         let dir = match std::env::var_os("VV_ORT_DIR") {
             Some(dir) => PathBuf::from(dir),

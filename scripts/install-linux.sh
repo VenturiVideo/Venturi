@@ -66,8 +66,6 @@ if [ "$(uname -m)" = "x86_64" ]; then
     install -Dm644 -t "$PREFIX/lib/venturi" "$TARGET_DIR"/lib/venturi/*
 fi
 install -Dm755 "$TARGET_DIR/release/vv-app" "$BIN"
-# Only the versions up to 0.8.8 used it.
-rm -f "$PREFIX/lib/libwebgpu_dawn.so"
 LEGACY_REPLACED=0
 if [ -e "$PREFIX/bin/vv-app" ]; then
     rm -f "$PREFIX/bin/vv-app"

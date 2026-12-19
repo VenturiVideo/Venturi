@@ -54,4 +54,5 @@ install -m644 webgpu/*.dist-info/licenses/ThirdPartyNotices.txt \
     "$DEST/ThirdPartyNotices-onnxruntime-webgpu.txt"
 cd "$DEST"
 SUMS="$(sha256sum libonnxruntime.so libonnxruntime_providers_webgpu.so ThirdPartyNotices-*.txt)"
-printf '%s\n' "$WANT" "$SUMS" > "$STAMP"
+printf '%s\n' "$WANT" "$SUMS" > "$STAMP.new"
+mv "$STAMP.new" "$STAMP"
