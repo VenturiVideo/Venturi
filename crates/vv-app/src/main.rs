@@ -52,6 +52,7 @@ mod timeline_audio;
 mod timeline_ui;
 mod transcript_panel;
 mod transport;
+mod ui_scale;
 mod viewer_overlay;
 mod viewer_waveform;
 mod viewer_zoom;
@@ -5432,6 +5433,7 @@ fn main() -> eframe::Result<()> {
                 o.input_options.horizontal_scroll_modifier = egui::Modifiers::CTRL;
             });
             theme::apply(&cc.egui_ctx);
+            ui_scale::configure(&cc.egui_ctx);
             let mut app = VenturiApp::default();
             app.zero_copy = zero_copy;
             let egui_ctx = cc.egui_ctx.clone();
