@@ -11,7 +11,7 @@ use crate::download::{ensure_file, present, remove_abandoned_partials_of};
 pub const MODEL_DIR: &str = "parakeet-tdt-0.6b-v3";
 
 /// Pinned to the revision the hashes below are of.
-const REVISION: &str = "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce";
+const REVISION: &str = "676e7dfc730a954fba4463b3c03611ab513fa273";
 
 const REPO: &str = "istupakov/parakeet-tdt-0.6b-v3-onnx";
 
