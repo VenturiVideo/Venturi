@@ -505,3 +505,19 @@ fn ordered_cache_neighbours_match_the_probe_order() {
         }
     }
 }
+
+#[test]
+fn a_freeze_frame_stays_one_through_a_compound_clip() {
+    let (media_id, _) = two_media_ids();
+    let range = |num| WantedRange {
+        media_id,
+        source_start: 60,
+        source_end: 60,
+        timeline_start: 10,
+        rate: vv_core::Rational::new(num, 1),
+    };
+    for (nested, outer) in [(0, 2), (2, 0)] {
+        assert_eq!(range(nested).seen_through(&range(outer)).rate.num, 0);
+    }
+    assert_eq!(range(2).seen_through(&range(2)).rate.num, 4);
+}
