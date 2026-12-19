@@ -2072,6 +2072,22 @@ fn shared_decode_preserves_portrait_orientation_after_seeks() {
         assert_eq!((frame.width, frame.height), (720, 1280));
         assert_eq!(frame.y, expected.y);
     }
+    // The file now declares a turn the stored meta does not.
+    let mut replaced = meta.clone();
+    replaced.file.turn = Some(vv_core::Turn::None);
+    let mut replaced_decoder =
+        Decoder::open_media(&path, &replaced, &hw, HwPriority::Normal).unwrap();
+    assert!(!matches!(
+        replaced_decoder.hw_device(),
+        Some(HwDevice::VulkanShared(_))
+    ));
+    let (_, DecodedFrame::Cpu(frame)) = replaced_decoder.next_any_frame().unwrap().unwrap() else {
+        panic!("the turned file must not be decoded on the shared device");
+    };
+    assert_eq!((frame.width, frame.height), (720, 1280));
+    // A proxy of a turned media is upright, so it keeps the shared device.
+    let proxy = Decoder::open_media(&source, &meta, &hw, HwPriority::Normal).unwrap();
+    assert!(matches!(proxy.hw_device(), Some(HwDevice::VulkanShared(_))));
     let mut stored =
         Decoder::open_media(&path, &meta.as_stored(), &hw, HwPriority::Normal).unwrap();
     stored.set_keep_on_gpu(true);

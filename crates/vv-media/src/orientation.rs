@@ -121,8 +121,6 @@ impl Orientation {
 const TILE: usize = 16;
 type Tile<const N: usize> = [[[u8; N]; TILE]; TILE];
 
-/// Output row `i` is source column `i`, counted from the right with `from_right`;
-/// its samples go down the column, or up with `from_bottom`.
 fn transpose<const N: usize>(
     source: &[[u8; N]],
     result: &mut [[u8; N]],

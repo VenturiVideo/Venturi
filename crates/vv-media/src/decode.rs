@@ -204,15 +204,17 @@ impl Decoder {
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
     ) -> Result<Self, crate::MediaError> {
-        Self::open_with_threads(path, hw, priority, 0)
+        Self::open_with_threads(path, hw, priority, false, 0)
     }
 
+    /// `as_stored`: the picture as stored, without the turn the file declares.
     /// `software_threads`: 0 = one per core. Tests pin it so that what
     /// depends on the thread count does not depend on the machine.
     fn open_with_threads(
         path: &Path,
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
+        as_stored: bool,
         software_threads: usize,
     ) -> Result<Self, crate::MediaError> {
         crate::probe::ensure_init();
@@ -223,10 +225,26 @@ impl Decoder {
         let video_stream_index = video_stream.index();
         let time_base = video_stream.time_base();
         let fps = crate::probe::media_fps(path, &video_stream);
-        let orientation = crate::orientation::Orientation::from_stream(&video_stream);
+        let orientation = if as_stored {
+            Default::default()
+        } else {
+            crate::orientation::Orientation::from_stream(&video_stream)
+        };
 
         let mut decoder_ctx =
             ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())?.decoder();
+        // A turned picture has to be downloaded, which on the shared device
+        // would submit to the compositor's queue without FFmpeg's lock.
+        let hw = if orientation == Default::default() {
+            std::borrow::Cow::Borrowed(hw)
+        } else {
+            std::borrow::Cow::Owned(
+                hw.iter()
+                    .filter(|device| !matches!(device, crate::hw::HwDevice::VulkanShared(_)))
+                    .cloned()
+                    .collect(),
+            )
+        };
         let lease = if hw.is_empty() || crate::hw::has_failed(path) {
             None
         } else {
@@ -240,7 +258,7 @@ impl Decoder {
         let hw = lease
             .as_ref()
             // SAFETY: the context is not opened yet.
-            .and_then(|_| unsafe { crate::hw::attach(decoder_ctx.as_mut_ptr(), hw) });
+            .and_then(|_| unsafe { crate::hw::attach(decoder_ctx.as_mut_ptr(), &hw) });
         let lease = lease.filter(|_| hw.is_some());
         // Multithreaded decode: a seek decodes from the last keyframe up to
         // the target, in parallel it is much faster.
@@ -288,21 +306,9 @@ impl Decoder {
         priority: crate::hw::HwPriority,
     ) -> Result<Self, crate::MediaError> {
         let is_image = meta.is_image();
-        // A turned picture has to be downloaded, which on the shared device
-        // would submit to the compositor's queue.
-        let hw: Vec<_> = hw
-            .iter()
-            .filter(|device| {
-                !is_image
-                    && !(meta.is_turned() && matches!(device, crate::hw::HwDevice::VulkanShared(_)))
-            })
-            .cloned()
-            .collect();
-        let mut decoder = Self::open_with(path, &hw, priority)?;
         let as_stored = meta.file.turn.is_none();
-        if as_stored {
-            decoder.orientation = Default::default();
-        }
+        let hw: &[crate::hw::HwDevice] = if is_image { &[] } else { hw };
+        let decoder = Self::open_with_threads(path, hw, priority, as_stored, 0)?;
         // Otherwise an image would hit EOF after the first frame.
         if is_image {
             decoder.into_image(as_stored)
