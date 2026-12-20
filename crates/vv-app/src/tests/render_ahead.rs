@@ -5279,6 +5279,7 @@ fn bench_playback() {
 
     render_ahead.jump_to(0);
     std::thread::sleep(Duration::from_secs(2));
+    render_ahead.set_playback_speed(1.0);
     let t0 = std::time::Instant::now();
     let (mut shown, mut refreshes, mut miss_run, mut longest_miss) = (0, 0, 0, 0);
     let (mut ui, mut layers_ms, mut render_ms) = (Vec::new(), 0.0, 0.0);
