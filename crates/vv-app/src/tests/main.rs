@@ -4410,7 +4410,7 @@ fn buffered_timeline_ranges_covers_the_next_clip_before_the_playhead_reaches_it(
     }
 }
 
-fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
+fn save_shortcut_with_title_focus(focus: bool, plain: bool, released: bool) {
     let dir = vv_media::test_support::TempDir::new("vv-save-focused-title");
     let path = dir.join("sample.vvproj");
     let mut app = VenturiApp::default();
@@ -4464,6 +4464,11 @@ fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
         repeat: false,
         modifiers,
     });
+    if released {
+        input
+            .events
+            .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    }
     let mut output = ctx.run_ui(input, |ui| {
         assert_eq!(ctx.egui_wants_keyboard_input(), focus);
         app.handle_shortcuts(ui);
@@ -4516,17 +4521,23 @@ fn a_save_requested_with_new_project_does_not_save_the_new_one() {
 
 #[test]
 fn save_title_with_focus() {
-    save_shortcut_with_title_focus(true, false);
+    save_shortcut_with_title_focus(true, false, false);
 }
 
 #[test]
 fn save_title_without_focus() {
-    save_shortcut_with_title_focus(false, false);
+    save_shortcut_with_title_focus(false, false, false);
+}
+
+#[test]
+fn releasing_ctrl_in_the_same_frame_still_saves_the_edited_title() {
+    save_shortcut_with_title_focus(true, false, true);
+    save_shortcut_with_title_focus(false, false, true);
 }
 
 #[test]
 fn plain_save_binding_does_not_save_while_typing() {
-    save_shortcut_with_title_focus(true, true);
+    save_shortcut_with_title_focus(true, true, false);
 }
 
 #[test]

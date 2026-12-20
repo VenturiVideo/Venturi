@@ -45,13 +45,17 @@ impl VenturiApp {
                 return;
             }
             // Keep plain keys available for typing, including remapped save shortcuts.
-            if !typing || i.modifiers.command {
-                if keymap.pressed(Action::SaveProject, i) {
-                    self.save_requested = true;
-                }
-                if keymap.pressed(Action::SaveProjectAs, i) {
-                    self.save_project_as();
-                }
+            let save_pressed = |action| {
+                keymap
+                    .shortcuts(action)
+                    .iter()
+                    .any(|s| (!typing || s.ctrl) && s.pressed(i))
+            };
+            if save_pressed(Action::SaveProject) {
+                self.save_requested = true;
+            }
+            if save_pressed(Action::SaveProjectAs) {
+                self.save_project_as();
             }
             if typing {
                 return;
