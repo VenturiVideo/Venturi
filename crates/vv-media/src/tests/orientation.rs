@@ -209,30 +209,6 @@ fn malformed_and_nonorthogonal_matrices_are_not_quarter_turns() {
 }
 
 #[test]
-fn rotation_preserves_odd_nv12_chroma_and_alpha() {
-    let frame = FrameYuv420 {
-        width: 3,
-        height: 2,
-        y: vec![1, 2, 3, 4, 5, 6],
-        chroma: Chroma::Interleaved(vec![10, 11, 20, 21]),
-        chroma_width: 2,
-        chroma_height: 1,
-        matrix: ColorMatrix::Bt709,
-        full_range: true,
-        alpha: Some(vec![1, 2, 3, 4, 5, 6]),
-    };
-    let rotated = Orientation([0, 1, -1, 0]).apply(frame);
-    assert_eq!((rotated.width, rotated.height), (2, 3));
-    assert_eq!(rotated.y, vec![4, 1, 5, 2, 6, 3]);
-    assert_eq!(rotated.alpha, Some(vec![4, 1, 5, 2, 6, 3]));
-    assert_eq!((rotated.chroma_width, rotated.chroma_height), (1, 2));
-    assert_eq!(rotated.chroma_at(0, 0), (10, 11));
-    assert_eq!(rotated.chroma_at(0, 1), (20, 21));
-    assert_eq!(rotated.matrix, ColorMatrix::Bt709);
-    assert!(rotated.full_range);
-}
-
-#[test]
 fn every_orientation_moves_each_sample_to_its_place_across_tiles() {
     for axes in [
         [1, 0, 0, 1],
@@ -244,11 +220,22 @@ fn every_orientation_moves_each_sample_to_its_place_across_tiles() {
         [0, -1, 1, 0],
         [0, -1, -1, 0],
     ] {
-        for (width, height) in [(1, 1), (33, 5), (32, 64), (71, 45)] {
-            let source: Vec<u8> = (0..width * height)
-                .flat_map(|i| (i as u16).to_le_bytes())
+        for (width, height, padding) in [
+            (1u32, 1u32, 0usize),
+            (33, 5, 0),
+            (32, 64, 7),
+            (71, 45, 0),
+            (1030, 1021, 7),
+        ] {
+            let stride = width as usize * 2 + padding;
+            let source: Vec<u8> = (0..height as usize)
+                .flat_map(|y| {
+                    let samples = (0..width as usize)
+                        .flat_map(move |x| ((y * width as usize + x) as u16).to_le_bytes());
+                    samples.chain(std::iter::repeat_n(0xa5, padding))
+                })
                 .collect();
-            let oriented = Orientation(axes).plane::<2>(&source, width, height);
+            let oriented = Orientation(axes).plane::<2>(&source, stride, width, height);
             let out_width = Orientation(axes).dimensions(width, height).0;
             let [a, b, c, d] = axes.map(i32::from);
             let start = |x: i32, y: i32| {
@@ -259,7 +246,7 @@ fn every_orientation_moves_each_sample_to_its_place_across_tiles() {
                 for x in 0..width as i32 {
                     let to_x = start(a, c) + a * x + c * y;
                     let to_y = start(b, d) + b * x + d * y;
-                    let from = (y as u32 * width + x as u32) as usize * 2;
+                    let from = y as usize * stride + x as usize * 2;
                     let to = (to_y as u32 * out_width + to_x as u32) as usize * 2;
                     assert_eq!(
                         oriented[to..to + 2],

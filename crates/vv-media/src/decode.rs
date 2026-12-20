@@ -875,8 +875,15 @@ impl Decoder {
                 || without_deprecated_range(format) != format);
         decoded.set_format(without_deprecated_range(format));
         let max_size = self.max_size.map(|(w, h)| orientation.dimensions(w, h));
-        let frame = yuv420_from_decoded(&mut self.scaler, decoded, matrix, full_range, max_size)?;
-        Ok(Arc::new(orientation.apply(frame)))
+        let frame = yuv420_from_decoded(
+            &mut self.scaler,
+            decoded,
+            matrix,
+            full_range,
+            max_size,
+            orientation,
+        )?;
+        Ok(Arc::new(frame))
     }
 }
 
@@ -971,12 +978,14 @@ fn scaler_for<'a>(
     Ok(scaler.as_mut().unwrap())
 }
 
+/// `decoded` scaled down to `max_size`, then turned by `orientation`.
 fn yuv420_from_decoded(
     scaler: &mut Option<Scaler>,
     decoded: &ffmpeg::frame::Video,
     matrix: ColorMatrix,
     full_range: bool,
     max_size: Option<(u32, u32)>,
+    orientation: crate::orientation::Orientation,
 ) -> Result<FrameYuv420, crate::MediaError> {
     let size = fitted_size((decoded.width(), decoded.height()), max_size);
     // Already in the target format and size (most camera and screen
@@ -998,10 +1007,17 @@ fn yuv420_from_decoded(
     // Rows may carry padding (decoder or sws): each plane is recompacted.
     let pack_plane = |index: usize| -> Vec<u8> {
         let samples = if interleaved && index == 1 { 2 } else { 1 };
-        let w = scaled.plane_width(index) as usize * samples;
-        let h = scaled.plane_height(index) as usize;
+        let (width, height) = (scaled.plane_width(index), scaled.plane_height(index));
         let stride = scaled.stride(index);
         let plane = scaled.data(index);
+        if orientation != Default::default() {
+            return if samples == 2 {
+                orientation.plane::<2>(plane, stride, width, height)
+            } else {
+                orientation.plane::<1>(plane, stride, width, height)
+            };
+        }
+        let (w, h) = (width as usize * samples, height as usize);
         if stride == w {
             return plane[..w * h].to_vec();
         }
@@ -1013,8 +1029,9 @@ fn yuv420_from_decoded(
         out
     };
 
-    let width = scaled.width();
-    let height = scaled.height();
+    let (width, height) = orientation.dimensions(scaled.width(), scaled.height());
+    let (chroma_width, chroma_height) =
+        orientation.dimensions(scaled.plane_width(1), scaled.plane_height(1));
     let y = pack_plane(0);
     let chroma = if interleaved {
         Chroma::Interleaved(pack_plane(1))
@@ -1031,8 +1048,8 @@ fn yuv420_from_decoded(
         height,
         y,
         chroma,
-        chroma_width: scaled.plane_width(1),
-        chroma_height: scaled.plane_height(1),
+        chroma_width,
+        chroma_height,
         matrix,
         full_range,
         alpha,

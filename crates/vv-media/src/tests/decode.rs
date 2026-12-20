@@ -994,3 +994,37 @@ fn rgb_at_clamps_points_past_the_edges() {
     let frame = uniform_frame(173, 42, 26, false);
     assert_eq!(frame.rgb_at(100, 100), frame.rgb_at(3, 1));
 }
+
+#[test]
+fn rotation_preserves_odd_nv12_chroma_and_alpha() {
+    let quarter_turn: Vec<u8> = [0, 65536, 0, -65536, 0, 0, 0, 0, 1 << 30]
+        .into_iter()
+        .flat_map(i32::to_ne_bytes)
+        .collect();
+    let orientation = crate::orientation::Orientation::from_bytes(&quarter_turn).unwrap();
+    let luma: &[&[u8]] = &[&[1, 2, 3], &[4, 5, 6]];
+    let turn = |format, planes: &[&[&[u8]]]| {
+        let mut decoded = ffmpeg::frame::Video::new(format, 3, 2);
+        for (index, rows) in planes.iter().enumerate() {
+            let stride = decoded.stride(index);
+            for (y, row) in rows.iter().enumerate() {
+                decoded.data_mut(index)[y * stride..][..row.len()].copy_from_slice(row);
+            }
+        }
+        let matrix = ColorMatrix::Bt709;
+        let turned =
+            yuv420_from_decoded(&mut None, &decoded, matrix, true, None, orientation).unwrap();
+        assert_eq!((turned.width, turned.height), (2, 3));
+        assert_eq!(turned.y, [4, 1, 5, 2, 6, 3]);
+        assert_eq!((turned.chroma_width, turned.chroma_height), (1, 2));
+        assert_eq!(turned.chroma_at(0, 0), (10, 11));
+        assert_eq!(turned.chroma_at(0, 1), (20, 21));
+        assert_eq!(turned.matrix, matrix);
+        assert!(turned.full_range);
+        turned
+    };
+    let nv12 = turn(Pixel::NV12, &[luma, &[&[10, 11, 20, 21]]]);
+    assert!(matches!(nv12.chroma, Chroma::Interleaved(_)));
+    let with_alpha = turn(Pixel::YUVA420P, &[luma, &[&[10, 20]], &[&[11, 21]], luma]);
+    assert_eq!(with_alpha.alpha.unwrap(), [4, 1, 5, 2, 6, 3]);
+}

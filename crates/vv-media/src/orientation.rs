@@ -1,5 +1,3 @@
-use crate::{Chroma, FrameYuv420};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Orientation([i8; 4]);
 
@@ -73,18 +71,46 @@ impl Orientation {
         }
     }
 
-    /// `N`: bytes per sample, 2 for interleaved chroma.
-    fn plane<const N: usize>(self, source: &[u8], width: u32, height: u32) -> Vec<u8> {
+    /// The plane turned, its rows `stride` bytes apart. `N`: bytes per sample, 2
+    /// for interleaved chroma.
+    pub(crate) fn plane<const N: usize>(
+        self,
+        source: &[u8],
+        stride: usize,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
         let (width, height) = (width as usize, height as usize);
-        let (source, _) = source.as_chunks::<N>();
-        let mut result = vec![[0; N]; source.len()];
+        let mut result = vec![[0; N]; width * height];
         let [a, b, c, d] = self.0;
         if a == 0 {
-            transpose(source, &mut result, width, height, b < 0, c < 0);
+            let threads = if width * height < MIN_THREADED_SAMPLES {
+                1
+            } else {
+                THREADS
+            };
+            let band_rows = width.div_ceil(threads).next_multiple_of(TILE);
+            let mut bands = result.chunks_mut(band_rows * height).enumerate();
+            let turn = |(i, band): (usize, &mut [[u8; N]])| {
+                let row = |x| {
+                    let y = if c < 0 { height - 1 - x } else { x };
+                    row(source, stride, width, y)
+                };
+                transpose(row, band, i * band_rows, width, height, b < 0)
+            };
+            let first = bands.next();
+            std::thread::scope(|scope| {
+                for band in bands {
+                    scope.spawn(move || turn(band));
+                }
+                if let Some(band) = first {
+                    turn(band);
+                }
+            });
         } else {
-            for (y, out) in result.chunks_exact_mut(width).enumerate() {
+            for (y, out) in result.chunks_mut(width).enumerate() {
                 let y = if d < 0 { height - 1 - y } else { y };
-                let row = &source[y * width..][..width];
+                let row = row::<N>(source, stride, width, y);
                 if a < 0 {
                     for (to, from) in out.iter_mut().zip(row.iter().rev()) {
                         *to = *from;
@@ -96,47 +122,41 @@ impl Orientation {
         }
         result.into_flattened()
     }
-
-    pub(crate) fn apply(self, mut frame: FrameYuv420) -> FrameYuv420 {
-        if self == Self::default() {
-            return frame;
-        }
-        let (w, h) = (frame.width, frame.height);
-        let (cw, ch) = (frame.chroma_width, frame.chroma_height);
-        frame.y = self.plane::<1>(&frame.y, w, h);
-        frame.chroma = match frame.chroma {
-            Chroma::Planar { u, v } => Chroma::Planar {
-                u: self.plane::<1>(&u, cw, ch),
-                v: self.plane::<1>(&v, cw, ch),
-            },
-            Chroma::Interleaved(uv) => Chroma::Interleaved(self.plane::<2>(&uv, cw, ch)),
-        };
-        frame.alpha = frame.alpha.map(|alpha| self.plane::<1>(&alpha, w, h));
-        (frame.width, frame.height) = self.dimensions(w, h);
-        (frame.chroma_width, frame.chroma_height) = self.dimensions(cw, ch);
-        frame
-    }
 }
 
 const TILE: usize = 16;
 type Tile<const N: usize> = [[[u8; N]; TILE]; TILE];
 
-fn transpose<const N: usize>(
-    source: &[[u8; N]],
+/// The threads a large plane is turned on: more of them gain little, and the
+/// software decoder wants the cores too.
+const THREADS: usize = 4;
+/// Samples from which starting threads pays off.
+const MIN_THREADED_SAMPLES: usize = 1 << 20;
+
+/// Row `y` of a plane, without the padding: `stride` is in bytes.
+fn row<const N: usize>(source: &[u8], stride: usize, width: usize, y: usize) -> &[[u8; N]] {
+    let (row, _) = source[y * stride..][..width * N].as_chunks::<N>();
+    row
+}
+
+/// Writes the output rows from `first_row` on that fit in `result`; `row(x)` is
+/// the source row that becomes column `x`.
+fn transpose<'a, const N: usize>(
+    row: impl Fn(usize) -> &'a [[u8; N]],
     result: &mut [[u8; N]],
+    first_row: usize,
     width: usize,
     height: usize,
     from_right: bool,
-    from_bottom: bool,
 ) {
     let column = |y: usize| if from_right { width - 1 - y } else { y };
-    let row = |x: usize| if from_bottom { height - 1 - x } else { x };
-    for tile_y in (0..width).step_by(TILE) {
+    let end_row = first_row + result.len() / height;
+    for tile_y in (first_row..end_row).step_by(TILE) {
         for tile_x in (0..height).step_by(TILE) {
-            if tile_y + TILE > width || tile_x + TILE > height {
-                for y in tile_y..(tile_y + TILE).min(width) {
+            if tile_y + TILE > end_row || tile_x + TILE > height {
+                for y in tile_y..(tile_y + TILE).min(end_row) {
                     for x in tile_x..(tile_x + TILE).min(height) {
-                        result[y * height + x] = source[row(x) * width + column(y)];
+                        result[(y - first_row) * height + x] = row(x)[column(y)];
                     }
                 }
                 continue;
@@ -144,12 +164,13 @@ fn transpose<const N: usize>(
             let left = column(tile_y).min(column(tile_y + TILE - 1));
             let mut tile: Tile<N> = [[[0; N]; TILE]; TILE];
             for (i, samples) in tile.iter_mut().enumerate() {
-                samples.copy_from_slice(&source[row(tile_x + i) * width + left..][..TILE]);
+                samples.copy_from_slice(&row(tile_x + i)[left..][..TILE]);
             }
             let tile = transpose_tile(tile);
             for i in 0..TILE {
                 let samples = &tile[column(tile_y + i) - left];
-                result[(tile_y + i) * height + tile_x..][..TILE].copy_from_slice(samples);
+                result[(tile_y + i - first_row) * height + tile_x..][..TILE]
+                    .copy_from_slice(samples);
             }
         }
     }
