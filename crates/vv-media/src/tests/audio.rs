@@ -655,3 +655,110 @@ fn reached_comes_after_every_sample_before_it() {
         }
     }
 }
+
+#[test]
+fn a_seek_ignores_single_sample_jitter_in_mp4_packet_timestamps() {
+    let file = test_file(
+        "jitter.mp4",
+        CHIRP,
+        &[
+            "-c:a",
+            "aac",
+            "-bsf:a",
+            r"setts=pts=PTS+mod(N\,2):dts=DTS+mod(N\,2)",
+        ],
+        false,
+    );
+    assert_seeks_match_full_decode(&file.path, 1e-4, &[480_123, 700_123, 220_123, 401_123]);
+}
+
+#[test]
+fn a_seek_matches_the_counted_frames_between_mp4_drift_corrections() {
+    for scale in ["1.001", "0.999"] {
+        let filter = format!("setts=pts=PTS*{scale}:dts=DTS*{scale}");
+        let file = test_file(
+            "drift.mp4",
+            CHIRP,
+            &["-c:a", "aac", "-bsf:a", &filter],
+            false,
+        );
+        assert_seeks_match_full_decode(&file.path, 1e-4, &[336_123, 624_123, 221_123, 864_123]);
+    }
+}
+
+#[test]
+fn short_blocks_in_lossless_tracks_are_not_timestamp_drift() {
+    for codec in ["alac", "flac"] {
+        let dir = crate::test_support::TempDir::new("vv-short-block");
+        let chunk = dir.join("part.mp4");
+        let list = dir.join("list.txt");
+        let output = dir.join("joined.mp4");
+        // End a single sample short of a full block, then continue with full ones.
+        crate::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=997:sample_rate=48000:duration=6,atrim=end_sample=286719",
+                "-ac",
+                "2",
+                "-c:a",
+                codec,
+                "-frame_size",
+                "4096",
+                "-strict",
+                "-2",
+            ],
+            &chunk,
+        );
+        std::fs::write(&list, "file part.mp4\nfile part.mp4\n").unwrap();
+        crate::test_support::ffmpeg(
+            &[
+                "-f",
+                "concat",
+                "-i",
+                list.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-strict",
+                "-2",
+            ],
+            &output,
+        );
+        assert_seeks_match_full_decode(&output, 0.0, &[384_123]);
+    }
+}
+
+#[test]
+fn a_seek_in_drifting_aac_has_no_sample_lag_after_resampling() {
+    let file = test_file(
+        "drift-96k.mp4",
+        "aevalsrc=0.5*sin(2*PI*(100+300*t)*t):duration=16:sample_rate=96000",
+        &["-c:a", "aac", "-bsf:a", "setts=pts=PTS*1.001:dts=DTS*1.001"],
+        false,
+    );
+    let full = placed_full_decode(&file.path);
+    for start in [576_123, 336_123] {
+        let seek = seeked(&file.path, start, 24_000);
+        // AAC noise synthesis can change amplitudes without shifting a frame.
+        let error = |lag: i64| {
+            let mut sum = 0.0;
+            let mut count = 0;
+            for frame in (0..24_000).step_by(7) {
+                let at = (start as i64 + frame as i64 + lag) as usize;
+                let diff = seek[frame * 2] - full[at * 2];
+                if diff.is_finite() {
+                    sum += f64::from(diff).powi(2);
+                    count += 1;
+                }
+            }
+            assert!(count > 3000);
+            sum / f64::from(count)
+        };
+        let best = (-240..=240)
+            .map(|lag| (lag, error(lag)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert_eq!(best.0, 0, "seek to sample {start}");
+    }
+}
