@@ -25,6 +25,8 @@ pub(crate) const HEADER_HEIGHT: f32 = 22.0;
 const FOLDER_INDENT: f32 = 14.0;
 
 const USAGE_BAR_HEIGHT: f32 = 3.0;
+/// As thick as the active Properties tab's underline.
+const DETAILS_USAGE_BAR_HEIGHT: f32 = 2.0;
 
 const DETAILS_THUMB: egui::Vec2 = egui::vec2(64.0, 36.0);
 /// Grid tiles grow from this width to fill the row.
@@ -930,7 +932,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                                 .truncate(),
                         );
                         if entry.usage.is_some() {
-                            ui.add_space(USAGE_BAR_HEIGHT);
+                            ui.add_space(DETAILS_USAGE_BAR_HEIGHT);
                         }
                     });
                     column_cells(ui, entry, cells, name_right);
@@ -944,7 +946,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                             details.left()..=ui.min_rect().right(),
                             details.y_range(),
                         ),
-                        USAGE_BAR_HEIGHT,
+                        DETAILS_USAGE_BAR_HEIGHT,
                     );
                 });
             })
@@ -978,7 +980,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
                 ui,
                 entry,
                 rect.shrink2(egui::vec2(4.0, 0.0)),
-                USAGE_BAR_HEIGHT / 2.0,
+                USAGE_BAR_HEIGHT / 4.0,
             );
             rect
         }),
