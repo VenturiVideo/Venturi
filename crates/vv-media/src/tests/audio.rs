@@ -762,3 +762,18 @@ fn a_seek_in_drifting_aac_has_no_sample_lag_after_resampling() {
         assert_eq!(best.0, 0, "seek to sample {start}");
     }
 }
+
+#[test]
+fn a_seek_ignores_a_timestamp_excursion_during_aac_startup() {
+    // Packet zero is encoder priming. Decoded frame three jumps by 300
+    // samples, but only 100 samples of drift remain by frame eight.
+    let shift = r"300*eq(N\,3)+100*gt(N\,3)";
+    let filter = format!("setts=pts=PTS+{shift}:dts=DTS+{shift}");
+    let file = test_file(
+        "startup.mp4",
+        CHIRP,
+        &["-c:a", "aac", "-bsf:a", &filter],
+        false,
+    );
+    assert_seeks_match_full_decode(&file.path, 1e-4, &[336_123, 624_123]);
+}

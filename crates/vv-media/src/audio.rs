@@ -44,7 +44,7 @@ const SEEK_PREROLL_SECS: f64 = 0.5;
 const MAX_ORIGIN_PACKETS: usize = 2000;
 
 /// Frames decoded from the start of each stream before a seek.
-const ORIGIN_FRAMES: usize = 8;
+pub(crate) const ORIGIN_FRAMES: usize = 8;
 
 /// How far the packets of different streams can be out of timestamp order.
 /// The mov and avi demuxers reorder by timestamp within 1 s; Matroska and

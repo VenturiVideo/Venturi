@@ -11,6 +11,7 @@ const MAX_BREAKS: usize = 2048;
 pub(crate) struct Grid {
     last: Option<i64>,
     next: i128,
+    startup: Vec<i64>,
     breaks: Vec<i64>,
     tolerance: f64,
 }
@@ -64,6 +65,9 @@ impl Grid {
         if !(anchor..=self.last?).contains(&ts) {
             return None;
         }
+        if let Ok(index) = self.startup.binary_search(&ts) {
+            return Some(index as f64 * frame as f64);
+        }
         let i = self.breaks.partition_point(|&t| t <= ts);
         let base = *self.breaks[..i].last()?;
         let distance = i128::from(ts) - i128::from(base);
@@ -80,13 +84,19 @@ impl Grid {
         if self.last.map_or(ts != anchor, |last| ts <= last) {
             return false;
         }
+        // The anchor is decoded frame two. Counting continues until the
+        // frame that completes StreamDecoder's initial timestamp sample.
+        let counting = self.startup.len() < crate::audio::ORIGIN_FRAMES - 2;
+        if counting {
+            self.startup.push(ts);
+        }
         let offset = i128::from(ts) - i128::from(anchor);
         // Match StreamDecoder::input_at and place, including the floating
         // point operation order at exactly the discontinuity threshold.
         let rate = f64::from(rate);
         let input = position as f64 + offset as f64 * (1.0 / rate) * rate;
         let counted = position as f64 + self.next as f64;
-        if self.breaks.is_empty() || (input - counted).abs() > self.tolerance {
+        if self.breaks.is_empty() || (!counting && (input - counted).abs() > self.tolerance) {
             let breaks = &mut self.breaks;
             if breaks.len() == MAX_BREAKS {
                 breaks.drain(..MAX_BREAKS / 2);
