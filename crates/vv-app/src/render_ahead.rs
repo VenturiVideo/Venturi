@@ -1015,14 +1015,23 @@ fn push_borrowed_segment(
         return;
     };
     let last = (item.meta.duration_frames - 1).max(0);
-    let a = clip.picture_frame_at(from_timeline).clamp(0, last);
-    let b = clip.picture_frame_at(to_timeline).clamp(0, last);
+    let raw_a = clip.picture_frame_at(from_timeline);
+    let raw_b = clip.picture_frame_at(to_timeline);
+    let a = raw_a.clamp(0, last);
+    let b = raw_b.clamp(0, last);
+    // Held on the edge picture, it is like a freeze frame: catch-up would skip
+    // past it.
+    let rate = if a != raw_a || b != raw_b {
+        vv_core::Rational::new(0, 1)
+    } else {
+        picture_rate(clip)
+    };
     let segment = WantedRange {
         media_id: *media_id,
         source_start: a.min(b),
         source_end: a.max(b),
         timeline_start: from_timeline,
-        rate: picture_rate(clip),
+        rate,
         rounding: 0,
     };
     match item.compound {

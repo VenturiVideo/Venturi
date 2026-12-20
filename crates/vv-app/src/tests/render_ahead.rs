@@ -5202,6 +5202,43 @@ fn a_frozen_picture_is_never_late() {
     assert!(caches.contains(media, 60));
 }
 
+/// A crossing past the end of the left media and before the start of the right
+/// one: both hold their edge picture, however late the decoder is.
+#[test]
+fn the_picture_held_by_a_crossing_is_never_late() {
+    let (mut project, timeline_id, left, _dir) = project_with_gop_25("late-crossing.mp4");
+    let right = project.media_pool.insert(project.media_pool[left].clone());
+    let track = &mut project.timelines[timeline_id].tracks[0];
+    track.clips.push(media_clip(2, right, 200, 100));
+    track.crossings = vec![vv_core::CrossTransition {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        transition: vv_core::Transition {
+            kind: vv_core::TransitionKind::Push,
+            duration: 40,
+            direction: vv_core::PushDirection::Right,
+            ease: vv_core::Ease::None,
+            curve: 0.0,
+        },
+    }];
+    for (playhead, media, held) in [(205, left, 199), (185, right, 0)] {
+        let caches = SharedFrameCache::new();
+        let pacing = RefCell::new(Pacing::default());
+        fill_paced(
+            &project,
+            timeline_id,
+            &caches,
+            &mut HashMap::new(),
+            playhead,
+            &playing_target(playhead, 1.0),
+            &pacing,
+        );
+        // The pass behind the playhead may decode it anyway, if it gets to run.
+        let late = pacing.borrow().late_until.contains_key(&media);
+        assert!(!late && caches.contains(media, held), "playhead {playhead}");
+    }
+}
+
 #[test]
 fn pausing_halfway_through_a_skip_decodes_the_frame_shown() {
     let (project, timeline_id, media, _dir) = project_with_gop_25("late-halfway.mp4");
