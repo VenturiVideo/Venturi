@@ -69,7 +69,11 @@ fn alac_hides_bitrate_without_losing_the_aac_setting() {
     dialog.settings.audio.as_mut().unwrap().bitrate_kbps = 192;
     for codec in [AudioCodec::Aac, AudioCodec::Alac, AudioCodec::Aac] {
         dialog.settings.audio.as_mut().unwrap().codec = codec;
-        let mut render = || ctx.run_ui(Default::default(), |ui| dialog.audio_section(ui, &info));
+        let mut render = || {
+            let mut output = ctx.run_ui(Default::default(), |ui| dialog.audio_section(ui, &info));
+            output.textures_delta.clear();
+            output
+        };
         let _ = render();
         let output = render();
         label_center(&output, &audio_codec_label(codec));
