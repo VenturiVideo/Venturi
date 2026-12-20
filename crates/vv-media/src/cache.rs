@@ -32,6 +32,9 @@ pub struct WantedRange {
     /// The clip's `Clip::rate`: timeline frames per source frame. Zero for a
     /// freeze frame.
     pub rate: vv_core::Rational,
+    /// Timeline frames by which `rate` may run ahead of the picture shown: each
+    /// compound clip around rounds on its own. 0 outside one.
+    pub rounding: FrameIdx,
 }
 
 impl WantedRange {
@@ -47,16 +50,28 @@ impl WantedRange {
     /// of `outer`, the compound clip's own range: positions in two
     /// different timelines cannot be compared with each other.
     pub fn seen_through(self, outer: &WantedRange) -> Self {
-        let frozen = self.rate.num == 0 || outer.rate.num == 0;
-        Self {
-            timeline_start: outer.timeline_position_of(self.timeline_start),
-            rate: if frozen {
-                vv_core::Rational::new(0, 1)
+        let (rate, rounding) = if self.rate.num == 0 || outer.rate.num == 0 {
+            (vv_core::Rational::new(0, 1), 0)
+        } else {
+            let (num, den) = (outer.rate.num as FrameIdx, outer.rate.den as FrameIdx);
+            // Both timelines count the same frames: nothing to add.
+            let rounding = if outer.rate.is_one() {
+                self.rounding
             } else {
+                // One more: `timeline_start` is rounded too.
+                ((self.rounding + 1) * num + den - 1) / den + 1
+            };
+            (
                 outer
                     .rate
-                    .divided_by(vv_core::Rational::new(self.rate.den, self.rate.num))
-            },
+                    .divided_by(vv_core::Rational::new(self.rate.den, self.rate.num)),
+                rounding,
+            )
+        };
+        Self {
+            timeline_start: outer.timeline_position_of(self.timeline_start),
+            rate,
+            rounding,
             ..self
         }
     }

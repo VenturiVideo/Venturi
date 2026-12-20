@@ -894,6 +894,7 @@ fn clipped_media_segments(
             source_end,
             timeline_start: segment_start,
             rate: picture_rate(clip),
+            rounding: 0,
         };
         push_or_recurse(project, track_index, segment, depth, &mut real);
     }
@@ -1022,6 +1023,7 @@ fn push_borrowed_segment(
         source_end: a.max(b),
         timeline_start: from_timeline,
         rate: picture_rate(clip),
+        rounding: 0,
     };
     match item.compound {
         Some(nested_id) => {
@@ -1291,14 +1293,18 @@ fn source_stride(timeline_stride: FrameIdx, rate: vv_core::Rational) -> FrameIdx
 }
 
 /// The source frame of `range` shown at `timeline_frame`, as if it went on past
-/// its ends, or one slightly before: `range` does not know where in its first
-/// picture it starts. `None` for a freeze frame.
+/// its ends, or an earlier one: `range` does not know where in its first picture it
+/// starts, nor how much the compound clips around it round on their own. `None`
+/// for a freeze frame.
 fn source_frame_at(range: &WantedRange, timeline_frame: FrameIdx) -> Option<FrameIdx> {
     let (num, den) = (range.rate.num as FrameIdx, range.rate.den as FrameIdx);
     if num <= 0 || den <= 0 {
         return None;
     }
-    Some(range.source_start + ((timeline_frame - range.timeline_start) * den).div_euclid(num))
+    Some(
+        range.source_start
+            + ((timeline_frame - range.rounding - range.timeline_start) * den).div_euclid(num),
+    )
 }
 
 /// In playback at 1x, a decoder heading to frames the playhead has already

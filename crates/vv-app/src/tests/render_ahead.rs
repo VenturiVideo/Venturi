@@ -604,6 +604,7 @@ fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
             source_end: 44,
             timeline_start: 100,
             rate: Rational::new(1, 1),
+            rounding: 0,
         },
         WantedRange {
             media_id: media_b,
@@ -611,6 +612,7 @@ fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
             source_end: 44,
             timeline_start: 100,
             rate: Rational::new(1, 1),
+            rounding: 0,
         },
     ];
 
@@ -647,6 +649,7 @@ fn chunk_behind_segments_near_to_far_splits_from_the_near_edge_without_gaps() {
         source_end: 132, // 33 frames: 2 chunks of 15 + 1 of 3
         timeline_start: 500,
         rate: Rational::one(),
+        rounding: 0,
     };
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
@@ -677,6 +680,7 @@ fn chunk_behind_segments_near_to_far_keeps_a_short_segment_whole() {
         source_end: 44,
         timeline_start: 40,
         rate: Rational::one(),
+        rounding: 0,
     };
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
@@ -713,6 +717,7 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
             source_end: 132,
             timeline_start: 118,
             rate: Rational::one(),
+            rounding: 0,
         },
         // media_b: only partially covered, stays.
         WantedRange {
@@ -721,6 +726,7 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
             source_end: 110,
             timeline_start: 95,
             rate: Rational::one(),
+            rounding: 0,
         },
         // media_a: outside the cached interval, stays.
         WantedRange {
@@ -729,6 +735,7 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
             source_end: 64,
             timeline_start: 50,
             rate: Rational::one(),
+            rounding: 0,
         },
     ];
 
@@ -1367,6 +1374,7 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
             source_end: gap_at - 1,
             timeline_start: 0,
             rate: vv_core::Rational::one(),
+            rounding: 0,
         },
         WantedRange {
             media_id: media_a,
@@ -1374,6 +1382,7 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
             source_end: advanced_next_frame - 1,
             timeline_start: gap_at + 1,
             rate: vv_core::Rational::one(),
+            rounding: 0,
         },
     ];
     caches.reconcile(0, &window, usize::MAX);
@@ -3160,6 +3169,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         source_end: 50,
         timeline_start: 5,
         rate: Rational::one(),
+        rounding: 0,
     };
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
@@ -3241,6 +3251,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         source_end: 90,
         timeline_start: 80,
         rate: Rational::one(),
+        rounding: 0,
     };
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
@@ -3339,6 +3350,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         source_end: 34,
         timeline_start: 24,
         rate: Rational::one(),
+        rounding: 0,
     };
     // Enough for the wanted stretch (11 frames) with plenty of margin, but
     // less than the estimated transit (24 frames): with budget=frame_bytes*20
@@ -3534,6 +3546,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         source_end,
         timeline_start: source_start,
         rate: Rational::one(),
+        rounding: 0,
     };
     let segment = range(80, 90);
     let window = [range(60, 79), segment];
@@ -3595,6 +3608,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         source_end: 60,
         timeline_start: 10,
         rate: Rational::one(),
+        rounding: 0,
     };
     let target = LiveTarget::still(12);
     target.jumps.fetch_add(1, Ordering::Relaxed);
@@ -5112,6 +5126,38 @@ fn source_frame_at_never_goes_past_the_picture_shown() {
                         assert!(
                             (shown - 2..=shown).contains(&found),
                             "rate {num}/{den}, frame {frame}: {found}, shown {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_frame_at_never_goes_past_the_picture_of_a_nested_clip() {
+    let rates = [(1, 1), (2, 1), (1, 2), (5, 4), (2, 5), (4, 1), (1, 4)];
+    for outer_rate in rates {
+        for inner_rate in rates {
+            for from in 20..24 {
+                let (mut project, mut root, media, compound) = project_with_compound_clip();
+                let mut inner = media_clip(100, media, 0, 400);
+                inner.set_speed(Rational::new(inner_rate.1, inner_rate.0), Rational::one());
+                let mut outer = media_clip(1, compound, 0, 200);
+                outer.set_speed(Rational::new(outer_rate.1, outer_rate.0), Rational::one());
+                let nested = project.media_pool[compound].compound.unwrap();
+                project.timelines.get_mut(nested).unwrap().tracks[0].clips = vec![inner.clone()];
+                root.tracks[0].clips = vec![outer.clone()];
+                let shown_at = |frame| inner.picture_frame_at(outer.picture_frame_at(frame));
+                let segments = collect_media_segments(&project, &root, from, from + 60);
+                for chunk in chunk_forward_segments_near_to_far(&segments) {
+                    for frame in from..from + 60 {
+                        let shown = shown_at(frame);
+                        let earliest = shown_at(frame - 2 * chunk.rounding - 1) - 1;
+                        let found = source_frame_at(&chunk, frame).unwrap();
+                        assert!(
+                            (earliest..=shown).contains(&found),
+                            "outer {outer_rate:?}, inner {inner_rate:?}, frame {frame}: {found}, shown {shown}"
                         );
                     }
                 }
