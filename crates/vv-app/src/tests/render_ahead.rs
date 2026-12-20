@@ -5269,6 +5269,53 @@ fn pausing_halfway_through_a_skip_decodes_the_frame_shown() {
 }
 
 #[test]
+fn a_seek_landing_on_the_playhead_keeps_its_frame() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-landing.mp4");
+    let caches = SharedFrameCache::new();
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut HashMap::new(),
+        50,
+        &playing_target(50, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.covers(media, 50, 124));
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn a_frozen_picture_survives_a_skip_left_halfway() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("freeze-after-skip.mp4");
+    let caches = SharedFrameCache::new();
+    let path = project.media_pool[media].path.clone();
+    let mut decoder = Decoder::open(&path).unwrap();
+    decoder.seek_to_time(2.0).unwrap();
+    decoder.skip_before(90);
+    let skipped = decoder.skip_some(16).unwrap().unwrap();
+    let mut od = OpenDecoder::fresh(decoder, path, false);
+    od.next_frame = skipped + 1;
+    let frozen_at = od.next_frame;
+    let mut open = HashMap::from([(media, od)]);
+
+    let mut clip = media_clip(1, media, 90, 100);
+    clip.freeze = Some(frozen_at);
+    project.timelines[timeline_id].tracks[0].clips = vec![clip];
+
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        90,
+        &playing_target(90, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.contains(media, frozen_at), "frozen at {frozen_at}");
+}
+
+#[test]
 fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
     let (media, _) = two_media_ids();
     let mut pacing = Pacing::default();

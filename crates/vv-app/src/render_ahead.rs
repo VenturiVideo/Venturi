@@ -579,6 +579,13 @@ impl OpenDecoder {
         }
     }
 
+    /// What the decoder has skipped, or is about to, needs a seek back.
+    fn count_skipped_as_passed(&mut self) {
+        if let Some(first) = self.decoder.first_available() {
+            self.next_frame = self.next_frame.max(first);
+        }
+    }
+
     /// The GOP as far as decoding or seeks have shown it, `None` before any.
     fn known_gop(&self) -> Option<FrameIdx> {
         match (self.gop(), self.min_gop) {
@@ -1617,11 +1624,8 @@ fn walk_and_fill_paced(
     let catch_up_lead = (speed > 0.0 && speed <= 1.0)
         .then(|| ((CATCH_UP_LEAD_SECS * fps).ceil() as FrameIdx).max(MIN_MARGIN_FRAMES));
     for media_id in pacing.borrow_mut().forget_late(from_frame, catch_up_lead) {
-        // What the decoder has skipped or is about to needs a seek back.
-        if let Some(od) = open.get_mut(&media_id)
-            && let Some(first) = od.decoder.first_available()
-        {
-            od.next_frame = od.next_frame.max(first);
+        if let Some(od) = open.get_mut(&media_id) {
+            od.count_skipped_as_passed();
         }
     }
     let keyframe_media = keyframes_only_media(
@@ -2372,6 +2376,12 @@ fn fill_segments(
         // Proxy only if enabled and already generated; otherwise the source, until the
         // proxy shows up on disk.
         let (path, is_proxy) = decode_path(item, ctx.proxy);
+        // A frozen picture is never late: a skip left halfway would drop it.
+        if segment.rate.num == 0
+            && let Some(od) = open.get_mut(&segment.media_id)
+        {
+            od.count_skipped_as_passed();
+        }
         match position_decoder_with(
             ctx.caches,
             open,
@@ -2403,7 +2413,10 @@ fn fill_segments(
                     if ctx.keyframe_first && !is_proxy {
                         show_landing_first(ctx, od, segment.media_id, first_wanted - landing);
                     }
-                    od.decoder.skip_before(first_wanted);
+                    // Even a skip of nothing looks late to `catch_up`.
+                    if first_wanted > landing {
+                        od.decoder.skip_before(first_wanted);
+                    }
                 }
             }
         }
