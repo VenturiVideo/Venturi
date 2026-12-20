@@ -533,3 +533,22 @@ fn a_freeze_frame_stays_one_through_a_compound_clip() {
     assert_eq!(range(2).seen_through(&range(2)).rounding, 3);
     assert_eq!(range(2).seen_through(&range(1)).rounding, 0);
 }
+
+#[test]
+fn a_rounding_too_large_to_tell_stays_so_through_any_clip() {
+    let (media_id, _) = two_media_ids();
+    let at = |num, den| WantedRange {
+        media_id,
+        source_start: 0,
+        source_end: 60,
+        timeline_start: 0,
+        rate: vv_core::Rational::new(num, den),
+        rounding: 0,
+    };
+    let mut range = at(100, 1);
+    for _ in 0..12 {
+        range = range.seen_through(&at(100, 1));
+    }
+    assert_eq!(range.rounding, FrameIdx::MAX);
+    assert_eq!(range.seen_through(&at(1, 100)).rounding, FrameIdx::MAX);
+}

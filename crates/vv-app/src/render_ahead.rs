@@ -1295,15 +1295,18 @@ fn source_stride(timeline_stride: FrameIdx, rate: vv_core::Rational) -> FrameIdx
 /// The source frame of `range` shown at `timeline_frame`, as if it went on past
 /// its ends, or an earlier one: `range` does not know where in its first picture it
 /// starts, nor how much the compound clips around it round on their own. `None`
-/// for a freeze frame.
+/// for a freeze frame, or if that rounding is too large to tell.
 fn source_frame_at(range: &WantedRange, timeline_frame: FrameIdx) -> Option<FrameIdx> {
     let (num, den) = (range.rate.num as FrameIdx, range.rate.den as FrameIdx);
-    if num <= 0 || den <= 0 {
+    if num <= 0 || den <= 0 || range.rounding == FrameIdx::MAX {
         return None;
     }
     Some(
         range.source_start
-            + ((timeline_frame - range.rounding - range.timeline_start) * den).div_euclid(num),
+            + (timeline_frame - range.timeline_start)
+                .checked_sub(range.rounding)?
+                .checked_mul(den)?
+                .div_euclid(num),
     )
 }
 

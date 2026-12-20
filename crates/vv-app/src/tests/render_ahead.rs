@@ -5167,6 +5167,22 @@ fn source_frame_at_never_goes_past_the_picture_of_a_nested_clip() {
 }
 
 #[test]
+fn a_rounding_too_large_to_tell_gives_no_source_frame() {
+    let mut project = Project::default();
+    let media_id = video_media(&mut project, 640, 360);
+    let range = |rounding| WantedRange {
+        media_id,
+        source_start: 60,
+        source_end: 120,
+        timeline_start: 20,
+        rate: Rational::new(1, 100),
+        rounding,
+    };
+    assert_eq!(source_frame_at(&range(FrameIdx::MAX), 25), None);
+    assert_eq!(source_frame_at(&range(FrameIdx::MAX / 2), 25), None);
+}
+
+#[test]
 fn a_frozen_picture_is_never_late() {
     let (mut project, timeline_id, media, _dir) = project_with_gop_25("late-freeze.mp4");
     // It starts at the playhead: no window behind to decode the frame instead.

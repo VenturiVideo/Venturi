@@ -33,7 +33,8 @@ pub struct WantedRange {
     /// freeze frame.
     pub rate: vv_core::Rational,
     /// Timeline frames by which `rate` may run ahead of the picture shown: each
-    /// compound clip around rounds on its own. 0 outside one.
+    /// compound clip around rounds on its own. 0 outside one, `FrameIdx::MAX` if
+    /// it is too large to tell.
     pub rounding: FrameIdx,
 }
 
@@ -58,8 +59,12 @@ impl WantedRange {
             let rounding = if outer.rate.is_one() {
                 self.rounding
             } else {
-                // One more: `timeline_start` is rounded too.
-                ((self.rounding + 1) * num + den - 1) / den + 1
+                // Rounded up, and one more: `timeline_start` is rounded too.
+                self.rounding
+                    .checked_add(1)
+                    .and_then(|frames| frames.checked_mul(num))
+                    .and_then(|scaled| scaled.checked_add(2 * den - 1))
+                    .map_or(FrameIdx::MAX, |scaled| scaled / den)
             };
             (
                 outer
