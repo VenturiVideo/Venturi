@@ -764,6 +764,21 @@ fn a_seek_in_drifting_aac_has_no_sample_lag_after_resampling() {
 }
 
 #[test]
+fn a_seek_landing_before_an_aac_startup_excursion_keeps_counting() {
+    // After preroll the target is just past packet 3 (timestamp 2148).
+    // Packet 4 jumps by 300 samples while the decoder is still counting.
+    let shift = r"100*gte(N\,3)+200*eq(N\,4)";
+    let filter = format!("setts=pts=PTS+{shift}:dts=DTS+{shift}");
+    let file = test_file(
+        "startup-landing.mp4",
+        CHIRP,
+        &["-c:a", "aac", "-bsf:a", &filter],
+        false,
+    );
+    assert_seeks_match_full_decode(&file.path, 1e-4, &[26_149]);
+}
+
+#[test]
 fn a_seek_ignores_a_timestamp_excursion_during_aac_startup() {
     // Packet zero is encoder priming. Decoded frame three jumps by 300
     // samples, but only 100 samples of drift remain by frame eight.

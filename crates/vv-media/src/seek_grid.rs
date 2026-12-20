@@ -61,6 +61,10 @@ impl Grid {
         Some(grid)
     }
 
+    pub(crate) fn counts(&self, ts: i64) -> bool {
+        self.startup.contains(&ts)
+    }
+
     pub(crate) fn offset(&self, ts: i64, anchor: i64, frame: u64) -> Option<f64> {
         if !(anchor..=self.last?).contains(&ts) {
             return None;

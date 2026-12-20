@@ -193,6 +193,9 @@ impl StreamDecoder {
             let (Some(anchor), Some(ts)) = (self.anchor, ts) else {
                 return Place::Counted;
             };
+            if self.grid.as_ref().is_some_and(|grid| grid.counts(ts)) {
+                return Place::Counted;
+            }
             let input = anchor.position as f64 + self.input_at(anchor, ts);
             let tolerance = DISCONTINUITY_SECS * self.in_rate as f64;
             return if (input - self.fed as f64).abs() > tolerance {
