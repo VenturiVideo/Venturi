@@ -5315,6 +5315,31 @@ fn a_frozen_picture_survives_a_skip_left_halfway() {
     assert!(caches.contains(media, frozen_at), "frozen at {frozen_at}");
 }
 
+/// A media can be shorter than it declares: there the skip never gets to its
+/// target.
+#[test]
+fn a_skip_past_the_last_frame_ends_the_cycle() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("late-eof.mp4");
+    project.media_pool[media].meta.duration_frames = 300;
+    project.timelines[timeline_id].tracks[0].clips = vec![media_clip(1, media, 0, 300)];
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        fill_paced(
+            &project,
+            timeline_id,
+            &SharedFrameCache::new(),
+            &mut HashMap::new(),
+            205,
+            &playing_target(205, 1.0),
+            &RefCell::new(Pacing::default()),
+        );
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the cycle never ended");
+}
+
 #[test]
 fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
     let (media, _) = two_media_ids();

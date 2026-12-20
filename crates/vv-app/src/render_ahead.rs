@@ -2475,6 +2475,10 @@ fn fill_segments(
                         if let Some(idx) = skipped {
                             od.next_frame = idx + 1;
                         }
+                        // The stream ended before the frame it was heading to.
+                        if !od.decoder.is_skipping() && od.decoder.landing().is_none() {
+                            break;
+                        }
                     }
                     Err(_) => break,
                 }
