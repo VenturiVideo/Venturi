@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::{
     Clip, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MediaFolder, MediaId, MediaItem,
-    Project, Timeline, TimelineId,
+    Project, Timeline, TimelineId, TrackKind,
 };
 
 /// Folders, timelines and media added to the project.
@@ -183,8 +183,8 @@ pub fn duplicate_timeline(
 pub fn used_source_ranges(project: &Project, media: MediaId) -> Vec<(FrameIdx, FrameIdx)> {
     merge_ranges(
         media_clips(project)
-            .filter(|(m, _)| *m == media)
-            .map(|(_, c)| used_range(c))
+            .filter(|(m, _, _)| *m == media)
+            .map(|(_, _, c)| used_range(c))
             .collect(),
     )
 }
@@ -194,7 +194,7 @@ pub fn used_source_ranges_by_media(
     project: &Project,
 ) -> HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> {
     let mut by_media: HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
-    for (media, clip) in media_clips(project) {
+    for (media, _, clip) in media_clips(project) {
         by_media.entry(media).or_default().push(used_range(clip));
     }
     by_media
@@ -203,15 +203,36 @@ pub fn used_source_ranges_by_media(
         .collect()
 }
 
-fn media_clips(project: &Project) -> impl Iterator<Item = (MediaId, &Clip)> {
+/// Clips of a media on the audio and on the video tracks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaUses {
+    pub audio: usize,
+    pub video: usize,
+}
+
+/// [`MediaUses`] of every media in use, over the clips
+/// [`used_source_ranges`] covers.
+pub fn media_uses(project: &Project) -> HashMap<MediaId, MediaUses> {
+    let mut uses: HashMap<MediaId, MediaUses> = HashMap::new();
+    for (media, kind, _) in media_clips(project) {
+        let count = uses.entry(media).or_default();
+        match kind {
+            TrackKind::Audio => count.audio += 1,
+            TrackKind::Video => count.video += 1,
+        }
+    }
+    uses
+}
+
+fn media_clips(project: &Project) -> impl Iterator<Item = (MediaId, TrackKind, &Clip)> {
     project
         .timelines
         .values()
         .flat_map(|t| &t.tracks)
-        .flat_map(|t| &t.clips)
-        .filter(|c| c.timeline_len > 0)
-        .filter_map(|c| match c.source {
-            ClipSource::Media(m) => Some((m, c)),
+        .flat_map(|t| t.clips.iter().map(move |c| (t.kind, c)))
+        .filter(|(_, c)| c.timeline_len > 0)
+        .filter_map(|(kind, c)| match c.source {
+            ClipSource::Media(m) => Some((m, kind, c)),
             _ => None,
         })
 }

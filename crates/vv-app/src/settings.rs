@@ -600,6 +600,8 @@ pub struct PanelLayout {
     pub timeline_height: f32,
     pub media_pool_layout: crate::media_pool::PoolLayout,
     pub library_layout: crate::media_pool::PoolLayout,
+    pub media_pool_columns: crate::media_pool::PoolColumns,
+    pub library_columns: crate::media_pool::PoolColumns,
 }
 
 impl Default for PanelLayout {
@@ -623,6 +625,8 @@ impl Default for PanelLayout {
             timeline_height: 240.0,
             media_pool_layout: Default::default(),
             library_layout: Default::default(),
+            media_pool_columns: Default::default(),
+            library_columns: Default::default(),
         }
     }
 }
@@ -913,6 +917,10 @@ struct PanelLayoutFile {
     media_pool_layout: Option<crate::media_pool::PoolLayout>,
     #[serde(default)]
     library_layout: Option<crate::media_pool::PoolLayout>,
+    #[serde(default)]
+    media_pool_columns: Option<crate::media_pool::PoolColumns>,
+    #[serde(default)]
+    library_columns: Option<crate::media_pool::PoolColumns>,
 }
 
 /// A bundle that crashed a scan, with its modification time (seconds since the
@@ -1125,6 +1133,8 @@ impl Settings {
                 .unwrap_or(defaults.timeline_height),
             media_pool_layout: file.panels.media_pool_layout.unwrap_or_default(),
             library_layout: file.panels.library_layout.unwrap_or_default(),
+            media_pool_columns: file.panels.media_pool_columns.unwrap_or_default(),
+            library_columns: file.panels.library_columns.unwrap_or_default(),
         };
         let saved_bindings: BTreeMap<_, _> = file
             .shortcuts
@@ -1201,6 +1211,8 @@ impl Settings {
                 timeline_height: Some(self.panels.timeline_height),
                 media_pool_layout: Some(self.panels.media_pool_layout),
                 library_layout: Some(self.panels.library_layout),
+                media_pool_columns: Some(self.panels.media_pool_columns),
+                library_columns: Some(self.panels.library_columns),
             },
             compressor_presets: entry_values(&self.compressor_presets),
             eq_presets: entry_values(&self.eq_presets),

@@ -12,6 +12,22 @@ pool.duration:
   en: "Duration"
   it: "Durata"
 
+pool.audio_uses:
+  en: "Audio uses"
+  it: "Usi audio"
+
+pool.audio_uses_hint:
+  en: "How many clips on audio tracks use it, in all the timelines"
+  it: "Quante clip su tracce audio lo usano, in tutte le timeline"
+
+pool.video_uses:
+  en: "Video uses"
+  it: "Usi video"
+
+pool.video_uses_hint:
+  en: "How many clips on video tracks use it, in all the timelines"
+  it: "Quante clip su tracce video lo usano, in tutte le timeline"
+
 pool.resume:
   en: "Resume"
   it: "Riprendi"

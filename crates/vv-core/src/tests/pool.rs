@@ -516,3 +516,28 @@ fn used_source_ranges_by_media_matches_the_single_media_query() {
     assert_eq!(by_media[&other], vec![(5, 6)]);
     assert!(!by_media.contains_key(&unused));
 }
+
+#[test]
+fn media_uses_count_the_audio_and_video_clips_of_every_timeline() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let unused = project.media_pool.insert(media_item("/b.mp4"));
+    let first = project.media_pool[timeline_item].compound.unwrap();
+    let mut video = Track::new(TrackKind::Video);
+    video.clips = vec![
+        media_clip(media, 0, 10, 100),
+        media_clip(media, 20, 30, 101),
+    ];
+    let mut audio = Track::new(TrackKind::Audio);
+    audio.clips = vec![media_clip(media, 0, 10, 102)];
+    project.timelines[first].tracks = vec![video, audio];
+    let mut second = project.timelines[first].clone();
+    second.tracks.truncate(1);
+    second.tracks[0].clips.truncate(1);
+    project.timelines.insert(second);
+
+    let uses = media_uses(&project);
+
+    assert_eq!(uses[&media], MediaUses { audio: 1, video: 3 });
+    assert!(!uses.contains_key(&unused));
+}

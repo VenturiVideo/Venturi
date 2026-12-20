@@ -1,16 +1,47 @@
 use super::*;
 
+fn setups(widths: &[f32]) -> Vec<ColumnSetup> {
+    let setup = |&width| ColumnSetup {
+        column: PoolColumn::Duration,
+        shown: true,
+        width,
+    };
+    widths.iter().map(setup).collect()
+}
+
+fn widths(columns: &[ColumnSetup]) -> Vec<f32> {
+    columns.iter().map(|c| c.width).collect()
+}
+
 #[test]
-fn the_name_column_fills_what_the_duration_leaves_unless_resized() {
-    assert_eq!(name_col_width(None, 300.0), 300.0 - DURATION_COL_W);
-    assert_eq!(name_col_width(Some(150.0), 300.0), 150.0);
-    assert_eq!(
-        name_col_width(Some(1000.0), 300.0),
-        300.0 - DURATION_COL_W,
-        "the duration stays inside the panel"
-    );
-    assert_eq!(name_col_width(Some(10.0), 300.0), MIN_NAME_COL_W);
-    assert_eq!(name_col_width(Some(150.0), 100.0), 100.0 - DURATION_COL_W);
+fn wide_columns_shrink_to_leave_room_to_the_name() {
+    let fit = |columns: &[f32], width| {
+        let mut columns = setups(columns);
+        fit_columns(&mut columns, width);
+        widths(&columns)
+    };
+    assert_eq!(fit(&[56.0, 64.0], 300.0), [56.0, 64.0]);
+    assert_eq!(fit(&[240.0, 140.0], 310.0), [140.0, 90.0]);
+    assert_eq!(fit(&[240.0, 140.0], 100.0), [MIN_COLUMN_W; 2]);
+    assert_eq!(fit(&[f32::MAX, 40.0], 310.0), [190.0, MIN_COLUMN_W]);
+    assert_eq!(fit(&[f32::MAX; 2], 310.0), [MIN_COLUMN_W; 2]);
+    assert!(fit(&[], 300.0).is_empty());
+}
+
+#[test]
+fn a_divider_trades_width_between_its_two_columns_within_their_limits() {
+    let drag = |i, x| {
+        let mut columns = setups(&[60.0, 70.0]);
+        move_divider(&mut columns, 300.0, i, x);
+        widths(&columns)
+    };
+    // The edges start at 170 and 230.
+    assert_eq!(drag(0, 150.0), [80.0, 70.0]);
+    assert_eq!(drag(0, 0.0), [230.0 - MIN_NAME_COL_W, 70.0]);
+    assert_eq!(drag(0, 290.0), [MIN_COLUMN_W, 70.0]);
+    assert_eq!(drag(1, 240.0), [70.0, 60.0]);
+    assert_eq!(drag(1, 0.0), [MIN_COLUMN_W, 90.0]);
+    assert_eq!(drag(1, 299.0), [90.0, MIN_COLUMN_W]);
 }
 
 struct NoMenus;
@@ -36,6 +67,9 @@ struct Pool {
     /// Folder ids with their parent; the name is the id.
     folders: Vec<(String, Option<String>)>,
     layout: PoolLayout,
+    columns: PoolColumns,
+    /// What the last frame painted, with the centers.
+    texts: Vec<(String, egui::Pos2)>,
     /// Width the pool took in the last frame.
     used_width: f32,
     time: f64,
@@ -49,6 +83,8 @@ impl Pool {
             items: vec![("in".into(), Some("f".into())), ("out".into(), None)],
             folders: vec![("f".into(), None)],
             layout: PoolLayout::Details,
+            columns: PoolColumns::default(),
+            texts: Vec::new(),
             used_width: 0.0,
             time: 0.0,
         }
@@ -91,39 +127,55 @@ impl Pool {
                     thumb: Thumb::None,
                     proxy: None,
                     usage: None,
+                    uses: Some(vv_core::MediaUses { audio: 7, video: 3 }),
                     renamable: true,
                 })
                 .collect(),
         );
         self.time += 1.0 / 60.0;
         let mut events = Vec::new();
-        self.ctx
-            .run_ui(input, |ui| {
-                events = show_pool(
-                    ui,
-                    &mut self.state,
-                    PoolView {
-                        folders: self
-                            .folders
-                            .iter()
-                            .map(|(id, parent)| PoolFolder {
-                                id: id.clone(),
-                                name: id.clone(),
-                                parent: parent.clone(),
-                            })
-                            .collect(),
-                        entries: entries.take().unwrap_or_default(),
-                        menus: &NoMenus,
-                        kinetic_scroll: false,
-                        layout: &mut self.layout,
-                        item_hint: "".into(),
-                        empty_hint: None,
-                    },
-                );
-                self.used_width = ui.min_rect().width();
+        let mut output = self.ctx.run_ui(input, |ui| {
+            events = show_pool(
+                ui,
+                &mut self.state,
+                PoolView {
+                    folders: self
+                        .folders
+                        .iter()
+                        .map(|(id, parent)| PoolFolder {
+                            id: id.clone(),
+                            name: id.clone(),
+                            parent: parent.clone(),
+                        })
+                        .collect(),
+                    entries: entries.take().unwrap_or_default(),
+                    menus: &NoMenus,
+                    kinetic_scroll: false,
+                    layout: &mut self.layout,
+                    available_columns: &[
+                        PoolColumn::AudioUses,
+                        PoolColumn::VideoUses,
+                        PoolColumn::Duration,
+                    ],
+                    columns: &mut self.columns,
+                    item_hint: "".into(),
+                    empty_hint: None,
+                },
+            );
+            self.used_width = ui.min_rect().width();
+        });
+        output.textures_delta.clear();
+        self.texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.pos + text.galley.size() / 2.0,
+                )),
+                _ => None,
             })
-            .textures_delta
-            .clear();
+            .collect();
         for event in events {
             if let PoolEvent::MoveItems(ids, folder) = event {
                 for (id, f) in &mut self.items {
@@ -138,6 +190,38 @@ impl Pool {
     fn hover_files(&mut self, pos: egui::Pos2) -> Option<String> {
         self.frame(vec![egui::Event::PointerMoved(pos)], true);
         self.state.file_drop_folder.clone()
+    }
+
+    /// Where `text` was painted in the last frame, the last one if repeated.
+    fn text(&self, text: &str) -> Option<egui::Pos2> {
+        let found = self.texts.iter().rev().find(|(t, _)| t == text);
+        found.map(|&(_, pos)| pos)
+    }
+
+    fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(from)], false);
+        self.frame(vec![button(from, true)], false);
+        for step in 1..=10 {
+            let pos = from.lerp(to, step as f32 / 10.0);
+            self.frame(vec![egui::Event::PointerMoved(pos)], false);
+        }
+        self.frame(vec![button(to, false)], false);
+        self.frame(Vec::new(), false);
+    }
+
+    fn right_click(&mut self, pos: egui::Pos2) {
+        self.frame(vec![egui::Event::PointerMoved(pos)], false);
+        for pressed in [true, false] {
+            let event = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![event], false);
+        }
+        self.frame(Vec::new(), false);
+        self.frame(Vec::new(), false);
     }
 
     fn click(&mut self, pos: egui::Pos2) {
@@ -237,6 +321,14 @@ fn items_moved_into_a_closed_folder_open_it_and_stay_selected() {
     assert_eq!(pool.items[1], ("out".into(), Some("f".into())));
     assert!(pool.state.expanded.contains("f"));
     assert!(pool.state.selected.contains("out"));
+}
+
+fn all_columns_shown() -> PoolColumns {
+    let mut columns = PoolColumns::default();
+    for column in [PoolColumn::AudioUses, PoolColumn::VideoUses] {
+        columns.get_mut(column).shown = true;
+    }
+    columns
 }
 
 fn root_items(layout: PoolLayout) -> Pool {
@@ -341,4 +433,140 @@ fn grid_folders_are_tiles_opened_by_a_double_click() {
         pool.hover_files(egui::pos2(150.0, 500.0)).as_deref(),
         Some("f")
     );
+}
+
+#[test]
+fn only_the_list_shows_the_uses_columns() {
+    let audio = t!("pool.audio_uses");
+    for layout in [PoolLayout::Details, PoolLayout::List, PoolLayout::Grid] {
+        let mut pool = root_items(layout);
+        pool.columns = all_columns_shown();
+        pool.frame(Vec::new(), false);
+        pool.frame(Vec::new(), false);
+        if layout == PoolLayout::List {
+            let header = pool.text(&audio).expect("the audio uses header");
+            let value = pool.text("7").expect("the audio uses of an item");
+            assert!((value.x - header.x).abs() < 20.0, "{value:?} {header:?}");
+            let video = pool.text(&t!("pool.video_uses")).unwrap();
+            assert!((pool.text("3").unwrap().x - video.x).abs() < 20.0);
+        } else {
+            assert_eq!(pool.text(&audio), None, "{layout:?}");
+            assert_eq!(pool.text("7"), None, "{layout:?}");
+        }
+    }
+    let mut pool = root_items(PoolLayout::List);
+    pool.frame(Vec::new(), false);
+    assert_eq!(pool.text(&audio), None, "hidden until chosen");
+}
+
+#[test]
+fn sorting_by_a_list_only_column_stops_outside_the_list() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.columns = all_columns_shown();
+    pool.frame(Vec::new(), false);
+    let header = pool.text(&t!("pool.video_uses")).unwrap();
+    pool.click(header);
+    assert_eq!(pool.state.sort.key, SortKey::Column(PoolColumn::VideoUses));
+
+    pool.layout = PoolLayout::Details;
+    pool.frame(Vec::new(), false);
+    assert_eq!(pool.state.sort, media_pool::Sort::default());
+}
+
+#[test]
+fn the_header_menu_toggles_columns_and_stays_open() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.columns = all_columns_shown();
+    pool.frame(Vec::new(), false);
+    let audio = t!("pool.audio_uses");
+    let header = pool.text(&audio).expect("the audio uses header");
+    pool.click(header);
+    assert_eq!(pool.state.sort.key, SortKey::Column(PoolColumn::AudioUses));
+
+    pool.right_click(header);
+    let entry = pool.text(&audio).unwrap();
+    assert!(entry.y > header.y + HEADER_HEIGHT / 2.0, "the menu is open");
+    pool.click(entry);
+    assert!(!pool.columns.shown(PoolColumn::AudioUses));
+    assert_eq!(pool.state.sort.key, SortKey::Name);
+
+    for column in [t!("pool.video_uses"), t!("pool.duration")] {
+        let entry = pool.text(&column).unwrap();
+        assert!(entry.y > header.y + HEADER_HEIGHT / 2.0, "the menu is open");
+        pool.click(entry);
+    }
+    assert!(pool.columns.iter().all(|c| !c.shown));
+    assert!(pool.state.selected.is_empty(), "the items got no click");
+
+    let entry = pool
+        .text(&audio)
+        .expect("a hidden column stays in the menu");
+    pool.click(entry);
+    assert!(pool.columns.shown(PoolColumn::AudioUses));
+}
+
+#[test]
+fn the_details_menu_offers_only_its_columns() {
+    let mut pool = root_items(PoolLayout::Details);
+    pool.columns = all_columns_shown();
+    pool.frame(Vec::new(), false);
+    let header = pool.text(&t!("pool.duration")).unwrap();
+    pool.right_click(header);
+    assert!(pool.text(&t!("pool.duration")).is_some());
+    assert_eq!(pool.text(&t!("pool.audio_uses")), None);
+}
+
+#[test]
+fn dragging_a_header_moves_the_column_with_its_values() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.columns = all_columns_shown();
+    pool.frame(Vec::new(), false);
+    pool.frame(Vec::new(), false);
+    let audio = pool.text(&t!("pool.audio_uses")).unwrap();
+    let duration = pool.text(&t!("pool.duration")).unwrap();
+    assert!(audio.x < duration.x);
+
+    pool.drag(audio, egui::pos2(295.0, audio.y));
+    let audio = pool.text(&t!("pool.audio_uses")).unwrap();
+    let duration = pool.text(&t!("pool.duration")).unwrap();
+    assert!(duration.x < audio.x);
+    let value = pool.text("7").unwrap();
+    assert!((value.x - audio.x).abs() < 20.0, "{value:?} {audio:?}");
+    assert_eq!(pool.state.sort, media_pool::Sort::default(), "not a click");
+
+    // Not past the name, however far it goes.
+    pool.drag(audio, egui::pos2(5.0, audio.y));
+    assert_eq!(pool.columns, all_columns_shown());
+}
+
+#[test]
+fn dragging_a_divider_resizes_and_a_double_click_resets() {
+    let mut pool = root_items(PoolLayout::List);
+    pool.columns.get_mut(PoolColumn::AudioUses).shown = true;
+    let start = pool.columns;
+    pool.frame(Vec::new(), false);
+    let y = pool.text(&t!("pool.audio_uses")).unwrap().y;
+    let width = |pool: &Pool, column| pool.columns.clone().get_mut(column).width;
+    let shown: Vec<_> = pool.columns.iter().copied().filter(|c| c.shown).collect();
+    let edge = 300.0 - columns_width(&shown);
+
+    pool.drag(egui::pos2(edge, y), egui::pos2(edge - 30.0, y));
+    assert_eq!(width(&pool, PoolColumn::AudioUses), 86.0);
+    assert_eq!(width(&pool, PoolColumn::Duration), 64.0);
+    pool.drag(egui::pos2(236.0, y), egui::pos2(216.0, y));
+    assert_eq!(width(&pool, PoolColumn::AudioUses), 66.0);
+    assert_eq!(width(&pool, PoolColumn::Duration), 84.0);
+    assert_eq!(pool.state.sort, media_pool::Sort::default(), "not a click");
+
+    // Far enough from the drags not to make a triple click.
+    for _ in 0..60 {
+        pool.frame(Vec::new(), false);
+    }
+    let divider = egui::pos2(216.0, y);
+    pool.frame(vec![egui::Event::PointerMoved(divider)], false);
+    for _ in 0..2 {
+        pool.frame(vec![button(divider, true)], false);
+        pool.frame(vec![button(divider, false)], false);
+    }
+    assert_eq!(pool.columns, start);
 }
