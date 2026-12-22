@@ -5302,7 +5302,7 @@ fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
 
 /// Layouts of the 200 frames of `project_with_gop_25` where catch-up has
 /// something to get wrong: cuts of the same media, a frozen picture, a
-/// retimed clip, the same media on two tracks. `cut` moves the cuts, so that
+/// retimed clip cut or not, the same media on two tracks. `cut` moves the cuts, so that
 /// skips stop at every distance from them.
 fn catch_up_layouts(media: MediaId, cut: FrameIdx) -> Vec<(&'static str, Vec<Track>)> {
     let track = |clips| Track {
@@ -5319,6 +5319,13 @@ fn catch_up_layouts(media: MediaId, cut: FrameIdx) -> Vec<(&'static str, Vec<Tra
     slowed.set_speed(Rational::new(1, 2), Rational::one());
     let mut sped = media_clip_trimmed(2, media, slowed.timeline_end(), 60, 100);
     sped.set_speed(Rational::new(2, 1), Rational::one());
+    let retimed = |id, start, source_in, len| {
+        let mut clip = media_clip_trimmed(id, media, start, source_in, len);
+        clip.set_speed(Rational::new(4, 5), Rational::one());
+        clip
+    };
+    let retimed_first = retimed(1, 0, 0, cut / 2);
+    let retimed_second = retimed(2, retimed_first.timeline_end(), cut / 2, 100);
     vec![
         ("whole", vec![track(vec![media_clip(1, media, 0, 200)])]),
         (
@@ -5355,6 +5362,11 @@ fn catch_up_layouts(media: MediaId, cut: FrameIdx) -> Vec<(&'static str, Vec<Tra
             ])],
         ),
         ("slowed then sped", vec![track(vec![slowed, sped])]),
+        // Rounded on their own, the two halves need not agree on a frame.
+        (
+            "retimed cut in sequence",
+            vec![track(vec![retimed_first, retimed_second])],
+        ),
         (
             "same media on two tracks",
             vec![

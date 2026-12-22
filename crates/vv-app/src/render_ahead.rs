@@ -578,11 +578,13 @@ impl OpenDecoder {
         }
     }
 
-    /// What the decoder has skipped, or is about to, needs a seek back.
-    fn count_skipped_as_passed(&mut self) {
-        if let Some(first) = self.decoder.first_available() {
-            self.next_frame = self.next_frame.max(first);
-        }
+    /// The first frame the decoder can still hand out: a pending skip has
+    /// given up the ones before its target, and `next_frame` is a placeholder
+    /// right after a seek.
+    fn position(&self) -> FrameIdx {
+        self.decoder
+            .first_available()
+            .map_or(self.next_frame, |first| first.max(self.next_frame))
     }
 
     /// The GOP as far as decoding or seeks have shown it, `None` before any.
@@ -1159,12 +1161,13 @@ fn position_decoder_with(
         open.remove(&media_id);
     }
     if let Some(o) = open.get_mut(&media_id) {
-        let needs_seek = segment_start > o.next_frame + o.seek_threshold_frames()
-            || (went_backward && segment_start < o.next_frame)
+        // What a pending skip gives up needs a seek back too.
+        let at = o.position();
+        let needs_seek = segment_start > at + o.seek_threshold_frames()
+            || (went_backward && segment_start < at)
             // An eviction may have removed the tail the decoder thinks it already
             // produced: it is checked against the cache.
-            || (o.next_frame > segment_start
-                && !caches.covers(media_id, segment_start, o.next_frame - 1));
+            || (at > segment_start && !caches.covers(media_id, segment_start, at - 1));
         if !needs_seek {
             return Positioned::Reused;
         }
@@ -1543,15 +1546,10 @@ fn walk_and_fill_paced(
         .filter_map(|(id, o)| Some((*id, o.known_gop()?)))
         .collect();
     let catch_up_lead = CatchUp::lead(speed, fps);
-    for media_id in pacing
+    pacing
         .borrow_mut()
         .catch_up
-        .forget(from_frame, catch_up_lead)
-    {
-        if let Some(od) = open.get_mut(&media_id) {
-            od.count_skipped_as_passed();
-        }
-    }
+        .forget(from_frame, catch_up_lead);
     let keyframe_media = keyframes_only_media(
         project,
         fps,
@@ -2291,12 +2289,6 @@ fn fill_segments(
         // Proxy only if enabled and already generated; otherwise the source, until the
         // proxy shows up on disk.
         let (path, is_proxy) = decode_path(item, ctx.proxy);
-        // A frozen picture is never late: a skip left halfway would drop it.
-        if segment.pace == Pace::Held
-            && let Some(od) = open.get_mut(&segment.media_id)
-        {
-            od.count_skipped_as_passed();
-        }
         match position_decoder_with(
             ctx.caches,
             open,
@@ -2316,7 +2308,9 @@ fn fill_segments(
             Positioned::Reused => {
                 let od = open.get_mut(&segment.media_id).unwrap();
                 let first_wanted = first_wanted_frame(ctx.window, segment, od.next_frame);
-                if first_wanted > od.next_frame {
+                // Never below a pending skip: the frames before its target may
+                // have gone undecoded already.
+                if first_wanted > od.position() {
                     od.decoder.skip_before(first_wanted);
                 }
             }

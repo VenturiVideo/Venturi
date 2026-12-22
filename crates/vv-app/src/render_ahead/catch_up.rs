@@ -32,12 +32,9 @@ impl CatchUp {
 
     /// Past a jump what was late no longer is: `until` was at most `lead`
     /// frames ahead of the playhead. No `lead`, no playback to be late for.
-    /// Returns the media forgotten.
-    pub(super) fn forget(&mut self, from_frame: FrameIdx, lead: Option<FrameIdx>) -> Vec<MediaId> {
+    pub(super) fn forget(&mut self, from_frame: FrameIdx, lead: Option<FrameIdx>) {
         self.late_until
-            .extract_if(|_, until| !lead.is_some_and(|l| (1..=l).contains(&(*until - from_frame))))
-            .map(|(media_id, _)| media_id)
-            .collect()
+            .retain(|_, until| lead.is_some_and(|l| (1..=l).contains(&(*until - from_frame))));
     }
 
     /// `segment` without the frames given up as late; `None` if all are.
@@ -59,8 +56,7 @@ impl CatchUp {
         live: FrameIdx,
         lead: FrameIdx,
     ) {
-        // `next_frame` is a placeholder right after a seek.
-        let position = od.decoder.landing().unwrap_or(od.next_frame);
+        let position = od.position();
         let (Some(shown), Some(target)) = (
             source_frame_at(segment, live),
             source_frame_at(segment, live + lead),
