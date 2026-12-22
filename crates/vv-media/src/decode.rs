@@ -498,6 +498,10 @@ impl Decoder {
         self.skip_before.is_some()
     }
 
+    pub fn skip_target(&self) -> Option<FrameIdx> {
+        self.skip_before
+    }
+
     /// Advances a `skip_before` by at most `max` frames, so a caller can
     /// check between steps whether it still wants the frame it is heading to.
     /// Returns the last frame skipped.
