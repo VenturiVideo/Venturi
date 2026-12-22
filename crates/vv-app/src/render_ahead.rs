@@ -200,6 +200,41 @@ impl LiveTarget {
     }
 }
 
+/// A late completion belongs to the window the worker started, even if the
+/// playhead has since jumped away and back to the same frame.
+struct WindowProgress {
+    requested: AtomicU64,
+    active: AtomicU64,
+}
+
+impl WindowProgress {
+    fn new() -> Self {
+        Self {
+            requested: AtomicU64::new(1),
+            active: AtomicU64::new(0),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.requested.fetch_add(1, Ordering::Release);
+    }
+
+    // Only the worker switches windows. Clear the old result before the UI
+    // can observe the new generation.
+    fn begin(&self, caught_up: &AtomicBool) {
+        let requested = self.requested.load(Ordering::Acquire);
+        if self.active.load(Ordering::Relaxed) != requested {
+            caught_up.store(false, Ordering::Relaxed);
+            self.active.store(requested, Ordering::Release);
+        }
+    }
+
+    fn ready(&self, caught_up: &AtomicBool) -> bool {
+        self.active.load(Ordering::Acquire) == self.requested.load(Ordering::Acquire)
+            && caught_up.load(Ordering::Relaxed)
+    }
+}
+
 /// State shared between `RenderAhead` (UI thread) and the worker.
 struct SharedState {
     caches: SharedFrameCache,
@@ -208,6 +243,7 @@ struct SharedState {
     /// The worker's last cycle found the whole window cached: the
     /// UI stops asking for repaints for the "buffered" strip.
     caught_up: AtomicBool,
+    progress: WindowProgress,
     /// Seconds (bits of an `f64`, see `store_secs`) to buffer ahead of
     /// and behind the playhead. Atomics and not `Command`s: the worker re-reads them on
     /// every cycle, there is no transition to react to.
@@ -280,6 +316,7 @@ impl RenderAhead {
             target: LiveTarget::still(0),
             cache_budget_bytes: AtomicUsize::new(cache_budget_bytes),
             caught_up: AtomicBool::new(false),
+            progress: WindowProgress::new(),
             lookahead_secs: AtomicU64::new(lookahead_secs.max(0.0).to_bits()),
             behind_secs: AtomicU64::new(behind_secs.max(0.0).to_bits()),
             viewer_scale: AtomicU64::new(1f64.to_bits()),
@@ -305,7 +342,7 @@ impl RenderAhead {
     pub fn set_target(&self, frame: FrameIdx) {
         let previous = self.shared.target.frame.swap(frame, Ordering::Relaxed);
         if previous != frame {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
             let _ = self.tx.send(Command::Wake);
         }
     }
@@ -314,7 +351,7 @@ impl RenderAhead {
     /// next frame; the frames already buffered stay.
     pub fn set_paused(&self, paused: bool) {
         if self.shared.target.paused.swap(paused, Ordering::Relaxed) && !paused {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
             let _ = self.tx.send(Command::Wake);
         }
     }
@@ -324,7 +361,7 @@ impl RenderAhead {
     pub fn jump_to(&self, frame: FrameIdx) {
         self.shared.target.jumps.fetch_add(1, Ordering::Relaxed);
         self.shared.target.frame.store(frame, Ordering::Relaxed);
-        self.shared.caught_up.store(false, Ordering::Relaxed);
+        self.shared.progress.invalidate();
         let _ = self.tx.send(Command::Wake);
     }
 
@@ -339,7 +376,7 @@ impl RenderAhead {
             .swap(stride, Ordering::Relaxed)
             != stride
         {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
             let _ = self.tx.send(Command::Wake);
         }
     }
@@ -347,7 +384,7 @@ impl RenderAhead {
     /// The speed the timeline is playing at, 0 when it is not.
     pub fn set_playback_speed(&self, speed: f64) {
         if store_secs(&self.shared.target.speed, speed) {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
             let _ = self.tx.send(Command::Wake);
         }
     }
@@ -379,7 +416,7 @@ impl RenderAhead {
         // Called on every frame: resetting `caught_up` unchanged kept the UI
         // repainting forever.
         if store_secs(&self.shared.lookahead_secs, secs) {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
         }
     }
 
@@ -387,18 +424,18 @@ impl RenderAhead {
     /// (Settings > Playback) — see the docs of `DEFAULT_BEHIND_SECS`.
     pub fn set_behind_secs(&self, secs: f64) {
         if store_secs(&self.shared.behind_secs, secs) {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
         }
     }
 
     /// The worker works on a copy of the project: it must be updated on every
     /// change of the history.
     pub fn update_project(&self, project: &Project, timeline_id: TimelineId) {
-        self.shared.caught_up.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Command::UpdateProject(
             Box::new(project.clone()),
             timeline_id,
         ));
+        self.shared.progress.invalidate();
     }
 
     /// "Use proxy" toggle (plans/REFACTOR_PIPELINE.md proxy): the worker
@@ -409,14 +446,13 @@ impl RenderAhead {
     }
 
     pub fn set_proxy(&self, proxy: Option<ProxyQuality>) {
-        self.shared.caught_up.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Command::SetProxy(proxy));
+        self.shared.progress.invalidate();
     }
 
     /// Decodes the frames at most at their media's size divided by
     /// `divisor` (Playback > Preview resolution).
     pub fn set_preview_divisor(&self, divisor: u32) {
-        self.shared.caught_up.store(false, Ordering::Relaxed);
         self.shared
             .divisor_changes_pending
             .fetch_add(1, Ordering::AcqRel);
@@ -425,6 +461,7 @@ impl RenderAhead {
                 .divisor_changes_pending
                 .fetch_sub(1, Ordering::AcqRel);
         }
+        self.shared.progress.invalidate();
     }
 
     /// Until the worker applies it, the frames cached are still at the old
@@ -437,7 +474,7 @@ impl RenderAhead {
     /// decode larger than they show on the timeline, to keep the detail.
     pub fn set_viewer_scale(&self, scale: f64) {
         if store_secs(&self.shared.viewer_scale, scale) {
-            self.shared.caught_up.store(false, Ordering::Relaxed);
+            self.shared.progress.invalidate();
         }
     }
 
@@ -459,7 +496,7 @@ impl RenderAhead {
 
     /// `false` while work remains for the current window.
     pub fn is_caught_up(&self) -> bool {
-        self.shared.caught_up.load(Ordering::Relaxed)
+        self.shared.progress.ready(&self.shared.caught_up)
     }
 
     /// Frames are on their way: the UI keeps asking for repaints to advance
@@ -670,6 +707,7 @@ fn worker_loop(
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         };
+        shared.progress.begin(&shared.caught_up);
         // The commands already queued too: only the final state counts.
         for cmd in first
             .into_iter()
