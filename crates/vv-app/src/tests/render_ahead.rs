@@ -5300,6 +5300,189 @@ fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
     }
 }
 
+/// Layouts of the 200 frames of `project_with_gop_25` where catch-up has
+/// something to get wrong: cuts of the same media, a frozen picture, a
+/// retimed clip, the same media on two tracks. `cut` moves the cuts, so that
+/// skips stop at every distance from them.
+fn catch_up_layouts(media: MediaId, cut: FrameIdx) -> Vec<(&'static str, Vec<Track>)> {
+    let track = |clips| Track {
+        kind: TrackKind::Video,
+        clips,
+        ..Track::new(TrackKind::Video)
+    };
+    let frozen_on = |picture| {
+        let mut clip = media_clip_trimmed(2, media, cut, picture, 30);
+        clip.freeze = Some(picture);
+        clip
+    };
+    let mut slowed = media_clip_trimmed(1, media, 0, 0, cut / 2);
+    slowed.set_speed(Rational::new(1, 2), Rational::one());
+    let mut sped = media_clip_trimmed(2, media, slowed.timeline_end(), 60, 100);
+    sped.set_speed(Rational::new(2, 1), Rational::one());
+    vec![
+        ("whole", vec![track(vec![media_clip(1, media, 0, 200)])]),
+        (
+            "cut in sequence",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 0, cut),
+                media_clip_trimmed(2, media, cut, cut, 200 - cut),
+            ])],
+        ),
+        (
+            "cut back in the source",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 100, cut),
+                media_clip_trimmed(2, media, cut, 10, 90),
+            ])],
+        ),
+        // The picture right after the cut, where a skip of the clip before
+        // goes through.
+        (
+            "frozen on the next picture",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 0, cut),
+                frozen_on(cut),
+                media_clip_trimmed(3, media, cut + 30, 150, 50),
+            ])],
+        ),
+        // Away from the way of the decoder: only a seek gets it.
+        (
+            "frozen far back",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 100, cut),
+                frozen_on(30),
+                media_clip_trimmed(3, media, cut + 30, 160, 40),
+            ])],
+        ),
+        ("slowed then sped", vec![track(vec![slowed, sped])]),
+        (
+            "same media on two tracks",
+            vec![
+                track(vec![media_clip(1, media, 0, 200)]),
+                track(vec![media_clip_trimmed(2, media, cut - 40, 100, 100)]),
+            ],
+        ),
+    ]
+}
+
+/// Whatever playback, jumps and pauses come: playback gives up no picture
+/// past the lead, nor a held one; a cycle that reports caught up has the
+/// whole window ahead; a pause always gets there.
+#[test]
+fn catch_up_gives_up_only_the_lead() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("catch-up-invariant.mp4");
+    let lead = CatchUp::lead(1.0, 25.0).unwrap();
+    let lookahead = (DEFAULT_LOOKAHEAD_SECS * 25.0) as FrameIdx;
+    for seed in 1..=6u64 {
+        for (name, tracks) in catch_up_layouts(media, 56 + seed as FrameIdx) {
+            project.timelines[timeline_id].tracks = tracks;
+            let end = project.timelines[timeline_id]
+                .visible_video_clips()
+                .map(|(_, c)| c.timeline_end())
+                .max()
+                .unwrap();
+            let cuts: Vec<FrameIdx> = project.timelines[timeline_id]
+                .visible_video_clips()
+                .map(|(_, c)| c.timeline_start)
+                .filter(|&start| start > lead)
+                .collect();
+            let mut rng = seed;
+            let mut next = |n: FrameIdx| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 33) % n as u64) as FrameIdx
+            };
+            let caches = SharedFrameCache::new();
+            let (mut open, mut open_behind, mut open_keys) =
+                (HashMap::new(), HashMap::new(), HashMap::new());
+            let pacing = RefCell::new(Pacing::default());
+            let target = playing_target(0, 0.0);
+            let mut last_from = 0;
+            let mut cycle = |target: &LiveTarget| {
+                let from = target.frame();
+                let outcome = walk_and_fill_paced(
+                    &project,
+                    timeline_id,
+                    &caches,
+                    &mut open,
+                    &mut open_behind,
+                    &mut open_keys,
+                    from,
+                    320 * 240 * 4 * 400,
+                    from < last_from,
+                    None,
+                    &NATIVE_SIZES,
+                    DEFAULT_LOOKAHEAD_SECS,
+                    0.0,
+                    target,
+                    &pacing,
+                    None,
+                );
+                last_from = from;
+                let playing = target.speed() > 0.0;
+                let timeline = &project.timelines[timeline_id];
+                for t in from..(from + lookahead).min(end) {
+                    for (_, clip) in timeline.visible_video_clips() {
+                        let wanted = clip.contains(t)
+                            && (outcome.caught_up
+                                || playing && (t >= from + lead || clip.freeze.is_some()));
+                        let picture = clip.picture_frame_at(t);
+                        assert!(
+                            !wanted || caches.contains(media, picture),
+                            "{name}, seed {seed}: {} at {from} without {picture} at {t}",
+                            if outcome.caught_up {
+                                "caught up"
+                            } else {
+                                "played"
+                            }
+                        );
+                    }
+                }
+                outcome
+            };
+            for _ in 0..8 {
+                match next(3) {
+                    0 => {
+                        store_secs(&target.speed, 1.0);
+                        let step = 1 + next(6);
+                        for _ in 0..1 + next(8) {
+                            let frame = (target.frame() + step).min(end - 1);
+                            target.frame.store(frame, Ordering::Relaxed);
+                            cycle(&target);
+                        }
+                    }
+                    1 => {
+                        // Within the lead before a cut, where a skip runs into the
+                        // next clip.
+                        let frame = match next(2) {
+                            0 if !cuts.is_empty() => {
+                                cuts[next(cuts.len() as FrameIdx) as usize] - 1 - next(lead)
+                            }
+                            _ => next(end),
+                        };
+                        target.frame.store(frame, Ordering::Relaxed);
+                        target.jumps.fetch_add(1, Ordering::Relaxed);
+                        // Far from what is cached, as after a long jump: the
+                        // decoders stay where they were.
+                        caches.clear();
+                        cycle(&target);
+                    }
+                    _ => {
+                        store_secs(&target.speed, 0.0);
+                        let settled = (0..20).any(|_| cycle(&target).caught_up);
+                        assert!(
+                            settled,
+                            "{name}, seed {seed}: paused at {} never caught up",
+                            target.frame()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 1x playback as the viewer does it, on a real file: each 60 Hz refresh
 /// sets the target, builds the layers and composes them. Prints the share
 /// of refreshes with the frame at the playhead and the UI-thread cost.
