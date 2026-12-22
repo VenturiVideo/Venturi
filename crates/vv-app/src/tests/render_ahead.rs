@@ -3871,6 +3871,7 @@ fn bench_black_frames_after_repositioning_during_playback() {
         armed: Default::default(),
     }]);
     timeline.fps = meta.fps;
+    timeline.resolution = (meta.width, meta.height);
     let fps = meta.fps.as_f64();
     let timeline_id = project.timelines.insert(timeline);
     // Default budget and windows shrunk to fit it, as `effective_window_secs` does.
@@ -3886,6 +3887,8 @@ fn bench_black_frames_after_repositioning_during_playback() {
         DEFAULT_LOOKAHEAD_SECS * scale,
         DEFAULT_BEHIND_SECS * scale,
     );
+
+    render_ahead.set_playback_speed(1.0);
 
     let gop = 250;
     // The first two teach the worker the GOP, as the first clicks in the app do.
