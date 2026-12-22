@@ -1,6 +1,7 @@
+use super::catch_up::source_frame_at;
 use super::*;
 use vv_core::{Clip, ClipId, MediaItem, MediaMeta, Rational, Track, TrackKind};
-use vv_media::HwPriority;
+use vv_media::{HwPriority, Rounding};
 
 fn make_test_clip(
     dir_name: &str,
@@ -5173,7 +5174,7 @@ fn the_picture_held_by_a_crossing_is_never_late() {
             &pacing,
         );
         // The pass behind the playhead may decode it anyway, if it gets to run.
-        let late = pacing.borrow().late_until.contains_key(&media);
+        let late = pacing.borrow().catch_up.late_until.contains_key(&media);
         assert!(!late && caches.contains(media, held), "playhead {playhead}");
     }
 }
@@ -5192,7 +5193,7 @@ fn pausing_halfway_through_a_skip_decodes_the_frame_shown() {
     let paused_at = od.next_frame;
     let mut open = HashMap::from([(media, od)]);
     let pacing = RefCell::new(Pacing::default());
-    pacing.borrow_mut().late_until.insert(media, 70);
+    pacing.borrow_mut().catch_up.late_until.insert(media, 70);
 
     let outcome = fill_paced(
         &project,
@@ -5289,10 +5290,10 @@ fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
         (10, Some(4), false),
         (60, None, false),
     ] {
-        pacing.late_until.insert(media, 64);
-        pacing.forget_late(from, lead);
+        pacing.catch_up.late_until.insert(media, 64);
+        pacing.catch_up.forget(from, lead);
         assert_eq!(
-            pacing.late_until.contains_key(&media),
+            pacing.catch_up.late_until.contains_key(&media),
             still_late,
             "playhead at {from}, lead {lead:?}"
         );
