@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use vv_core::{ClipSource, FrameIdx, MediaId, Project, Timeline, TimelineId};
 use vv_media::proxy::ProxyQuality;
-use vv_media::{Decoder, FrameYuv420, SharedFrameCache, WantedRange};
+use vv_media::{Decoder, FrameYuv420, Pace, Rounding, SharedFrameCache, WantedRange};
 
 /// Seconds buffered ahead of the playhead, by default.
 pub const DEFAULT_LOOKAHEAD_SECS: f64 = 3.0;
@@ -895,25 +895,23 @@ fn clipped_media_segments(
         // reason — plans/REFACTOR_PIPELINE.md B1).
         let source_start = clip.picture_frame_at(segment_start);
         let source_end = clip.picture_frame_at(segment_end - 1);
-        let segment = WantedRange {
-            media_id: *media_id,
+        let segment = WantedRange::new(
+            *media_id,
             source_start,
             source_end,
-            timeline_start: segment_start,
-            rate: picture_rate(clip),
-            rounding: 0,
-        };
+            segment_start,
+            picture_pace(clip),
+        );
         push_or_recurse(project, track_index, segment, depth, &mut real);
     }
     real
 }
 
-/// `WantedRange::rate` for `clip`: zero if it is frozen on one picture.
-fn picture_rate(clip: &vv_core::Clip) -> vv_core::Rational {
+fn picture_pace(clip: &vv_core::Clip) -> Pace {
     if clip.freeze.is_some() {
-        vv_core::Rational::new(0, 1)
+        Pace::Held
     } else {
-        clip.rate()
+        Pace::moving(clip.rate())
     }
 }
 
@@ -1028,19 +1026,12 @@ fn push_borrowed_segment(
     let b = raw_b.clamp(0, last);
     // Held on the edge picture, it is like a freeze frame: catch-up would skip
     // past it.
-    let rate = if a != raw_a || b != raw_b {
-        vv_core::Rational::new(0, 1)
+    let pace = if a != raw_a || b != raw_b {
+        Pace::Held
     } else {
-        picture_rate(clip)
+        picture_pace(clip)
     };
-    let segment = WantedRange {
-        media_id: *media_id,
-        source_start: a.min(b),
-        source_end: a.max(b),
-        timeline_start: from_timeline,
-        rate,
-        rounding: 0,
-    };
+    let segment = WantedRange::new(*media_id, a.min(b), a.max(b), from_timeline, pace);
     match item.compound {
         Some(nested_id) => {
             if let Some(nested) = project.timelines.get(nested_id) {
@@ -1294,33 +1285,40 @@ fn first_wanted_frame(
 }
 
 /// Source frames of a media spanned by `timeline_stride` frames of the
-/// timeline, given the clip's `rate` (timeline frames per source frame); never
-/// below 1, so a slowed down clip keeps every frame. 1 without a stride, even
+/// timeline, given the clip's `pace`; never below 1, so a slowed down clip
+/// keeps every frame. 1 without a stride, even
 /// on a sped up clip: its multiples need not be the frames it shows, and paused
 /// a neighbour would stand in for the exact frame.
-fn source_stride(timeline_stride: FrameIdx, rate: vv_core::Rational) -> FrameIdx {
+fn source_stride(timeline_stride: FrameIdx, pace: Pace) -> FrameIdx {
     if timeline_stride <= 1 {
         return 1;
     }
-    if rate.num <= 0 || rate.den <= 0 {
+    let Some(rate) = pace.rate().filter(|r| r.num > 0 && r.den > 0) else {
         return timeline_stride;
-    }
+    };
     (timeline_stride * rate.den as FrameIdx / rate.num as FrameIdx).max(1)
 }
 
 /// The source frame of `range` shown at `timeline_frame`, as if it went on past
 /// its ends, or an earlier one: `range` does not know where in its first picture it
 /// starts, nor how much the compound clips around it round on their own. `None`
-/// for a freeze frame, or if that rounding is too large to tell.
+/// for a held picture, or if that rounding is too large to tell.
 fn source_frame_at(range: &WantedRange, timeline_frame: FrameIdx) -> Option<FrameIdx> {
-    let (num, den) = (range.rate.num as FrameIdx, range.rate.den as FrameIdx);
-    if num <= 0 || den <= 0 || range.rounding == FrameIdx::MAX {
+    let Pace::Moving {
+        rate,
+        rounding: Rounding::Within(rounding),
+    } = range.pace
+    else {
+        return None;
+    };
+    let (num, den) = (rate.num as FrameIdx, rate.den as FrameIdx);
+    if num <= 0 || den <= 0 {
         return None;
     }
     Some(
         range.source_start
             + (timeline_frame - range.timeline_start)
-                .checked_sub(range.rounding)?
+                .checked_sub(rounding)?
                 .checked_mul(den)?
                 .div_euclid(num),
     )
@@ -1605,7 +1603,7 @@ fn walk_and_fill_paced(
         .collect();
     let mut strides: HashMap<MediaId, FrameIdx> = HashMap::new();
     for range in &window {
-        let stride = source_stride(target.frame_stride(), range.rate);
+        let stride = source_stride(target.frame_stride(), range.pace);
         strides
             .entry(range.media_id)
             .and_modify(|s| *s = (*s).min(stride))
@@ -1887,11 +1885,11 @@ fn keyframes_only_media(
             // Another speed: what was missing at the last one says nothing.
             pacing.presence.remove(&media_id);
         }
-        let rate = segment.rate;
-        let demand = if rate.num > 0 && rate.den > 0 {
-            speed * fps * rate.den as f64 / rate.num as f64
-        } else {
-            speed * fps
+        let demand = match segment.pace.rate() {
+            Some(rate) if rate.num > 0 && rate.den > 0 => {
+                speed * fps * rate.den as f64 / rate.num as f64
+            }
+            _ => speed * fps,
         };
         let predicted = pacing.fell_behind.contains(&(media_id, speed_key))
             || pacing
@@ -2377,7 +2375,7 @@ fn fill_segments(
         // proxy shows up on disk.
         let (path, is_proxy) = decode_path(item, ctx.proxy);
         // A frozen picture is never late: a skip left halfway would drop it.
-        if segment.rate.num == 0
+        if segment.pace == Pace::Held
             && let Some(od) = open.get_mut(&segment.media_id)
         {
             od.count_skipped_as_passed();

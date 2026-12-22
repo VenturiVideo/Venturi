@@ -598,22 +598,8 @@ fn collect_media_segments_stops_at_a_cyclic_compound_clip_instead_of_overflowing
 fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
     let (media_a, media_b) = two_media_ids();
     let segments = vec![
-        WantedRange {
-            media_id: media_a,
-            source_start: 0,
-            source_end: 44,
-            timeline_start: 100,
-            rate: Rational::new(1, 1),
-            rounding: 0,
-        },
-        WantedRange {
-            media_id: media_b,
-            source_start: 0,
-            source_end: 44,
-            timeline_start: 100,
-            rate: Rational::new(1, 1),
-            rounding: 0,
-        },
+        WantedRange::new(media_a, 0, 44, 100, Pace::moving(Rational::new(1, 1))),
+        WantedRange::new(media_b, 0, 44, 100, Pace::moving(Rational::new(1, 1))),
     ];
 
     let chunks = chunk_forward_segments_near_to_far(&segments);
@@ -643,14 +629,8 @@ fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
 #[test]
 fn chunk_behind_segments_near_to_far_splits_from_the_near_edge_without_gaps() {
     let (media_a, _) = two_media_ids();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 100,
-        source_end: 132, // 33 frames: 2 chunks of 15 + 1 of 3
-        timeline_start: 500,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    // 33 frames: 2 chunks of 15 + 1 of 3.
+    let segment = WantedRange::new(media_a, 100, 132, 500, Pace::moving(Rational::one()));
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
 
@@ -674,14 +654,7 @@ fn chunk_behind_segments_near_to_far_splits_from_the_near_edge_without_gaps() {
 #[test]
 fn chunk_behind_segments_near_to_far_keeps_a_short_segment_whole() {
     let (media_a, _) = two_media_ids();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 40,
-        source_end: 44,
-        timeline_start: 40,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    let segment = WantedRange::new(media_a, 40, 44, 40, Pace::moving(Rational::one()));
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
 
@@ -711,32 +684,11 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
 
     let chunks = vec![
         // media_a: entirely covered, must be discarded.
-        WantedRange {
-            media_id: media_a,
-            source_start: 118,
-            source_end: 132,
-            timeline_start: 118,
-            rate: Rational::one(),
-            rounding: 0,
-        },
+        WantedRange::new(media_a, 118, 132, 118, Pace::moving(Rational::one())),
         // media_b: only partially covered, stays.
-        WantedRange {
-            media_id: media_b,
-            source_start: 95,
-            source_end: 110,
-            timeline_start: 95,
-            rate: Rational::one(),
-            rounding: 0,
-        },
+        WantedRange::new(media_b, 95, 110, 95, Pace::moving(Rational::one())),
         // media_a: outside the cached interval, stays.
-        WantedRange {
-            media_id: media_a,
-            source_start: 50,
-            source_end: 64,
-            timeline_start: 50,
-            rate: Rational::one(),
-            rounding: 0,
-        },
+        WantedRange::new(media_a, 50, 64, 50, Pace::moving(Rational::one())),
     ];
 
     let remaining = without_already_cached_chunks(&caches, chunks);
@@ -1368,22 +1320,20 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
     // a tight budget or a shrinking window would do).
     let gap_at = advanced_next_frame - 3;
     let window = [
-        WantedRange {
-            media_id: media_a,
-            source_start: 0,
-            source_end: gap_at - 1,
-            timeline_start: 0,
-            rate: vv_core::Rational::one(),
-            rounding: 0,
-        },
-        WantedRange {
-            media_id: media_a,
-            source_start: gap_at + 1,
-            source_end: advanced_next_frame - 1,
-            timeline_start: gap_at + 1,
-            rate: vv_core::Rational::one(),
-            rounding: 0,
-        },
+        WantedRange::new(
+            media_a,
+            0,
+            gap_at - 1,
+            0,
+            Pace::moving(vv_core::Rational::one()),
+        ),
+        WantedRange::new(
+            media_a,
+            gap_at + 1,
+            advanced_next_frame - 1,
+            gap_at + 1,
+            Pace::moving(vv_core::Rational::one()),
+        ),
     ];
     caches.reconcile(0, &window, usize::MAX);
 
@@ -3163,14 +3113,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
     }
 
     let mut open: HashMap<MediaId, OpenDecoder> = HashMap::new();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 5,
-        source_end: 50,
-        timeline_start: 5,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    let segment = WantedRange::new(media_a, 5, 50, 5, Pace::moving(Rational::one()));
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
         project: &project,
@@ -3245,14 +3188,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
     // decode to reach it from the keyframe at 0.
     let frame_bytes = 320 * 240 * 3 / 2;
     let tight_budget = frame_bytes * 11;
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 80,
-        source_end: 90,
-        timeline_start: 80,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    let segment = WantedRange::new(media_a, 80, 90, 80, Pace::moving(Rational::one()));
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
         project: &project,
@@ -3344,14 +3280,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
     od.record_keyframe_landing(25, 25);
     open.insert(media_a, od);
 
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 24,
-        source_end: 34,
-        timeline_start: 24,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    let segment = WantedRange::new(media_a, 24, 34, 24, Pace::moving(Rational::one()));
     // Enough for the wanted stretch (11 frames) with plenty of margin, but
     // less than the estimated transit (24 frames): with budget=frame_bytes*20
     // the old check (estimated transit >= free space, even
@@ -3540,13 +3469,14 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         compound: None,
         folder: None,
     });
-    let range = |source_start, source_end| WantedRange {
-        media_id: media_a,
-        source_start,
-        source_end,
-        timeline_start: source_start,
-        rate: Rational::one(),
-        rounding: 0,
+    let range = |source_start, source_end| {
+        WantedRange::new(
+            media_a,
+            source_start,
+            source_end,
+            source_start,
+            Pace::moving(Rational::one()),
+        )
     };
     let segment = range(80, 90);
     let window = [range(60, 79), segment];
@@ -3602,14 +3532,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         compound: None,
         folder: None,
     });
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 10,
-        source_end: 60,
-        timeline_start: 10,
-        rate: Rational::one(),
-        rounding: 0,
-    };
+    let segment = WantedRange::new(media_a, 10, 60, 10, Pace::moving(Rational::one()));
     let target = LiveTarget::still(12);
     target.jumps.fetch_add(1, Ordering::Relaxed);
     let caches = SharedFrameCache::new();
@@ -4020,17 +3943,21 @@ fn bench_backward_scrub_with_proxy() {
 
 #[test]
 fn source_stride_follows_the_clip_rate_and_is_one_without_a_stride() {
-    assert_eq!(source_stride(2, Rational::one()), 2);
-    assert_eq!(source_stride(4, Rational::one()), 4);
+    assert_eq!(source_stride(2, Pace::moving(Rational::one())), 2);
+    assert_eq!(source_stride(4, Pace::moving(Rational::one())), 4);
     assert_eq!(
-        source_stride(2, Rational::new(2, 1)),
+        source_stride(2, Pace::moving(Rational::new(2, 1))),
         1,
         "25 fps media on 50 fps"
     );
-    assert_eq!(source_stride(4, Rational::new(2, 1)), 2);
-    assert_eq!(source_stride(2, Rational::new(1, 2)), 4, "a clip at 200%");
-    assert_eq!(source_stride(1, Rational::new(1, 2)), 1);
-    assert_eq!(source_stride(3, Rational::new(4, 5)), 3);
+    assert_eq!(source_stride(4, Pace::moving(Rational::new(2, 1))), 2);
+    assert_eq!(
+        source_stride(2, Pace::moving(Rational::new(1, 2))),
+        4,
+        "a clip at 200%"
+    );
+    assert_eq!(source_stride(1, Pace::moving(Rational::new(1, 2))), 1);
+    assert_eq!(source_stride(3, Pace::moving(Rational::new(4, 5))), 3);
 }
 
 /// 75 frames at 25 fps, cut at frame 0 of the timeline.
@@ -5154,9 +5081,16 @@ fn source_frame_at_never_goes_past_the_picture_of_a_nested_clip() {
                 let shown_at = |frame| inner.picture_frame_at(outer.picture_frame_at(frame));
                 let segments = collect_media_segments(&project, &root, from, from + 60);
                 for chunk in chunk_forward_segments_near_to_far(&segments) {
+                    let Pace::Moving {
+                        rounding: Rounding::Within(rounding),
+                        ..
+                    } = chunk.pace
+                    else {
+                        panic!("{:?}", chunk.pace);
+                    };
                     for frame in from..from + 60 {
                         let shown = shown_at(frame);
-                        let earliest = shown_at(frame - 2 * chunk.rounding - 1) - 1;
+                        let earliest = shown_at(frame - 2 * rounding - 1) - 1;
                         let found = source_frame_at(&chunk, frame).unwrap();
                         assert!(
                             (earliest..=shown).contains(&found),
@@ -5173,16 +5107,18 @@ fn source_frame_at_never_goes_past_the_picture_of_a_nested_clip() {
 fn a_rounding_too_large_to_tell_gives_no_source_frame() {
     let mut project = Project::default();
     let media_id = video_media(&mut project, 640, 360);
-    let range = |rounding| WantedRange {
-        media_id,
-        source_start: 60,
-        source_end: 120,
-        timeline_start: 20,
-        rate: Rational::new(1, 100),
-        rounding,
+    let range = |rounding| {
+        let pace = Pace::Moving {
+            rate: Rational::new(1, 100),
+            rounding,
+        };
+        WantedRange::new(media_id, 60, 120, 20, pace)
     };
-    assert_eq!(source_frame_at(&range(FrameIdx::MAX), 25), None);
-    assert_eq!(source_frame_at(&range(FrameIdx::MAX / 2), 25), None);
+    assert_eq!(source_frame_at(&range(Rounding::Unknown), 25), None);
+    assert_eq!(
+        source_frame_at(&range(Rounding::Within(FrameIdx::MAX / 2)), 25),
+        None
+    );
 }
 
 #[test]

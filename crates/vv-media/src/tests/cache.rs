@@ -54,14 +54,13 @@ fn shared_cache_reconcile_tier_a_drops_frames_outside_every_current_range() {
         cache.insert(media_a, idx, frame_of_size(4));
     }
     // Only 50 is inside the single interval wanted in this cycle.
-    let window = [WantedRange {
-        media_id: media_a,
-        source_start: 40,
-        source_end: 60,
-        timeline_start: 40,
-        rate: vv_core::Rational::one(),
-        rounding: 0,
-    }];
+    let window = [WantedRange::new(
+        media_a,
+        40,
+        60,
+        40,
+        Pace::moving(vv_core::Rational::one()),
+    )];
     cache.reconcile(50, &window, 1_000_000);
 
     assert_eq!(cache.cached_ranges(media_a), vec![(50, 50)]);
@@ -90,14 +89,13 @@ fn shared_cache_reconcile_tier_a_drops_media_entirely_outside_the_window() {
     cache.insert(media_b, 10, frame_of_size(4));
 
     // Only media_a shows up in the window of this cycle.
-    let window = [WantedRange {
-        media_id: media_a,
-        source_start: 0,
-        source_end: 20,
-        timeline_start: 0,
-        rate: vv_core::Rational::one(),
-        rounding: 0,
-    }];
+    let window = [WantedRange::new(
+        media_a,
+        0,
+        20,
+        0,
+        Pace::moving(vv_core::Rational::one()),
+    )];
     cache.reconcile(10, &window, 1_000_000);
 
     assert!(cache.contains(media_a, 10));
@@ -114,14 +112,13 @@ fn shared_cache_reconcile_tier_a_drops_media_entirely_outside_the_window() {
 fn shared_cache_reconcile_tier_b_evicts_by_distance_not_by_recency() {
     let (media_a, _) = two_media_ids();
     let cache = SharedFrameCache::new();
-    let window = [WantedRange {
-        media_id: media_a,
-        source_start: 0,
-        source_end: 99,
-        timeline_start: 0,
-        rate: vv_core::Rational::one(),
-        rounding: 0,
-    }];
+    let window = [WantedRange::new(
+        media_a,
+        0,
+        99,
+        0,
+        Pace::moving(vv_core::Rational::one()),
+    )];
     // Inserted first (the "least recent"), but it is the frame at the
     // playhead: it must survive.
     cache.insert(media_a, 0, frame_of_size(4));
@@ -146,22 +143,14 @@ fn shared_cache_reconcile_measures_distance_in_timeline_frames() {
     let (media_a, media_b) = two_media_ids();
     let cache = SharedFrameCache::new();
     let window = [
-        WantedRange {
-            media_id: media_a,
-            source_start: 0,
-            source_end: 99,
-            timeline_start: 0,
-            rate: vv_core::Rational::new(2, 1),
-            rounding: 0,
-        },
-        WantedRange {
-            media_id: media_b,
-            source_start: 0,
-            source_end: 99,
-            timeline_start: 0,
-            rate: vv_core::Rational::one(),
-            rounding: 0,
-        },
+        WantedRange::new(
+            media_a,
+            0,
+            99,
+            0,
+            Pace::moving(vv_core::Rational::new(2, 1)),
+        ),
+        WantedRange::new(media_b, 0, 99, 0, Pace::moving(vv_core::Rational::one())),
     ];
     // Frame 30 of A = timeline 60; frame 50 of B = timeline 50.
     cache.insert(media_a, 30, frame_of_size(4));
@@ -177,14 +166,13 @@ fn shared_cache_reconcile_measures_distance_in_timeline_frames() {
 fn shared_cache_reconcile_evicts_behind_the_playhead_before_ahead() {
     let (media_a, _) = two_media_ids();
     let cache = SharedFrameCache::new();
-    let window = [WantedRange {
-        media_id: media_a,
-        source_start: 0,
-        source_end: 99,
-        timeline_start: 0,
-        rate: vv_core::Rational::one(),
-        rounding: 0,
-    }];
+    let window = [WantedRange::new(
+        media_a,
+        0,
+        99,
+        0,
+        Pace::moving(vv_core::Rational::one()),
+    )];
     cache.insert(media_a, 40, frame_of_size(4));
     cache.insert(media_a, 70, frame_of_size(4));
 
@@ -199,27 +187,25 @@ fn wanted_range_seen_through_a_compound_clip_lands_on_the_outer_timeline() {
     let (media_a, media_b) = two_media_ids();
     // The compound clip shows nested frames from 10 at outer frame 100, each
     // nested frame lasting two outer ones.
-    let outer = WantedRange {
-        media_id: media_b,
-        source_start: 10,
-        source_end: 59,
-        timeline_start: 100,
-        rate: vv_core::Rational::new(2, 1),
-        rounding: 0,
-    };
-    let nested = WantedRange {
-        media_id: media_a,
-        source_start: 500,
-        source_end: 520,
-        timeline_start: 30,
-        rate: vv_core::Rational::one(),
-        rounding: 0,
-    };
+    let outer = WantedRange::new(
+        media_b,
+        10,
+        59,
+        100,
+        Pace::moving(vv_core::Rational::new(2, 1)),
+    );
+    let nested = WantedRange::new(
+        media_a,
+        500,
+        520,
+        30,
+        Pace::moving(vv_core::Rational::one()),
+    );
 
     let seen = nested.seen_through(&outer);
 
     assert_eq!(seen.timeline_start, 140);
-    assert_eq!(seen.rate, vv_core::Rational::new(2, 1));
+    assert_eq!(seen.pace.rate(), Some(vv_core::Rational::new(2, 1)));
     assert_eq!(seen.sub_range(505, 510).timeline_start, 150);
 }
 
@@ -517,38 +503,52 @@ fn ordered_cache_neighbours_match_the_probe_order() {
 #[test]
 fn a_freeze_frame_stays_one_through_a_compound_clip() {
     let (media_id, _) = two_media_ids();
-    let range = |num| WantedRange {
-        media_id,
-        source_start: 60,
-        source_end: 60,
-        timeline_start: 10,
-        rate: vv_core::Rational::new(num, 1),
-        rounding: 0,
+    let moving = |num| {
+        WantedRange::new(
+            media_id,
+            60,
+            60,
+            10,
+            Pace::moving(vv_core::Rational::new(num, 1)),
+        )
     };
-    for (nested, outer) in [(0, 2), (2, 0)] {
-        assert_eq!(range(nested).seen_through(&range(outer)).rate.num, 0);
-    }
-    assert_eq!(range(2).seen_through(&range(2)).rate.num, 4);
-    // A nested frame lasts two of the outer ones, plus one for the rounded start.
-    assert_eq!(range(2).seen_through(&range(2)).rounding, 3);
-    assert_eq!(range(2).seen_through(&range(1)).rounding, 0);
+    let held = WantedRange::new(media_id, 60, 60, 10, Pace::Held);
+    assert_eq!(held.seen_through(&moving(2)).pace, Pace::Held);
+    assert_eq!(moving(2).seen_through(&held).pace, Pace::Held);
+    assert_eq!(
+        moving(2).seen_through(&moving(2)).pace,
+        // A nested frame lasts two of the outer ones, plus one for the rounded start.
+        Pace::Moving {
+            rate: vv_core::Rational::new(4, 1),
+            rounding: Rounding::Within(3),
+        }
+    );
+    assert_eq!(
+        moving(2).seen_through(&moving(1)).pace,
+        Pace::moving(vv_core::Rational::new(2, 1))
+    );
 }
 
 #[test]
 fn a_rounding_too_large_to_tell_stays_so_through_any_clip() {
     let (media_id, _) = two_media_ids();
-    let at = |num, den| WantedRange {
-        media_id,
-        source_start: 0,
-        source_end: 60,
-        timeline_start: 0,
-        rate: vv_core::Rational::new(num, den),
-        rounding: 0,
+    let at = |num, den| {
+        WantedRange::new(
+            media_id,
+            0,
+            60,
+            0,
+            Pace::moving(vv_core::Rational::new(num, den)),
+        )
+    };
+    let rounding = |range: WantedRange| match range.pace {
+        Pace::Moving { rounding, .. } => rounding,
+        Pace::Held => panic!("held"),
     };
     let mut range = at(100, 1);
     for _ in 0..12 {
         range = range.seen_through(&at(100, 1));
     }
-    assert_eq!(range.rounding, FrameIdx::MAX);
-    assert_eq!(range.seen_through(&at(1, 100)).rounding, FrameIdx::MAX);
+    assert_eq!(rounding(range), Rounding::Unknown);
+    assert_eq!(rounding(range.seen_through(&at(1, 100))), Rounding::Unknown);
 }
