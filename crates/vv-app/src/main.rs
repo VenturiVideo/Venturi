@@ -714,7 +714,12 @@ impl VenturiApp {
     }
 
     fn preview_media(&mut self, media_id: MediaId) {
-        self.preview(&Browsed::Media(media_id));
+        let browsed = Browsed::Media(media_id);
+        self.preview(&browsed);
+        // An import does not take the viewer away from the timeline.
+        if self.browsing.is_some() {
+            self.browsing = Some(browsed);
+        }
     }
 
     /// Parts of the previewed pool media the timelines use, for the
@@ -785,6 +790,8 @@ impl VenturiApp {
         // open: the error must be seen here.
         if let Err(e) = vv_media::Decoder::open(&path) {
             self.preview_error = Some(e.to_string());
+            // Or the viewer would keep the old picture instead of the error.
+            self.last_viewer_frame_kind = None;
             return;
         }
         self.browsing_render_ahead = Some(self.spawn_browsing_render_ahead(item));
@@ -1013,6 +1020,7 @@ impl VenturiApp {
         self.browsing_render_ahead = None;
         self.preview_meta = None;
         self.preview_file = None;
+        self.preview_error = None;
         // The clock stayed at the preview position: force the seek to the
         // timeline playhead.
         self.last_synced_playhead = FrameIdx::MIN;

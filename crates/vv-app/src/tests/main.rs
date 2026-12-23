@@ -5985,3 +5985,43 @@ fn relinking_the_previewed_media_refreshes_the_preview() {
     app.redo();
     assert_eq!(app.browse_total_frames(), 25);
 }
+
+#[test]
+fn a_preview_that_does_not_decode_shows_its_error_instead_of_the_old_frame() {
+    let (dir, mut app, media_id) = browse_fixture("decodes.mp4");
+    let broken = dir.join("broken.mp4");
+    std::fs::write(&broken, b"not a video").unwrap();
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+
+    app.apply_relinks(vec![(
+        media_id,
+        broken,
+        Some(app.session.project.media_pool[media_id].meta.clone()),
+    )]);
+    app.wait_for_relink();
+    assert!(app.preview_error.is_some());
+    assert!(app.last_viewer_frame_kind.is_none());
+
+    app.undo();
+    assert!(app.preview_error.is_none());
+    assert!(app.browsing_render_ahead.is_some());
+}
+
+#[test]
+fn importing_while_browsing_moves_the_preview_to_the_new_media() {
+    let (dir, mut app, first) = browse_fixture("first.mp4");
+    let second_path = dir.join("second.mp4");
+    std::fs::copy(&app.session.project.media_pool[first].path, &second_path).unwrap();
+
+    app.import_media(second_path.clone());
+    let second = app.session.media_with_path(&second_path).unwrap();
+    assert_eq!(app.browsing, Some(Browsed::Media(second)));
+    app.seek_browse(10);
+    app.refresh_stale_preview();
+    assert_eq!(app.preview_file.as_ref().unwrap().0, second_path);
+    assert_eq!(app.browse_playhead, 10);
+
+    app.stop_browsing();
+    app.preview_media(first);
+    assert_eq!(app.browsing, None, "the timeline keeps the viewer");
+}

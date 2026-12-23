@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::{
@@ -252,25 +253,28 @@ fn used_ranges(project: &Project) -> impl Iterator<Item = (MediaId, (FrameIdx, F
 /// clips, held on the edges of the media.
 fn borrowed_ranges(project: &Project, track: &Track) -> Vec<(MediaId, (FrameIdx, FrameIdx))> {
     let mut ranges = Vec::new();
+    let mut windows = Vec::new();
     // The audio mix ignores the crossings.
     if track.kind != TrackKind::Video {
         return ranges;
     }
     for crossing in &track.crossings {
-        // A Smooth Cut only holds frames inside the trims.
-        if crossing.transition.kind == TransitionKind::SmoothCut {
-            continue;
-        }
         let Some((left, right)) = track.crossing_clips(crossing) else {
             continue;
         };
         let window = crossing.window(left, right);
+        // Where windows overlap `Track::crossing_at` shows the first crossing.
+        let hidden = windows.len();
+        windows.push(window.clone());
+        // A Smooth Cut only holds frames inside the trims.
+        if crossing.transition.kind == TransitionKind::SmoothCut {
+            continue;
+        }
         let cut = right.timeline_start;
         // Beyond the pair other clips are on screen.
         let start = window.start.max(left.timeline_start);
         let end = window.end.min(right.timeline_end());
-        // One frame inside the trim: at speeds over 1x a gap would show at the cut.
-        for (clip, start, end) in [(left, cut - 1, end), (right, start, cut + 1)] {
+        for (clip, borrowed) in [(left, cut..end), (right, start..cut)] {
             let ClipSource::Media(media) = clip.source else {
                 continue;
             };
@@ -278,14 +282,36 @@ fn borrowed_ranges(project: &Project, track: &Track) -> Vec<(MediaId, (FrameIdx,
                 .media_pool
                 .get(media)
                 .map_or(0, |item| item.meta.duration_frames);
-            if start >= end || duration <= 0 {
+            if duration <= 0 {
                 continue;
             }
             let source_at = |frame| clip.picture_frame_at(frame).clamp(0, duration - 1);
-            ranges.push((media, (source_at(start), source_at(end - 1) + 1)));
+            for part in subtract_ranges(borrowed, &windows[..hidden]) {
+                // At the cut, one frame inside the trim: at speeds over 1x a
+                // gap would show there.
+                let first = part.start - FrameIdx::from(part.start == cut);
+                let last = part.end - FrameIdx::from(part.end != cut);
+                ranges.push((media, (source_at(first), source_at(last) + 1)));
+            }
         }
     }
     ranges
+}
+
+fn subtract_ranges(range: Range<FrameIdx>, hidden: &[Range<FrameIdx>]) -> Vec<Range<FrameIdx>> {
+    let mut parts = vec![range];
+    parts.retain(|p| !p.is_empty());
+    for h in hidden {
+        if parts.iter().all(|p| h.end <= p.start || h.start >= p.end) {
+            continue;
+        }
+        parts = parts
+            .into_iter()
+            .flat_map(|p| [p.start..p.end.min(h.start), p.start.max(h.end)..p.end])
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    parts
 }
 
 fn used_range(clip: &Clip) -> (FrameIdx, FrameIdx) {

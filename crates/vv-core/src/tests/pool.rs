@@ -552,6 +552,44 @@ fn crossing_ranges_stay_within_the_media_and_the_pair() {
 }
 
 #[test]
+fn overlapping_crossings_count_only_the_one_on_screen() {
+    let (mut project, [left, middle]) = project_with_crossing(TransitionKind::Push, 400);
+    let mut item = media_item("/c.mp4");
+    item.meta.duration_frames = 400;
+    let last = project.media_pool.insert(item);
+    let track = first_track(&mut project);
+    // The middle clip is shorter than half of both windows together.
+    track.clips[1].timeline_len = 4;
+    let mut clip = track.clips[1].clone();
+    clip.id = ClipId(102);
+    clip.source = ClipSource::Media(last);
+    (clip.source_offset, clip.timeline_start, clip.timeline_len) = (100, 24, 20);
+    track.clips.push(clip);
+    let mut second = track.crossings[0].clone();
+    (second.left_clip, second.right_clip) = (ClipId(101), ClipId(102));
+    track.crossings.push(second);
+
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 67)]);
+    assert_eq!(used_source_ranges(&project, middle), vec![(92, 115)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(200, 239)]);
+
+    // Hidden in part.
+    first_track(&mut project).crossings[0].transition.duration = 4;
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 63)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(196, 239)]);
+
+    let track = first_track(&mut project);
+    track.crossings[0].transition.duration = 8;
+    track.crossings.reverse();
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 59)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(192, 239)]);
+    assert_eq!(
+        used_source_ranges_by_media(&project)[&last],
+        vec![(192, 239)]
+    );
+}
+
+#[test]
 fn crossings_that_show_nothing_past_the_trims_add_no_range() {
     let trimmed = |project: &Project, [left, right]: [MediaId; 2]| {
         assert_eq!(used_source_ranges(project, left), vec![(20, 59)]);
