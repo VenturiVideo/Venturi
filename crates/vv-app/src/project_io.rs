@@ -781,6 +781,7 @@ impl VenturiApp {
         self.media_pool_state.invalidate_offline();
         self.last_export_settings = None;
         self.preview_meta = None;
+        self.preview_file = None;
         self.preview_error = None;
         self.last_viewer_frame_kind = None;
         self.browsing_render_ahead = None;
@@ -1225,6 +1226,9 @@ impl VenturiApp {
             self.enqueue_media_background_jobs(media_id);
         }
         self.media_pool_state.invalidate_offline();
+        if matches!(&self.browsing, Some(Browsed::Media(id)) if relinked.contains(id)) {
+            self.refresh_preview();
+        }
         let relinked = relinked.len();
         self.relink_message = Some(match (&not_found, relinked) {
             (_, 0) => t!("project.relink_none").into_owned(),

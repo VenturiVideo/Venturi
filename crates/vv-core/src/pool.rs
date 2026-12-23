@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use crate::{
     Clip, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MediaFolder, MediaId, MediaItem,
-    Project, Timeline, TimelineId, TrackKind,
+    Project, Timeline, TimelineId, Track, TrackKind, TransitionKind,
 };
 
 /// Folders, timelines and media added to the project.
@@ -179,12 +179,12 @@ pub fn duplicate_timeline(
 }
 
 /// The source frame ranges (`in..out`, sorted, merged) of `media` that
-/// clips show in any timeline of the project.
+/// clips show in any timeline of the project, crossing transitions included.
 pub fn used_source_ranges(project: &Project, media: MediaId) -> Vec<(FrameIdx, FrameIdx)> {
     merge_ranges(
-        media_clips(project)
-            .filter(|(m, _, _)| *m == media)
-            .map(|(_, _, c)| used_range(c))
+        used_ranges(project)
+            .filter(|(m, _)| *m == media)
+            .map(|(_, range)| range)
             .collect(),
     )
 }
@@ -194,8 +194,8 @@ pub fn used_source_ranges_by_media(
     project: &Project,
 ) -> HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> {
     let mut by_media: HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
-    for (media, _, clip) in media_clips(project) {
-        by_media.entry(media).or_default().push(used_range(clip));
+    for (media, range) in used_ranges(project) {
+        by_media.entry(media).or_default().push(range);
     }
     by_media
         .into_iter()
@@ -235,6 +235,57 @@ fn media_clips(project: &Project) -> impl Iterator<Item = (MediaId, TrackKind, &
             ClipSource::Media(m) => Some((m, kind, c)),
             _ => None,
         })
+}
+
+fn used_ranges(project: &Project) -> impl Iterator<Item = (MediaId, (FrameIdx, FrameIdx))> {
+    let borrowed = project
+        .timelines
+        .values()
+        .flat_map(|t| &t.tracks)
+        .flat_map(|t| borrowed_ranges(project, t));
+    media_clips(project)
+        .map(|(media, _, c)| (media, used_range(c)))
+        .chain(borrowed)
+}
+
+/// What the crossing transitions of `track` show past the trim of their
+/// clips, held on the edges of the media.
+fn borrowed_ranges(project: &Project, track: &Track) -> Vec<(MediaId, (FrameIdx, FrameIdx))> {
+    let mut ranges = Vec::new();
+    // The audio mix ignores the crossings.
+    if track.kind != TrackKind::Video {
+        return ranges;
+    }
+    for crossing in &track.crossings {
+        // A Smooth Cut only holds frames inside the trims.
+        if crossing.transition.kind == TransitionKind::SmoothCut {
+            continue;
+        }
+        let Some((left, right)) = track.crossing_clips(crossing) else {
+            continue;
+        };
+        let window = crossing.window(left, right);
+        let cut = right.timeline_start;
+        // Beyond the pair other clips are on screen.
+        let start = window.start.max(left.timeline_start);
+        let end = window.end.min(right.timeline_end());
+        // One frame inside the trim: at speeds over 1x a gap would show at the cut.
+        for (clip, start, end) in [(left, cut - 1, end), (right, start, cut + 1)] {
+            let ClipSource::Media(media) = clip.source else {
+                continue;
+            };
+            let duration = project
+                .media_pool
+                .get(media)
+                .map_or(0, |item| item.meta.duration_frames);
+            if start >= end || duration <= 0 {
+                continue;
+            }
+            let source_at = |frame| clip.picture_frame_at(frame).clamp(0, duration - 1);
+            ranges.push((media, (source_at(start), source_at(end - 1) + 1)));
+        }
+    }
+    ranges
 }
 
 fn used_range(clip: &Clip) -> (FrameIdx, FrameIdx) {

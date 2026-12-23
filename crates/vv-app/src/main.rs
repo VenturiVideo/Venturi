@@ -299,6 +299,8 @@ struct VenturiApp {
     import_warnings: Vec<String>,
 
     preview_meta: Option<vv_core::MediaMeta>,
+    /// Path and content hash of the file the preview was opened on.
+    preview_file: Option<(PathBuf, u64)>,
     preview_error: Option<String>,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
@@ -541,6 +543,7 @@ impl Default for VenturiApp {
             take: None,
             import_warnings: Vec::new(),
             preview_meta: None,
+            preview_file: None,
             preview_error: None,
             video_texture_id: None,
             video_display_size: None,
@@ -759,6 +762,7 @@ impl VenturiApp {
         self.browse_audio_streams = meta.audio_stream_count();
         let has_video = meta.has_video;
         self.preview_meta = Some(meta);
+        self.preview_file = Some((path.clone(), item.content_hash));
         self.preview_error = None;
         self.browse_playhead = 0;
         self.browse_marks = transport::MarkRange::default();
@@ -784,6 +788,34 @@ impl VenturiApp {
             return;
         }
         self.browsing_render_ahead = Some(self.spawn_browsing_render_ahead(item));
+    }
+
+    /// Reopens the preview on the media's current file, keeping the playhead
+    /// and the marks.
+    fn refresh_preview(&mut self) {
+        let Some(browsed) = self.browsing.clone() else {
+            return;
+        };
+        let (playhead, marks) = (self.browse_playhead, self.browse_marks);
+        self.preview(&browsed);
+        self.browse_marks = marks;
+        self.seek_browse(playhead);
+    }
+
+    /// An undone or redone relink changes the file under the preview.
+    fn refresh_stale_preview(&mut self) {
+        if !matches!(self.browsing, Some(Browsed::Media(_))) {
+            return;
+        }
+        let stale = self
+            .browsing_item()
+            .zip(self.preview_file.as_ref())
+            .is_some_and(|(item, (path, hash))| {
+                item.compound.is_none() && (&item.path, item.content_hash) != (path, *hash)
+            });
+        if stale {
+            self.refresh_preview();
+        }
     }
 
     /// A timeline at the media fps with only it on top: the timeline frames
@@ -980,6 +1012,7 @@ impl VenturiApp {
         self.browsing = None;
         self.browsing_render_ahead = None;
         self.preview_meta = None;
+        self.preview_file = None;
         // The clock stayed at the preview position: force the seek to the
         // timeline playhead.
         self.last_synced_playhead = FrameIdx::MIN;
@@ -3254,6 +3287,7 @@ impl VenturiApp {
         if self.browsing.is_some() && self.browsing_item().is_none() {
             self.stop_browsing();
         }
+        self.refresh_stale_preview();
         self.leave_removed_timelines();
         self.media_pool_state.forget_removed(&self.session.project);
     }

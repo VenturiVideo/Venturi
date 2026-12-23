@@ -494,6 +494,85 @@ fn used_source_ranges_follow_speed_and_freeze() {
     );
 }
 
+/// Two adjacent clips of 20 frames at 2x, with a crossing of 8 on the cut:
+/// left shows `20..59` of its media, right `100..139`.
+fn project_with_crossing(
+    kind: TransitionKind,
+    duration_frames: FrameIdx,
+) -> (Project, [MediaId; 2]) {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let media = ["/a.mp4", "/b.mp4"].map(|path| {
+        let mut item = media_item(path);
+        item.meta.duration_frames = duration_frames;
+        project.media_pool.insert(item)
+    });
+    let clip = |id, media, source_offset, timeline_start| {
+        Clip::new(
+            ClipId(id),
+            ClipSource::Media(media),
+            source_offset,
+            timeline_start,
+            20,
+            Rational::one(),
+            Rational::new(2, 1),
+        )
+    };
+    let track = &mut project.timelines[timeline].tracks[0];
+    track.clips = vec![clip(100, media[0], 10, 0), clip(101, media[1], 50, 20)];
+    track.crossings[0].left_clip = ClipId(100);
+    track.crossings[0].right_clip = ClipId(101);
+    track.crossings[0].transition.kind = kind;
+    track.crossings[0].transition.duration = 8;
+    (project, media)
+}
+
+fn first_track(project: &mut Project) -> &mut Track {
+    &mut project.timelines.values_mut().next().unwrap().tracks[0]
+}
+
+#[test]
+fn used_source_ranges_include_what_a_crossing_shows_past_the_trims() {
+    let (project, [left, right]) = project_with_crossing(TransitionKind::CrossDissolve, 200);
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 67)]);
+    assert_eq!(used_source_ranges(&project, right), vec![(92, 139)]);
+    assert_eq!(used_source_ranges_by_media(&project)[&left], vec![(20, 67)]);
+}
+
+#[test]
+fn crossing_ranges_stay_within_the_media_and_the_pair() {
+    let (project, [left, _]) = project_with_crossing(TransitionKind::Push, 62);
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 62)]);
+
+    let (mut project, [left, right]) = project_with_crossing(TransitionKind::Push, 200);
+    let track = first_track(&mut project);
+    track.crossings[0].transition.duration = 100;
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 99)]);
+    assert_eq!(used_source_ranges(&project, right), vec![(60, 139)]);
+}
+
+#[test]
+fn crossings_that_show_nothing_past_the_trims_add_no_range() {
+    let trimmed = |project: &Project, [left, right]: [MediaId; 2]| {
+        assert_eq!(used_source_ranges(project, left), vec![(20, 59)]);
+        assert_eq!(used_source_ranges(project, right), vec![(100, 139)]);
+    };
+    let (project, media) = project_with_crossing(TransitionKind::SmoothCut, 200);
+    trimmed(&project, media);
+
+    let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).clips[1].timeline_start += 1;
+    trimmed(&project, media);
+
+    let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).kind = TrackKind::Audio;
+    trimmed(&project, media);
+
+    let (mut project, [left, _]) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).clips[0].freeze = Some(30);
+    assert_eq!(used_source_ranges(&project, left), vec![(30, 31)]);
+}
+
 #[test]
 fn used_source_ranges_by_media_matches_the_single_media_query() {
     let (mut project, timeline_item) = project_with_timeline_item();

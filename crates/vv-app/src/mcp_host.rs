@@ -461,6 +461,7 @@ impl VenturiApp {
         for event in events {
             self.handle_session_event(event);
         }
+        self.refresh_stale_preview();
         if let Some(id) =
             open_timeline.filter(|&id| self.session.project.timelines.contains_key(id))
         {

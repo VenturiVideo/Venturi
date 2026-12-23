@@ -5944,3 +5944,44 @@ fn the_playback_bar_shows_the_usage_of_the_previewed_media_only_when_enabled() {
     app.stop_browsing();
     assert!(app.browse_used_ranges().is_empty());
 }
+
+#[test]
+fn relinking_the_previewed_media_refreshes_the_preview() {
+    let (dir, mut app, media_id) = browse_fixture("relinked.mp4");
+    let old_path = app.session.project.media_pool[media_id].path.clone();
+    let shorter = dir.join("shorter.mp4");
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &shorter,
+    );
+    let old_total = app.browse_total_frames();
+    app.seek_browse(10);
+    app.browse_marks.set_in(5, old_total);
+    let marks = app.browse_marks;
+
+    app.apply_relinks(vec![(media_id, shorter.clone(), None)]);
+    app.wait_for_relink();
+
+    let previewed_path = |app: &VenturiApp| app.preview_file.as_ref().unwrap().0.clone();
+    assert_eq!(app.browse_total_frames(), 25);
+    assert_eq!(previewed_path(&app), shorter);
+    assert_eq!(app.browse_audio_streams, 0);
+    assert!(app.browsing_render_ahead.is_some());
+    assert_eq!((app.browse_playhead, app.browse_marks), (10, marks));
+
+    app.undo();
+    assert_eq!(app.browse_total_frames(), old_total);
+    assert_eq!(previewed_path(&app), old_path);
+
+    app.redo();
+    assert_eq!(app.browse_total_frames(), 25);
+}

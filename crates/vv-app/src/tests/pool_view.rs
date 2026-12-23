@@ -510,10 +510,14 @@ fn the_details_menu_offers_only_its_columns() {
     let mut pool = root_items(PoolLayout::Details);
     pool.columns = all_columns_shown();
     pool.frame(Vec::new(), false);
-    let header = pool.text(&t!("pool.duration")).unwrap();
+    let duration = t!("pool.duration");
+    let header = pool.text(&duration).unwrap();
     pool.right_click(header);
-    assert!(pool.text(&t!("pool.duration")).is_some());
+    let entry = pool.text(&duration).unwrap();
+    assert!(entry.y > header.y + HEADER_HEIGHT / 2.0, "the menu is open");
     assert_eq!(pool.text(&t!("pool.audio_uses")), None);
+    pool.click(entry);
+    assert!(!pool.columns.shown(PoolColumn::Duration));
 }
 
 #[test]
