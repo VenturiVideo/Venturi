@@ -7,7 +7,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use vv_core::{
     AudioEffectKind, ChannelStrip, ClipId, ClipSource, EffectId, Equalizer, FrameIdx, Keyframed,
@@ -2393,12 +2393,55 @@ pub fn render_stretched(window: &StretchedWindow, channels: u16, position: u64, 
     }
 }
 
+// Pause must invalidate an in-flight advance even if the sample did not change.
+#[derive(Default)]
+struct PlaybackClock(AtomicU64);
+
+impl PlaybackClock {
+    const PLAYING: u64 = 1 << 63;
+    const MAX_SAMPLE: u64 = Self::PLAYING - 1;
+
+    fn play(&self) {
+        self.0.fetch_or(Self::PLAYING, Ordering::Relaxed);
+    }
+
+    fn pause(&self) {
+        self.0.fetch_and(Self::MAX_SAMPLE, Ordering::Relaxed);
+    }
+
+    fn seek(&self, sample: u64) {
+        let _ = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                Some((state & Self::PLAYING) | sample.min(Self::MAX_SAMPLE))
+            });
+    }
+
+    fn position(&self) -> u64 {
+        self.0.load(Ordering::Relaxed) & Self::MAX_SAMPLE
+    }
+
+    fn playing_position(&self) -> Option<u64> {
+        let state = self.0.load(Ordering::Relaxed);
+        (state & Self::PLAYING != 0).then_some(state & Self::MAX_SAMPLE)
+    }
+
+    fn advance(&self, pos: u64, frames: u64) {
+        let next = pos.saturating_add(frames).min(Self::MAX_SAMPLE);
+        let _ = self.0.compare_exchange(
+            Self::PLAYING | pos,
+            Self::PLAYING | next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// Single cpal stream playing the current state. The position (timeline
 /// audio frame) is the playback clock.
 pub struct Mixer {
     _stream: cpal::Stream,
-    playing: Arc<AtomicBool>,
-    position: Arc<AtomicU64>,
+    clock: Arc<PlaybackClock>,
     pending: Arc<Mutex<Option<Arc<MixerState>>>>,
     /// Published states still referenced by the callback: keeping them here
     /// guarantees that the last drop (with deallocation) happens on the UI
@@ -2430,8 +2473,7 @@ impl Mixer {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let playing = Arc::new(AtomicBool::new(false));
-        let position = Arc::new(AtomicU64::new(0));
+        let clock = Arc::new(PlaybackClock::default());
         let initial = Arc::new(MixerState::new(
             Arc::new(MixSnapshot::empty(sample_rate, channels)),
             None,
@@ -2440,8 +2482,7 @@ impl Mixer {
         let peak_left_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let peak_right_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
 
-        let cb_playing = playing.clone();
-        let cb_position = position.clone();
+        let cb_clock = clock.clone();
         let cb_pending = pending.clone();
         let cb_peak_left = peak_left_bits.clone();
         let cb_peak_right = peak_right_bits.clone();
@@ -2462,8 +2503,9 @@ impl Mixer {
                         }
                         current = next;
                     }
-                    if cb_playing.load(Ordering::Relaxed) && current.mix.channels as usize == ch {
-                        let pos = cb_position.load(Ordering::Relaxed);
+                    if let Some(pos) = cb_clock.playing_position()
+                        && current.mix.channels as usize == ch
+                    {
                         let frames = (data.len() / ch) as u64;
                         let advance = match &current.stretched {
                             Some(window) => {
@@ -2480,13 +2522,7 @@ impl Mixer {
                                 frames
                             }
                         };
-                        // A seek that arrived during the mix wins over the advance.
-                        let _ = cb_position.compare_exchange(
-                            pos,
-                            pos + advance,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
+                        cb_clock.advance(pos, advance);
                     } else {
                         data.fill(0.0);
                     }
@@ -2502,8 +2538,7 @@ impl Mixer {
 
         Ok(Self {
             _stream: stream,
-            playing,
-            position,
+            clock,
             pending,
             retained: vec![initial],
             peak_left_bits,
@@ -2528,23 +2563,23 @@ impl Mixer {
     }
 
     pub fn play(&self) {
-        self.playing.store(true, Ordering::Relaxed);
+        self.clock.play();
     }
 
     pub fn pause(&self) {
-        self.playing.store(false, Ordering::Relaxed);
+        self.clock.pause();
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing.load(Ordering::Relaxed)
+        self.clock.playing_position().is_some()
     }
 
     pub fn seek(&self, timeline_sample: u64) {
-        self.position.store(timeline_sample, Ordering::Relaxed);
+        self.clock.seek(timeline_sample);
     }
 
     pub fn position(&self) -> u64 {
-        self.position.load(Ordering::Relaxed)
+        self.clock.position()
     }
 
     pub fn peak_linear_stereo(&self) -> (f32, f32) {

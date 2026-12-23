@@ -3009,3 +3009,29 @@ fn bench_resampled_audio() {
         }
     }
 }
+
+#[test]
+fn a_buffer_started_before_pause_cannot_move_the_paused_clock() {
+    let clock = PlaybackClock::default();
+    clock.seek(107);
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.pause();
+    clock.seek(start);
+    clock.advance(start, 1);
+    assert_eq!(clock.position(), 107);
+    assert_eq!(clock.playing_position(), None);
+    clock.play();
+    clock.advance(clock.playing_position().unwrap(), 1);
+    assert_eq!(clock.position(), 108);
+}
+
+#[test]
+fn a_seek_during_a_mix_wins_over_the_pending_advance() {
+    let clock = PlaybackClock::default();
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(320);
+    clock.advance(start, 16);
+    assert_eq!(clock.playing_position(), Some(320));
+}
