@@ -255,3 +255,27 @@ fn undo_and_redo_name_the_step() {
     assert_eq!(ok(&mut session, ToolCall::Redo)["redone"], "InsertClips");
     assert_eq!(error(&mut session, ToolCall::Redo), "nothing to redo");
 }
+
+#[test]
+fn an_import_cut_short_by_a_new_project_is_reported() {
+    let dir = test_dir("import-replaced");
+    let args = ImportMediaArgs {
+        paths: vec![clip_file(&dir, "a.mp4").display().to_string()],
+    };
+    let mut session = Session::default();
+    let call = ToolCall::ImportMedia(args);
+    let Dispatch::Deferred(pending) = dispatch(&mut session, call, Progress::default()) else {
+        panic!("expected a deferred call");
+    };
+
+    session.new_project();
+
+    let result = session
+        .tick()
+        .iter()
+        .find_map(|event| pending.resolve(&mut session, event));
+    assert_eq!(
+        result.unwrap().unwrap_err().0,
+        "the import was cancelled: another project was opened"
+    );
+}

@@ -56,6 +56,10 @@ pub enum SessionEvent {
         imported: Vec<MediaId>,
         errors: Vec<String>,
     },
+    /// The project was replaced before the import ended.
+    ImportCancelled {
+        job: JobId,
+    },
     /// Some imported media share a file name with pool media: the host
     /// decides with `finish_otio_import`.
     OtioNeedsDecision {
@@ -69,7 +73,8 @@ pub enum SessionEvent {
         job: JobId,
         error: String,
     },
-    /// The host dropped an import waiting for a decision.
+    /// The host dropped an import waiting for a decision, or the project was
+    /// replaced.
     OtioCancelled {
         job: JobId,
     },
@@ -384,6 +389,39 @@ impl Session {
             errors: running.errors,
         });
         self.start_next_import();
+    }
+
+    /// The project is being replaced: what is still running for it must not
+    /// end up in the next one. An export goes on, on its own copy.
+    pub(crate) fn drop_project_jobs(&mut self) {
+        self.cancel_relink();
+        let jobs = &mut self.jobs;
+        jobs.import_step = None;
+        for event in &mut jobs.events {
+            match *event {
+                SessionEvent::ImportFinished { job, .. } => {
+                    *event = SessionEvent::ImportCancelled { job }
+                }
+                SessionEvent::OtioImported { job, .. } => {
+                    *event = SessionEvent::OtioCancelled { job }
+                }
+                _ => {}
+            }
+        }
+        let imports = (jobs.import.take().map(|running| running.job).into_iter())
+            .chain(jobs.queued_imports.drain(..).map(|(job, _)| job))
+            .map(|job| SessionEvent::ImportCancelled { job });
+        let otio = (jobs.otio.take().map(|running| running.job).into_iter())
+            .chain(jobs.otio_merge.take().map(|(job, _)| job))
+            .map(|job| SessionEvent::OtioCancelled { job });
+        let relink = jobs
+            .relink
+            .take()
+            .map(|(job, _)| SessionEvent::RelinkFinished {
+                job,
+                end: RelinkEnd::Cancelled,
+            });
+        jobs.events.extend(imports.chain(otio).chain(relink));
     }
 
     /// Adds the timelines of an `.otio` file, named after it. `None` while

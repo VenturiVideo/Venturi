@@ -78,6 +78,13 @@ impl Pending {
                     json!({ "media": media, "errors": errors }),
                 )))
             }
+            (Pending::Import { job, .. }, SessionEvent::ImportCancelled { job: dropped })
+                if job == dropped =>
+            {
+                Some(Err(ToolError(
+                    "the import was cancelled: another project was opened".into(),
+                )))
+            }
             (Pending::Otio { job, .. }, SessionEvent::OtioImported { job: done, result })
                 if job == done =>
             {

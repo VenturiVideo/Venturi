@@ -207,6 +207,13 @@ fn project_copies_reuse_an_identical_file_and_never_overwrite_another() {
         dir.join("logo (2).png")
     );
     assert_eq!(std::fs::read(&first).unwrap(), b"logo");
+
+    std::fs::write(&other, b"icon").unwrap();
+    assert_eq!(
+        copy_for_project(&other, &dir, &|_| true).unwrap(),
+        dir.join("logo (3).png"),
+        "same size, other content"
+    );
 }
 
 fn wait_for_pending(library: &mut Library) {

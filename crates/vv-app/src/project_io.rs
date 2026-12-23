@@ -128,8 +128,12 @@ impl VenturiApp {
             E::ImportStarted { job } if !self.is_agent_job(job) => self.import_warnings.clear(),
             E::ImportStarted { .. } => {}
             E::MediaAdded { job, media_id } => {
+                // An agent may have undone the import meanwhile.
+                let Some(item) = self.session.project.media_pool.get(media_id) else {
+                    return;
+                };
                 if !self.is_agent_job(job) {
-                    let meta = self.session.project.media_pool[media_id].meta.clone();
+                    let meta = item.meta.clone();
                     if meta.has_video {
                         self.ensure_timeline_for(&meta, Some(job));
                     } else {
@@ -155,7 +159,7 @@ impl VenturiApp {
                     self.media_pool_state.select_only(imported);
                 }
             }
-            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } => {}
+            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } | E::ImportCancelled { .. } => {}
             E::OtioImported { job, result } => {
                 let by_agent = self.is_agent_job(job);
                 self.apply_otio_merged(result, by_agent)
