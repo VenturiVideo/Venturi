@@ -8,7 +8,7 @@ use crate::model::{
     ClipId, ClipSource, CrossTransition, EffectStack, FilterKind, FrameIdx, GAIN_DB_MAX,
     GAIN_DB_MIN, Interpolation, Keyframed, LinkGroupId, Marker, MarkerId, MediaId, MediaItem,
     MediaMeta, ProcessingPrecision, Project, Rational, Rgba, Timeline, TimelineId, TitleParams,
-    Track, TrackKind, Transform, TransformParam, Transition,
+    Track, TrackId, TrackKind, Transform, TransformParam, Transition,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -270,6 +270,8 @@ impl History {
 pub struct AddTrack {
     pub timeline: TimelineId,
     pub kind: TrackKind,
+    /// The same at every redo.
+    id: TrackId,
     /// Index assigned by `apply` (the last of `tracks` at that moment),
     /// known only afterwards.
     index: Option<usize>,
@@ -280,6 +282,7 @@ impl AddTrack {
         Self {
             timeline,
             kind,
+            id: TrackId::fresh(),
             index: None,
         }
     }
@@ -297,7 +300,10 @@ impl Command for AddTrack {
 
     fn apply(&mut self, project: &mut Project) {
         let tl = &mut project.timelines[self.timeline];
-        tl.tracks.push(Track::new(self.kind));
+        tl.tracks.push(Track {
+            id: self.id,
+            ..Track::new(self.kind)
+        });
         self.index = Some(tl.tracks.len() - 1);
     }
 

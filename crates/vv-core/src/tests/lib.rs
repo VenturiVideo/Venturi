@@ -276,9 +276,13 @@ fn add_track_appends_and_undo_removes_it() {
     );
     assert_eq!(project.timelines[timeline].tracks.len(), 3);
     assert_eq!(project.timelines[timeline].tracks[2].kind, TrackKind::Video);
+    let id = project.timelines[timeline].tracks[2].id;
 
     history.undo(&mut project);
     assert_eq!(project.timelines[timeline].tracks.len(), 2);
+
+    history.redo(&mut project);
+    assert_eq!(project.timelines[timeline].tracks[2].id, id);
 }
 
 #[test]

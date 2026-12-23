@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use vv_audio::recorder::{Recorder, Take};
-use vv_core::{Clip, ClipSource, CommandLabel, FrameIdx, Rational, TimelineId, TrackKind};
+use vv_core::{Clip, ClipSource, CommandLabel, FrameIdx, Rational, TimelineId, TrackId, TrackKind};
 use vv_media::audio_file::{AudioFileFormat, write_audio_file};
 
 use crate::VenturiApp;
@@ -28,7 +28,7 @@ struct TakeTarget {
     epoch: u64,
     timeline: TimelineId,
     start: FrameIdx,
-    tracks: Vec<usize>,
+    tracks: Vec<TrackId>,
     dir: PathBuf,
 }
 
@@ -84,14 +84,14 @@ const JUMP_SECS: f64 = 0.5;
 
 impl VenturiApp {
     /// The armed tracks of the open timeline a take can land on.
-    fn armed_tracks(&self) -> Vec<usize> {
+    fn armed_tracks(&self) -> Vec<TrackId> {
         let Some(timeline_id) = self.timeline_id else {
             return Vec::new();
         };
         self.session.project.timelines[timeline_id]
             .tracks_of_kind(TrackKind::Audio)
             .filter(|(_, t)| t.armed && !t.locked)
-            .map(|(i, _)| i)
+            .map(|(_, t)| t.id)
             .collect()
     }
 
@@ -147,7 +147,7 @@ impl VenturiApp {
         }
     }
 
-    /// The tracks of `target` still there.
+    /// The current indices of the tracks of `target` still there.
     fn remaining_tracks(&self, target: &TakeTarget) -> Vec<usize> {
         if target.epoch != self.session.epoch() {
             return Vec::new();
@@ -157,8 +157,8 @@ impl VenturiApp {
         };
         timeline
             .tracks_of_kind(TrackKind::Audio)
+            .filter(|(_, t)| target.tracks.contains(&t.id))
             .map(|(i, _)| i)
-            .filter(|i| target.tracks.contains(i))
             .collect()
     }
 
@@ -223,24 +223,30 @@ impl VenturiApp {
                     Some(t!("voiceover.kept_as_file", path = path.display()).into_owned());
             })
         } else {
-            self.place_take(target.timeline, target.start, &tracks, recorded)
+            self.place_take(
+                &target.dir,
+                target.timeline,
+                target.start,
+                &tracks,
+                recorded,
+            )
         };
         if let Err(e) = saved {
             self.project_error = Some(t!("voiceover.save_failed", error = e).into_owned());
         }
     }
 
-    /// Writes `recorded` into the project folder and puts it on `tracks`
+    /// Writes `recorded` into `dir` and puts it on `tracks`
     /// from `start`, overwriting what it meets, as one history step.
     fn place_take(
         &mut self,
+        dir: &Path,
         timeline: TimelineId,
         start: FrameIdx,
         tracks: &[usize],
         recorded: &Take,
     ) -> Result<(), String> {
-        let dir = self.recordings_dir().ok_or("the project has no folder")?;
-        let path = write_take(&dir, self.settings.recording_format, recorded)?;
+        let path = write_take(dir, self.settings.recording_format, recorded)?;
         let meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
 
         let group = self.session.history.begin_group();

@@ -84,7 +84,8 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
     app.session.set_path(Some(dir.join("project.vvproj")));
     let steps_before = app.session.history.labels().count();
 
-    app.place_take(timeline, 25, &[1], &one_second_take())
+    let recordings = app.recordings_dir().unwrap();
+    app.place_take(&recordings, timeline, 25, &[1], &one_second_take())
         .unwrap();
 
     let format = AudioFileFormat::resolve(None);
@@ -160,7 +161,7 @@ fn target(app: &VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
         epoch: app.session.epoch(),
         timeline,
         start: 25,
-        tracks: vec![1],
+        tracks: vec![app.session.project.timelines[timeline].tracks[1].id],
         dir: dir.join(RECORDINGS_DIR),
     }
 }
@@ -206,7 +207,7 @@ fn a_take_goes_only_on_the_tracks_still_there() {
     let (mut app, timeline) = app_with_armed_track();
     app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
     let mut target = target(&app, timeline, &dir);
-    target.tracks = vec![1, 2];
+    target.tracks.push(TrackId::fresh());
 
     app.save_take(&target, &one_second_take());
     assert_eq!(app.project_error, None);
@@ -219,7 +220,7 @@ fn a_take_goes_only_on_the_tracks_still_there() {
 
     app.session.history.undo(&mut app.session.project);
     std::fs::remove_dir_all(&target.dir).unwrap();
-    target.tracks = vec![2];
+    target.tracks.remove(0);
     app.save_take(&target, &one_second_take());
     assert_kept_only_as_file(&app, &dir);
 }
@@ -237,4 +238,49 @@ fn a_take_does_not_land_in_another_project_with_the_same_timeline_id() {
     assert_kept_only_as_file(&app, &dir);
     let track = &app.session.project.timelines[timeline].tracks[1];
     assert_eq!(track.clips.len(), 1);
+}
+
+#[test]
+fn a_take_follows_its_track_when_one_before_it_is_removed() {
+    let dir = temp_dir("shifted");
+    let (mut app, timeline) = app_with_armed_track();
+    let tracks = &mut app.session.project.timelines[timeline].tracks;
+    tracks.extend([Track::new(TrackKind::Audio), Track::new(TrackKind::Audio)]);
+    let (first, unarmed, third) = (tracks[1].id, tracks[2].id, tracks[3].id);
+    let mut target = target(&app, timeline, &dir);
+    target.tracks = vec![first, third];
+    assert_eq!(app.remaining_tracks(&target), [1, 3]);
+
+    app.session.history.do_command(
+        &mut app.session.project,
+        Box::new(vv_core::RemoveTrack::new(timeline, 1)),
+    );
+    assert_eq!(app.remaining_tracks(&target), [2], "still recording");
+    app.undo();
+    assert_eq!(app.remaining_tracks(&target), [1, 3]);
+    app.redo();
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    let clips: Vec<_> = app.session.project.timelines[timeline].tracks[1..]
+        .iter()
+        .map(|t| (t.id, t.clips.len()))
+        .collect();
+    assert_eq!(clips, [(unarmed, 0), (third, 1)]);
+}
+
+#[test]
+fn a_take_stays_in_the_folder_it_started_with() {
+    let dir = temp_dir("folder");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    let elsewhere = dir.join("Elsewhere");
+    app.settings.recording_dir = Some(elsewhere.clone());
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    assert_eq!(std::fs::read_dir(&target.dir).unwrap().count(), 1);
+    assert!(!elsewhere.exists());
 }

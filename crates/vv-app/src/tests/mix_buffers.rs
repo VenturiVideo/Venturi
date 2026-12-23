@@ -48,6 +48,7 @@ fn compound_project(path: &Path, secs: u32) -> (Project, MediaId, vv_core::Timel
         fps: vv_core::Rational::new(25, 1),
         resolution: (1, 1),
         tracks: vec![vv_core::Track {
+            id: vv_core::TrackId::fresh(),
             kind: vv_core::TrackKind::Audio,
             clips: vec![real_clip],
             muted: false,
