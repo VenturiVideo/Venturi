@@ -15,12 +15,21 @@ pub(crate) const RECORDINGS_DIR: &str = "Recordings";
 
 pub(crate) struct ActiveTake {
     recorder: Recorder,
-    timeline: TimelineId,
-    start: FrameIdx,
-    tracks: Vec<usize>,
+    target: TakeTarget,
     /// For the live waveform, see `extend_peaks`.
     peaks: Vec<f32>,
     peaked_frames: usize,
+}
+
+/// Where a take goes, as of its start: an undo or another project can
+/// remove it before the take ends.
+struct TakeTarget {
+    /// `Session::epoch`: another project can have the same timeline id.
+    epoch: u64,
+    timeline: TimelineId,
+    start: FrameIdx,
+    tracks: Vec<usize>,
+    dir: PathBuf,
 }
 
 /// Adds to `peaks` one peak (over every channel) per full block of
@@ -47,6 +56,26 @@ pub(crate) fn next_take_path(dir: &Path, format: AudioFileFormat) -> PathBuf {
         })
         .map(|name| dir.join(format!("{name}.{}", format.extension())))
         .expect("an unbounded range")
+}
+
+/// Writes `recorded` as the next take in `dir`.
+fn write_take(
+    dir: &Path,
+    format: Option<AudioFileFormat>,
+    recorded: &Take,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let format = AudioFileFormat::resolve(format);
+    let path = next_take_path(dir, format);
+    write_audio_file(
+        &path,
+        format,
+        &recorded.samples,
+        recorded.sample_rate,
+        recorded.channels,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 /// Past this distance between the playhead and the recorded time the
@@ -94,13 +123,20 @@ impl VenturiApp {
         let Some(timeline) = self.timeline_id.filter(|_| !tracks.is_empty()) else {
             return;
         };
+        let Some(dir) = self.recordings_dir() else {
+            return;
+        };
         match Recorder::start(self.settings.input_device.as_deref()) {
             Ok(recorder) => {
                 self.take = Some(ActiveTake {
                     recorder,
-                    timeline,
-                    start,
-                    tracks,
+                    target: TakeTarget {
+                        epoch: self.session.epoch(),
+                        timeline,
+                        start,
+                        tracks,
+                        dir,
+                    },
                     peaks: Vec::new(),
                     peaked_frames: 0,
                 });
@@ -111,29 +147,53 @@ impl VenturiApp {
         }
     }
 
+    /// The tracks of `target` still there.
+    fn remaining_tracks(&self, target: &TakeTarget) -> Vec<usize> {
+        if target.epoch != self.session.epoch() {
+            return Vec::new();
+        }
+        let Some(timeline) = self.session.project.timelines.get(target.timeline) else {
+            return Vec::new();
+        };
+        timeline
+            .tracks_of_kind(TrackKind::Audio)
+            .map(|(i, _)| i)
+            .filter(|i| target.tracks.contains(i))
+            .collect()
+    }
+
     /// Every frame: collects the microphone and ends the take once the
     /// playback stopped, left 1x or jumped.
     pub(crate) fn drive_take(&mut self) {
         self.timeline_state.can_record = self.recordings_dir().is_some();
         let playing = self.is_timeline_playing();
-        let Some(take) = &mut self.take else {
+        let Some(take) = &self.take else {
             self.timeline_state.recording = None;
             return;
         };
-        let fps = self.session.project.timelines[take.timeline].fps.as_f64();
+        let tracks = self.remaining_tracks(&take.target);
+        if tracks.is_empty() {
+            self.finish_take();
+            return;
+        }
+        let Some(take) = &mut self.take else {
+            return;
+        };
+        let target = &take.target;
+        let fps = self.session.project.timelines[target.timeline].fps.as_f64();
         let recorded = take.recorder.poll();
         extend_peaks(&mut take.peaks, &mut take.peaked_frames, recorded);
         let recorded = recorded.seconds();
-        let expected = take.start as f64 + recorded * fps;
+        let expected = target.start as f64 + recorded * fps;
         let jumped = (self.timeline_state.playhead as f64 - expected).abs() > JUMP_SECS * fps;
         let still = playing
             && self.playback_speed == 1.0
-            && self.timeline_id == Some(take.timeline)
+            && self.timeline_id == Some(target.timeline)
             && !jumped;
         if still {
             self.timeline_state.recording = Some(RecordingView {
-                start: take.start,
-                tracks: take.tracks.clone(),
+                start: target.start,
+                tracks,
                 peaks: take.peaks.clone(),
             });
         } else {
@@ -150,7 +210,22 @@ impl VenturiApp {
         if recorded.frames() == 0 {
             return;
         }
-        if let Err(e) = self.place_take(take.timeline, take.start, &take.tracks, &recorded) {
+        self.save_take(&take.target, &recorded);
+    }
+
+    fn save_take(&mut self, target: &TakeTarget, recorded: &Take) {
+        let tracks = self.remaining_tracks(target);
+        let saved = if tracks.is_empty() {
+            // Only the file: a history step would drop the redo steps that
+            // bring the timeline or the tracks back.
+            write_take(&target.dir, self.settings.recording_format, recorded).map(|path| {
+                self.project_error =
+                    Some(t!("voiceover.kept_as_file", path = path.display()).into_owned());
+            })
+        } else {
+            self.place_take(target.timeline, target.start, &tracks, recorded)
+        };
+        if let Err(e) = saved {
             self.project_error = Some(t!("voiceover.save_failed", error = e).into_owned());
         }
     }
@@ -165,17 +240,7 @@ impl VenturiApp {
         recorded: &Take,
     ) -> Result<(), String> {
         let dir = self.recordings_dir().ok_or("the project has no folder")?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let format = AudioFileFormat::resolve(self.settings.recording_format);
-        let path = next_take_path(&dir, format);
-        write_audio_file(
-            &path,
-            format,
-            &recorded.samples,
-            recorded.sample_rate,
-            recorded.channels,
-        )
-        .map_err(|e| e.to_string())?;
+        let path = write_take(&dir, self.settings.recording_format, recorded)?;
         let meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
 
         let group = self.session.history.begin_group();

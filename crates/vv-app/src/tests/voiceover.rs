@@ -153,3 +153,88 @@ fn the_live_waveform_grows_by_whole_blocks_as_the_take_arrives() {
     assert_eq!(peaks, [0.9, 0.19, 0.5]);
     assert_eq!(done, 30);
 }
+
+/// A take of the armed track, started in the open project.
+fn target(app: &VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
+    TakeTarget {
+        epoch: app.session.epoch(),
+        timeline,
+        start: 25,
+        tracks: vec![1],
+        dir: dir.join(RECORDINGS_DIR),
+    }
+}
+
+fn assert_kept_only_as_file(app: &VenturiApp, dir: &Path) {
+    let files: Vec<_> = std::fs::read_dir(dir.join(RECORDINGS_DIR))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let message = app.project_error.as_ref().unwrap();
+    assert!(message.contains(&files[0].display().to_string()));
+    assert!(
+        app.session
+            .project
+            .media_pool
+            .values()
+            .all(|m| m.path != files[0])
+    );
+}
+
+#[test]
+fn a_take_whose_timeline_was_undone_is_kept_as_a_file_and_redo_still_works() {
+    let dir = temp_dir("no-timeline");
+    let mut app = VenturiApp::default();
+    app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
+    let timeline = app.create_timeline("A".into(), Rational::new(25, 1), (64, 48));
+    app.open_timeline(timeline);
+    let target = target(&app, timeline, &dir);
+    assert_eq!(app.remaining_tracks(&target), [1]);
+
+    app.undo();
+    app.save_take(&target, &one_second_take());
+
+    assert_kept_only_as_file(&app, &dir);
+    app.redo();
+    assert!(app.session.project.timelines.contains_key(timeline));
+}
+
+#[test]
+fn a_take_goes_only_on_the_tracks_still_there() {
+    let dir = temp_dir("no-track");
+    let (mut app, timeline) = app_with_armed_track();
+    app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
+    let mut target = target(&app, timeline, &dir);
+    target.tracks = vec![1, 2];
+
+    app.save_take(&target, &one_second_take());
+    assert_eq!(app.project_error, None);
+    assert_eq!(
+        app.session.project.timelines[timeline].tracks[1]
+            .clips
+            .len(),
+        3
+    );
+
+    app.session.history.undo(&mut app.session.project);
+    std::fs::remove_dir_all(&target.dir).unwrap();
+    target.tracks = vec![2];
+    app.save_take(&target, &one_second_take());
+    assert_kept_only_as_file(&app, &dir);
+}
+
+#[test]
+fn a_take_does_not_land_in_another_project_with_the_same_timeline_id() {
+    let dir = temp_dir("other-project");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    let same_ids = app.session.project.clone();
+    app.session.replace_project(same_ids, None);
+
+    app.save_take(&target, &one_second_take());
+
+    assert_kept_only_as_file(&app, &dir);
+    let track = &app.session.project.timelines[timeline].tracks[1];
+    assert_eq!(track.clips.len(), 1);
+}
