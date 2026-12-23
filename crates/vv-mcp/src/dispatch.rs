@@ -98,7 +98,7 @@ impl Pending {
                 SessionEvent::OtioNeedsDecision { job: waiting },
             ) if job == waiting => {
                 // Resolved by the `OtioImported` this produces.
-                session.finish_otio_import(Some(*reuse_existing_media));
+                session.finish_otio_import(*job, Some(*reuse_existing_media));
                 None
             }
             (Pending::Otio { job, .. }, SessionEvent::OtioFailed { job: failed, error })

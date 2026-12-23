@@ -426,7 +426,7 @@ fn otio_import_asks_before_reusing_media_with_the_same_name() {
     assert!(result.folder.is_some());
 
     let pool_len = source.project.media_pool.len();
-    source.import_otio(&otio).unwrap();
+    let job = source.import_otio(&otio).unwrap();
     assert!(
         source.import_otio(&otio).is_none(),
         "one OTIO import at a time"
@@ -436,8 +436,8 @@ fn otio_import_asks_before_reusing_media_with_the_same_name() {
         events.as_slice(),
         [SessionEvent::OtioNeedsDecision { .. }]
     ));
-    assert_eq!(source.otio_awaiting_decision(), Some(("edit", 1)));
-    source.finish_otio_import(Some(true));
+    assert_eq!(source.otio_awaiting_decision(), Some((job, "edit", 1)));
+    source.finish_otio_import(job, Some(true));
     let Some(SessionEvent::OtioImported { result, .. }) = source.tick().pop() else {
         panic!("the import ends at the next tick");
     };
@@ -638,6 +638,30 @@ fn an_import_does_not_land_in_the_next_project() {
     assert_eq!(cancelled, [running, queued]);
     assert!(session.project.media_pool.is_empty());
     assert!(!session.has_unsaved_changes());
+}
+
+#[test]
+fn a_late_otio_decision_does_not_complete_the_next_projects_import() {
+    let dir = test_dir("otio-late-decision");
+    let a = clip_file(&dir, "a.mp4");
+    let mut session = Session::default();
+    session.import_media(vec![a.clone()]);
+    run_jobs(&mut session);
+    let media = session.media_with_path(&a).unwrap();
+    let timeline = add_timeline(&mut session);
+    insert_whole(&mut session, timeline, media, 0);
+    let otio = dir.join("edit.otio");
+    vv_core::export_otio(&session.project, timeline, &otio, None).unwrap();
+    let old = session.import_otio(&otio).unwrap();
+    run_jobs(&mut session);
+
+    session.replace_project(session.project.clone(), None);
+    let new = session.import_otio(&otio).unwrap();
+    run_jobs(&mut session);
+    session.finish_otio_import(old, Some(true));
+
+    assert!(session.tick().is_empty());
+    assert_eq!(session.otio_awaiting_decision(), Some((new, "edit", 1)));
 }
 
 #[test]

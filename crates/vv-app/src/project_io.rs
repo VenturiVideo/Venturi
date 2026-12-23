@@ -649,8 +649,12 @@ impl VenturiApp {
 
     /// Completes the import waiting for the reuse-media dialog (`None`:
     /// cancelled).
-    pub(crate) fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        self.session.finish_otio_import(reuse_existing);
+    pub(crate) fn finish_otio_import(
+        &mut self,
+        job: vv_session::JobId,
+        reuse_existing: Option<bool>,
+    ) {
+        self.session.finish_otio_import(job, reuse_existing);
         self.process_session_events();
     }
 
@@ -673,7 +677,7 @@ impl VenturiApp {
     }
 
     pub(crate) fn show_otio_merge_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some((name, matches)) = self.session.otio_awaiting_decision() else {
+        let Some((job, name, matches)) = self.session.otio_awaiting_decision() else {
             return;
         };
         let name = name.to_owned();
@@ -701,7 +705,7 @@ impl VenturiApp {
             choice = Some(None);
         }
         if let Some(choice) = choice {
-            self.finish_otio_import(choice);
+            self.finish_otio_import(job, choice);
         }
     }
 

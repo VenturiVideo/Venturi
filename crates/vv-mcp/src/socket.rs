@@ -152,8 +152,10 @@ async fn accept(
                 Ok((stream, _)) => stream,
                 // Out of file descriptors, it fails again at once.
                 Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    continue;
+                    tokio::select! {
+                        _ = &mut stop => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
+                    }
                 }
             },
         };

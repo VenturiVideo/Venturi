@@ -140,6 +140,7 @@ struct RunningOtio {
     name: String,
     probed: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<Result<OtioImport, String>>,
 }
 
@@ -396,6 +397,9 @@ impl Session {
     pub(crate) fn drop_project_jobs(&mut self) {
         self.cancel_relink();
         let jobs = &mut self.jobs;
+        if let Some(running) = &jobs.otio {
+            running.cancel.store(true, Ordering::Relaxed);
+        }
         jobs.import_step = None;
         for event in &mut jobs.events {
             match *event {
@@ -436,12 +440,13 @@ impl Session {
             .map_or_else(|| "OTIO".into(), |s| s.to_string_lossy().into_owned());
         let probed = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
         let path = path.to_path_buf();
         let waker = self.waker.clone();
         let handle = std::thread::spawn({
-            let (probed, total) = (probed.clone(), total.clone());
+            let (probed, total, cancel) = (probed.clone(), total.clone(), cancel.clone());
             move || {
-                let result = read_otio(&path, &probed, &total);
+                let result = read_otio(&path, &probed, &total, &cancel);
                 waker.wake();
                 result
             }
@@ -451,6 +456,7 @@ impl Session {
             name,
             probed,
             total,
+            cancel,
             handle,
         });
         Some(job)
@@ -464,18 +470,19 @@ impl Session {
         Some((running.probed.load(Ordering::Relaxed).min(total), total))
     }
 
-    /// Name of the import waiting for `finish_otio_import`, and how many of
+    /// The import waiting for `finish_otio_import`, its name, and how many of
     /// its media match pool media by file name.
-    pub fn otio_awaiting_decision(&self) -> Option<(&str, usize)> {
-        let (_, merge) = self.jobs.otio_merge.as_ref()?;
-        Some((&merge.name, merge.matches.len()))
+    pub fn otio_awaiting_decision(&self) -> Option<(JobId, &str, usize)> {
+        let (job, merge) = self.jobs.otio_merge.as_ref()?;
+        Some((*job, &merge.name, merge.matches.len()))
     }
 
-    /// Completes the import waiting for a decision: `Some(true)` reuses the
+    /// Completes import `job` if it is the one waiting for a decision (a
+    /// late answer may be about a replaced project): `Some(true)` reuses the
     /// pool media with the same file name, `Some(false)` imports them all,
     /// `None` drops the import. The outcome comes from the next `tick`.
-    pub fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        let Some((job, merge)) = self.jobs.otio_merge.take() else {
+    pub fn finish_otio_import(&mut self, job: JobId, reuse_existing: Option<bool>) {
+        let Some((_, merge)) = self.jobs.otio_merge.take_if(|(waiting, _)| *waiting == job) else {
             return;
         };
         let event = match reuse_existing {
@@ -790,7 +797,13 @@ impl Session {
     }
 }
 
-fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<OtioImport, String> {
+/// Once `cancel` is set it probes nothing more; the result is dropped anyway.
+fn read_otio(
+    path: &Path,
+    probed: &AtomicUsize,
+    total: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> Result<OtioImport, String> {
     let value: serde_json::Value = std::fs::read_to_string(path)
         .map_err(vv_core::OtioError::from)
         .and_then(|text| Ok(serde_json::from_str(&text)?))
@@ -798,6 +811,9 @@ fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<O
     total.store(vv_core::media_url_count(&value), Ordering::Relaxed);
     let measure = |title: &vv_core::TitleParams| vv_render::text::title_metrics(title);
     let mut probe = |media_path: &Path| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let result = vv_media::probe_media(media_path)
             .map_err(|e| e.to_string())
             .map(|meta| (meta, vv_media::content_fingerprint(media_path).unwrap_or(0)));
@@ -808,3 +824,7 @@ fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<O
     vv_core::project_from_otio(&value, base_dir, &mut probe, Some(&measure))
         .map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+#[path = "tests/jobs.rs"]
+mod tests;

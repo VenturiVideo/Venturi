@@ -636,6 +636,9 @@ fn same_content(a: &Path, b: &Path, progress: &dyn Fn(u64) -> bool) -> Result<bo
     };
     let (mut left, mut right) = (open(a)?, open(b)?);
     loop {
+        if !progress(0) {
+            return Err(format!("{}: cancelled", a.display()));
+        }
         let x = left
             .fill_buf()
             .map_err(|e| format!("{}: {e}", a.display()))?;
@@ -651,9 +654,6 @@ fn same_content(a: &Path, b: &Path, progress: &dyn Fn(u64) -> bool) -> Result<bo
         }
         left.consume(len);
         right.consume(len);
-        if !progress(0) {
-            return Err(format!("{}: cancelled", a.display()));
-        }
     }
 }
 
