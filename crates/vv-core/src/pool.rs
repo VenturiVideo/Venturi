@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
+use crate::edit::merge_ranges;
 use crate::{
     Clip, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MediaFolder, MediaId, MediaItem,
     Project, Timeline, TimelineId, Track, TrackKind, TransitionKind,
@@ -185,8 +186,7 @@ pub fn used_source_ranges(project: &Project, media: MediaId) -> Vec<(FrameIdx, F
     merge_ranges(
         used_ranges(project)
             .filter(|(m, _)| *m == media)
-            .map(|(_, range)| range)
-            .collect(),
+            .map(|(_, range)| range),
     )
 }
 
@@ -319,18 +319,6 @@ fn used_range(clip: &Clip) -> (FrameIdx, FrameIdx) {
         Some(frame) => (frame, frame + 1),
         None => (clip.source_in(), clip.source_out()),
     }
-}
-
-fn merge_ranges(mut ranges: Vec<(FrameIdx, FrameIdx)>) -> Vec<(FrameIdx, FrameIdx)> {
-    ranges.sort_unstable();
-    let mut merged: Vec<(FrameIdx, FrameIdx)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
 }
 
 /// Renames a compound pool item together with its timeline.
