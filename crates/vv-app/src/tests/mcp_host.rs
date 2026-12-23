@@ -360,3 +360,53 @@ fn an_agent_undoing_the_open_timeline_closes_it() {
     assert_eq!(app.timeline_id, None);
     app.transport_state();
 }
+
+#[test]
+fn an_agent_undoing_the_open_timeline_stops_playback_and_clears_the_viewer() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    app.open_timeline(first);
+    app.timeline_audio().play();
+    app.playback_speed = 2.0;
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert!(!app.is_timeline_playing());
+    assert_eq!(app.playback_speed, 1.0);
+    assert!(app.last_viewer_frame_kind.is_none());
+}
+
+#[test]
+fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
+    let (_dir_path, path) = video_file("undone.mp4");
+    let (mut app, handle, ctx) = attached();
+    let job = app.session.import_media(vec![path]);
+    app.wait_for_import();
+    let media_id = app.session.project.media_pool.keys().next().unwrap();
+    let timeline_id = app.timeline_id.unwrap();
+    app.mcp.as_ref().unwrap().shared.ui().events_for_ui = vec![
+        SessionEvent::MediaAdded { job, media_id },
+        SessionEvent::ImportFinished {
+            job,
+            imported: vec![media_id],
+            errors: Vec::new(),
+        },
+        SessionEvent::OtioImported {
+            job,
+            result: vv_session::OtioMerged {
+                timelines: vec![timeline_id],
+                added_media: vec![media_id],
+                folder: None,
+                warnings: Vec::new(),
+            },
+        },
+    ];
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert!(app.session.project.media_pool.is_empty());
+    assert_eq!(app.timeline_id, None);
+    assert_eq!(app.browsing, None);
+    assert!(app.media_pool_state.selected.is_empty());
+}

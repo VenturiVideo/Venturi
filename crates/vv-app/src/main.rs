@@ -3265,6 +3265,14 @@ impl VenturiApp {
                     self.timeline_id = None;
                     self.timeline_state = timeline_ui::TimelineState::default();
                     self.active_clip = None;
+                    // While browsing, the audio and the frame are the preview's.
+                    if self.browsing.is_none() {
+                        if let Some(audio) = &mut self.timeline_audio {
+                            audio.pause();
+                        }
+                        self.reset_playback_speed_to_normal();
+                        self.last_viewer_frame_kind = None;
+                    }
                     return;
                 }
             }
