@@ -454,22 +454,7 @@ impl Decoder {
 
     /// The frame `landing` names, converted, without handing it out: it stays
     /// the next one `next_frame` gives or a skip drops. Costs no decoding, the
-    /// seek already did it.
-    pub fn landing_frame(
-        &mut self,
-    ) -> Result<Option<(FrameIdx, Arc<FrameYuv420>)>, crate::MediaError> {
-        if let Some(frame) = self.still_image.clone() {
-            return Ok(Some((self.synthetic_idx, frame)));
-        }
-        let Some((idx, mut raw)) = self.pending.take() else {
-            return Ok(None);
-        };
-        let converted = self.convert(&mut raw);
-        self.pending = Some((idx, raw));
-        Ok(Some((idx, converted?)))
-    }
-
-    /// Like `landing_frame`, on the GPU with `set_keep_on_gpu`.
+    /// seek already did it. On the GPU with `set_keep_on_gpu`.
     pub fn landing_any_frame(
         &mut self,
     ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {

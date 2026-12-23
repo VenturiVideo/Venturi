@@ -880,12 +880,15 @@ fn a_low_priority_lease_leaves_half_of_the_budget_to_the_others() {
 }
 
 #[test]
-fn landing_frame_is_the_keyframe_and_still_comes_out_of_next_frame() {
+fn landing_any_frame_is_the_keyframe_and_still_comes_out_of_next_frame() {
     let (_dir, path) = make_test_clip_with_gop_and_bframes("landing_frame.mp4", 4, 25, 2);
     let mut decoder = Decoder::open(&path).unwrap();
     decoder.seek_to_time(60.0 / 25.0).unwrap();
 
-    let (idx, frame) = decoder.landing_frame().unwrap().expect("a landing");
+    let (idx, frame) = decoder.landing_any_frame().unwrap().expect("a landing");
+    let DecodedFrame::Cpu(frame) = frame else {
+        panic!("kept on the GPU without asking");
+    };
     assert_eq!(idx, 50, "the keyframe before frame 60");
     assert_eq!(decoder.landing(), Some(50));
     let (next_idx, next) = decoder.next_frame().unwrap().unwrap();
@@ -894,10 +897,10 @@ fn landing_frame_is_the_keyframe_and_still_comes_out_of_next_frame() {
 }
 
 #[test]
-fn landing_frame_is_none_without_a_seek_pending() {
+fn landing_any_frame_is_none_without_a_seek_pending() {
     let (_dir, path) = make_test_clip_with_gop_and_bframes("landing_none.mp4", 1, 25, 0);
     let mut decoder = Decoder::open(&path).unwrap();
-    assert!(decoder.landing_frame().unwrap().is_none());
+    assert!(decoder.landing_any_frame().unwrap().is_none());
 }
 
 #[test]

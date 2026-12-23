@@ -843,8 +843,8 @@ impl Command for SetClipsDisplayColor {
     }
 }
 
-/// Inserts a clip into a track at a position. If it overlaps existing clips,
-/// those underneath are moved right (insert, not overwrite).
+/// Inserts a clip into a track. It must not overlap the others: the caller
+/// makes room first (see `make_room_for_ranges`).
 #[derive(Debug)]
 pub struct InsertClip {
     pub timeline: TimelineId,

@@ -1,9 +1,5 @@
 _version: 2
 
-transcript.title:
-  en: "Transcript"
-  it: "Trascrizione"
-
 transcript.no_timeline:
   en: "Open a timeline to read what it says."
   it: "Apri una timeline per leggere cosa dice."

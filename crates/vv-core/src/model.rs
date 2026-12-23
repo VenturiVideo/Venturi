@@ -2672,7 +2672,6 @@ impl MultibandCompressor {
         threshold_offset_db: 0.0,
         output_db: 0.0,
     };
-    pub const CROSSOVER_RANGE_HZ: (f32, f32) = (20.0, 20_000.0);
     pub const THRESHOLD_OFFSET_RANGE_DB: (f32, f32) = (-24.0, 24.0);
     pub const OUTPUT_RANGE_DB: (f32, f32) = (-12.0, 12.0);
 

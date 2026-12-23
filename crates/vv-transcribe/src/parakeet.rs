@@ -12,7 +12,7 @@ use ort::value::{OwnedTensorArrayData, Tensor};
 
 use crate::SAMPLE_RATE;
 use crate::chunks;
-use crate::ctc::FrameWord;
+use crate::ctc::{FrameWord, softmax_max};
 
 pub use crate::Device;
 
@@ -492,16 +492,6 @@ fn words(tokens: &[Emitted], vocab: &[String]) -> Vec<FrameWord> {
     }
     finish(&mut open);
     words
-}
-
-fn softmax_max(logits: &[f32]) -> (usize, f32) {
-    let (best, max) = logits
-        .iter()
-        .copied()
-        .enumerate()
-        .fold((0, f32::MIN), |a, (i, v)| if v > a.1 { (i, v) } else { a });
-    let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
-    (best, 1.0 / sum)
 }
 
 fn argmax(values: &[f32]) -> usize {
