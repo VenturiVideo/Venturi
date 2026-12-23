@@ -56,6 +56,7 @@ fn compound_project(path: &Path, secs: u32) -> (Project, MediaId, vv_core::Timel
             crossings: Vec::new(),
             mix: Default::default(),
             armed: Default::default(),
+            take: None,
         }],
         markers: Vec::new(),
         master: Default::default(),

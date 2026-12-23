@@ -2,9 +2,12 @@
 //! onto the armed tracks, over whatever is there.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vv_audio::recorder::{Recorder, Take};
-use vv_core::{Clip, ClipSource, CommandLabel, FrameIdx, Rational, TimelineId, TrackKind};
+use vv_core::{
+    Clip, ClipSource, CommandLabel, FrameIdx, Rational, Timeline, TimelineId, TrackKind,
+};
 use vv_media::audio_file::{AudioFileFormat, write_audio_file};
 
 use crate::VenturiApp;
@@ -28,7 +31,8 @@ struct TakeTarget {
     epoch: u64,
     timeline: TimelineId,
     start: FrameIdx,
-    tracks: Vec<usize>,
+    /// `Track::take` of its tracks.
+    id: u64,
     dir: PathBuf,
 }
 
@@ -76,6 +80,16 @@ fn write_take(
     )
     .map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+/// Marks `tracks` as the ones of a new take, and returns its id.
+fn mark_take(timeline: &mut Timeline, tracks: &[usize]) -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    for &track in tracks {
+        timeline.tracks[track].take = Some(id);
+    }
+    id
 }
 
 /// Past this distance between the playhead and the recorded time the
@@ -128,13 +142,14 @@ impl VenturiApp {
         };
         match Recorder::start(self.settings.input_device.as_deref()) {
             Ok(recorder) => {
+                let id = mark_take(&mut self.session.project.timelines[timeline], &tracks);
                 self.take = Some(ActiveTake {
                     recorder,
                     target: TakeTarget {
                         epoch: self.session.epoch(),
                         timeline,
                         start,
-                        tracks,
+                        id,
                         dir,
                     },
                     peaks: Vec::new(),
@@ -156,9 +171,11 @@ impl VenturiApp {
             return Vec::new();
         };
         timeline
-            .tracks_of_kind(TrackKind::Audio)
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.take == Some(target.id))
             .map(|(i, _)| i)
-            .filter(|i| target.tracks.contains(i))
             .collect()
     }
 

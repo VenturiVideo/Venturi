@@ -155,12 +155,12 @@ fn the_live_waveform_grows_by_whole_blocks_as_the_take_arrives() {
 }
 
 /// A take of the armed track, started in the open project.
-fn target(app: &VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
+fn target(app: &mut VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
     TakeTarget {
         epoch: app.session.epoch(),
         timeline,
         start: 25,
-        tracks: vec![1],
+        id: mark_take(&mut app.session.project.timelines[timeline], &[1]),
         dir: dir.join(RECORDINGS_DIR),
     }
 }
@@ -189,7 +189,7 @@ fn a_take_whose_timeline_was_undone_is_kept_as_a_file_and_redo_still_works() {
     app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
     let timeline = app.create_timeline("A".into(), Rational::new(25, 1), (64, 48));
     app.open_timeline(timeline);
-    let target = target(&app, timeline, &dir);
+    let target = target(&mut app, timeline, &dir);
     assert_eq!(app.remaining_tracks(&target), [1]);
 
     app.undo();
@@ -201,34 +201,54 @@ fn a_take_whose_timeline_was_undone_is_kept_as_a_file_and_redo_still_works() {
 }
 
 #[test]
-fn a_take_goes_only_on_the_tracks_still_there() {
-    let dir = temp_dir("no-track");
+fn a_take_follows_its_track_when_others_are_removed() {
+    let dir = temp_dir("track-shift");
     let (mut app, timeline) = app_with_armed_track();
     app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
-    let mut target = target(&app, timeline, &dir);
-    target.tracks = vec![1, 2];
+    let mut add_audio = || {
+        vv_core::edit::add_track(
+            &mut app.session.project,
+            &mut app.session.history,
+            timeline,
+            TrackKind::Audio,
+        )
+    };
+    let (recorded, last) = (add_audio(), add_audio());
+    let mut target = target(&mut app, timeline, &dir);
+    target.id = mark_take(&mut app.session.project.timelines[timeline], &[recorded]);
+    let remove = |app: &mut VenturiApp, track| {
+        app.session.history.do_command(
+            &mut app.session.project,
+            Box::new(vv_core::RemoveTrack::new(timeline, track)),
+        );
+    };
 
+    remove(&mut app, last);
+    remove(&mut app, 1);
     app.save_take(&target, &one_second_take());
+    let tracks = &app.session.project.timelines[timeline].tracks;
+    assert_eq!(tracks[recorded - 1].clips.len(), 1);
     assert_eq!(app.project_error, None);
-    assert_eq!(
-        app.session.project.timelines[timeline].tracks[1]
-            .clips
-            .len(),
-        3
-    );
-
-    app.session.history.undo(&mut app.session.project);
     std::fs::remove_dir_all(&target.dir).unwrap();
-    target.tracks = vec![2];
+    app.undo();
+    app.undo();
+    app.undo();
+    assert_eq!(app.remaining_tracks(&target), [recorded]);
+
+    remove(&mut app, recorded);
     app.save_take(&target, &one_second_take());
     assert_kept_only_as_file(&app, &dir);
+    let tracks = &app.session.project.timelines[timeline].tracks;
+    assert!(tracks[recorded].clips.is_empty(), "the track after it");
+    app.undo();
+    assert_eq!(app.remaining_tracks(&target), [recorded]);
 }
 
 #[test]
 fn a_take_does_not_land_in_another_project_with_the_same_timeline_id() {
     let dir = temp_dir("other-project");
     let (mut app, timeline) = app_with_armed_track();
-    let target = target(&app, timeline, &dir);
+    let target = target(&mut app, timeline, &dir);
     let same_ids = app.session.project.clone();
     app.session.replace_project(same_ids, None);
 

@@ -395,6 +395,7 @@ fn video_track(clips: Vec<Clip>) -> Track {
         crossings: Vec::new(),
         mix: Default::default(),
         armed: Default::default(),
+        take: None,
     }
 }
 
@@ -450,6 +451,7 @@ fn crossing_offsets_clear_a_zoomed_clip_fully_off_screen() {
         }],
         mix: Default::default(),
         armed: Default::default(),
+        take: None,
     };
     let timeline = Timeline {
         name: "t".into(),
