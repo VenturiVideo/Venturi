@@ -84,7 +84,8 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
     app.session.set_path(Some(dir.join("project.vvproj")));
     let steps_before = app.session.history.labels().count();
 
-    app.place_take(timeline, 25, &[1], &one_second_take())
+    let recordings = app.recordings_dir().unwrap();
+    app.place_take(&recordings, timeline, 25, &[1], &one_second_take())
         .unwrap();
 
     let format = AudioFileFormat::resolve(None);
@@ -162,6 +163,30 @@ fn target(app: &mut VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget 
         id: mark_take(&mut app.session.project.timelines[timeline], &[1]),
         dir: dir.join(RECORDINGS_DIR),
     }
+}
+
+#[test]
+fn a_take_lands_in_the_folder_it_started_with() {
+    let dir = temp_dir("folder-changed");
+    let (mut app, timeline) = app_with_armed_track();
+    app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
+    let target = target(&mut app, timeline, &dir);
+
+    app.settings.recording_dir = None;
+    assert!(app.recordings_dir().is_none());
+    app.save_take(&target, &one_second_take());
+
+    assert!(app.project_error.is_none(), "{:?}", app.project_error);
+    let clips = &app.session.project.timelines[timeline].tracks[1].clips;
+    let recorded = clips
+        .iter()
+        .find_map(|c| match c.source {
+            ClipSource::Media(id) => Some(&app.session.project.media_pool[id].path),
+            _ => None,
+        })
+        .expect("the take is on its track");
+    assert!(recorded.exists());
+    assert_eq!(recorded.parent(), Some(target.dir.as_path()));
 }
 
 fn assert_kept_only_as_file(app: &VenturiApp, dir: &Path) {

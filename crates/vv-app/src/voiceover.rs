@@ -237,24 +237,30 @@ impl VenturiApp {
                     Some(t!("voiceover.kept_as_file", path = path.display()).into_owned());
             })
         } else {
-            self.place_take(target.timeline, target.start, &tracks, recorded)
+            self.place_take(
+                &target.dir,
+                target.timeline,
+                target.start,
+                &tracks,
+                recorded,
+            )
         };
         if let Err(e) = saved {
             self.project_error = Some(t!("voiceover.save_failed", error = e).into_owned());
         }
     }
 
-    /// Writes `recorded` into the project folder and puts it on `tracks`
+    /// Writes `recorded` into `dir` and puts it on `tracks`
     /// from `start`, overwriting what it meets, as one history step.
     fn place_take(
         &mut self,
+        dir: &Path,
         timeline: TimelineId,
         start: FrameIdx,
         tracks: &[usize],
         recorded: &Take,
     ) -> Result<(), String> {
-        let dir = self.recordings_dir().ok_or("the project has no folder")?;
-        let path = write_take(&dir, self.settings.recording_format, recorded)?;
+        let path = write_take(dir, self.settings.recording_format, recorded)?;
         let meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
 
         let group = self.session.history.begin_group();
