@@ -451,6 +451,8 @@ impl VenturiApp {
         if self.session.epoch() != self.seen_epoch {
             self.reset_for_replaced_project();
         }
+        // An undo by the agent can remove what the UI has open.
+        self.forget_removed_entities();
         let (events, open_timeline) = {
             let mut ui = shared.ui();
             (

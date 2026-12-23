@@ -348,3 +348,15 @@ fn editors_are_not_pumped_after_the_agent_replaced_the_project() {
     assert!(!slot.in_ui);
     assert_eq!(slot.session.history.labels().count(), 0);
 }
+
+#[test]
+fn an_agent_undoing_the_open_timeline_closes_it() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    app.open_timeline(first);
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert_eq!(app.timeline_id, None);
+    app.transport_state();
+}
