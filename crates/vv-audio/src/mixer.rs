@@ -2410,11 +2410,18 @@ impl PlaybackClock {
     }
 
     fn seek(&self, sample: u64) {
-        let _ = self
-            .0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-                Some((state & Self::PLAYING) | sample.min(Self::MAX_SAMPLE))
-            });
+        let sample = sample.min(Self::MAX_SAMPLE);
+        let mut state = self.0.load(Ordering::Relaxed);
+        loop {
+            let next = (state & Self::PLAYING) | sample;
+            match self
+                .0
+                .compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     fn position(&self) -> u64 {
@@ -2426,14 +2433,21 @@ impl PlaybackClock {
         (state & Self::PLAYING != 0).then_some(state & Self::MAX_SAMPLE)
     }
 
-    fn advance(&self, pos: u64, frames: u64) {
+    fn commit_buffer(&self, pos: u64, frames: u64, data: &mut [f32]) {
         let next = pos.saturating_add(frames).min(Self::MAX_SAMPLE);
-        let _ = self.0.compare_exchange(
-            Self::PLAYING | pos,
-            Self::PLAYING | next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        if self
+            .0
+            .compare_exchange(
+                Self::PLAYING | pos,
+                Self::PLAYING | next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            // Resume will render these samples again if pause won the race.
+            data.fill(0.0);
+        }
     }
 }
 
@@ -2522,7 +2536,7 @@ impl Mixer {
                                 frames
                             }
                         };
-                        cb_clock.advance(pos, advance);
+                        cb_clock.commit_buffer(pos, advance, data);
                     } else {
                         data.fill(0.0);
                     }
