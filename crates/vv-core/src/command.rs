@@ -1084,6 +1084,16 @@ pub enum SpeedFit {
     ResizeTo { from: FrameIdx, to: FrameIdx },
 }
 
+/// Puts back the tracks of `before`, except for their `take`: a recording
+/// started after the snapshot goes on.
+fn restore_tracks(timeline: &mut Timeline, before: &[Track]) {
+    let mut tracks = before.to_vec();
+    for (track, live) in tracks.iter_mut().zip(&timeline.tracks) {
+        track.take = live.take;
+    }
+    timeline.tracks = tracks;
+}
+
 /// Constant speed of `Media` clips (the caller passes whole linked groups):
 /// `source_in` and `timeline_start` stay put, see `SpeedFit` for the rest.
 #[derive(Debug)]
@@ -1177,7 +1187,7 @@ impl Command for SetClipSpeed {
     }
 
     fn undo(&self, project: &mut Project) {
-        project.timelines[self.timeline].tracks = self.before.clone();
+        restore_tracks(&mut project.timelines[self.timeline], &self.before);
     }
 }
 
@@ -1234,7 +1244,7 @@ impl Command for SetClipFreeze {
     }
 
     fn undo(&self, project: &mut Project) {
-        project.timelines[self.timeline].tracks = self.before.clone();
+        restore_tracks(&mut project.timelines[self.timeline], &self.before);
     }
 }
 

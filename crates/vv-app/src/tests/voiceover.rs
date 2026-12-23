@@ -154,7 +154,6 @@ fn the_live_waveform_grows_by_whole_blocks_as_the_take_arrives() {
     assert_eq!(done, 30);
 }
 
-/// A take of the armed track, started in the open project.
 fn target(app: &mut VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
     TakeTarget {
         epoch: app.session.epoch(),

@@ -62,7 +62,6 @@ pub(crate) fn next_take_path(dir: &Path, format: AudioFileFormat) -> PathBuf {
         .expect("an unbounded range")
 }
 
-/// Writes `recorded` as the next take in `dir`.
 fn write_take(
     dir: &Path,
     format: Option<AudioFileFormat>,
@@ -82,7 +81,6 @@ fn write_take(
     Ok(path)
 }
 
-/// Marks `tracks` as the ones of a new take, and returns its id.
 fn mark_take(timeline: &mut Timeline, tracks: &[usize]) -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -162,7 +160,6 @@ impl VenturiApp {
         }
     }
 
-    /// The tracks of `target` still there.
     fn remaining_tracks(&self, target: &TakeTarget) -> Vec<usize> {
         if target.epoch != self.session.epoch() {
             return Vec::new();

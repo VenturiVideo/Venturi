@@ -333,3 +333,33 @@ fn a_speed_on_a_frozen_clip_unfreezes_it_within_the_media() {
         "source 150..200 at half speed"
     );
 }
+
+#[test]
+fn undoing_a_speed_or_a_freeze_keeps_the_take_started_after_it() {
+    let (mut project, tl, media) = setup(&[TrackKind::Video, TrackKind::Audio]);
+    let a = add(&mut project, tl, 0, media, (0, 40), 0);
+    let clips = vec![(0, a)];
+    let double = Rational::new(2, 1);
+    let commands: [Box<dyn Command>; 2] = [
+        Box::new(SetClipSpeed::new(
+            tl,
+            clips.clone(),
+            double,
+            false,
+            SpeedFit::Ripple,
+        )),
+        Box::new(SetClipFreeze::new(tl, clips, Some(15))),
+    ];
+    for command in commands {
+        let label = command.label();
+        let mut history = History::default();
+        project.timelines[tl].tracks[1].take = None;
+        history.do_command(&mut project, command);
+        project.timelines[tl].tracks[1].take = Some(7);
+
+        history.undo(&mut project);
+        let tracks = &project.timelines[tl].tracks;
+        assert_eq!(tracks[1].take, Some(7), "{label:?}");
+        assert_eq!(tracks[0].take, None, "{label:?}");
+    }
+}
