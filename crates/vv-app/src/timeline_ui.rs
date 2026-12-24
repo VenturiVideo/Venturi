@@ -564,6 +564,15 @@ impl TimelineState {
             .map(|(_, markers)| markers)
     }
 
+    /// Forgets the markers once the clip selection changed, and the deleted
+    /// ones: their ids get reused.
+    fn prune_marker_selection(&mut self, timeline: &vv_core::Timeline) {
+        self.marker_selection.take_if(|(clips, markers)| {
+            markers.retain(|&id| timeline.marker(id).is_some());
+            markers.is_empty() || *clips != self.selected
+        });
+    }
+
     /// A single clip (or none), for "selection follows playhead".
     pub fn set_single_selection(&mut self, clip: Option<ClipKey>) {
         self.set_selection(clip.into_iter().collect(), clip);
@@ -2089,6 +2098,7 @@ pub fn show_timeline(
         .collect();
     let track_locked = |track_index: usize| track_flags.get(track_index).is_some_and(|f| f.locked);
     state.drop_locked(&project.timelines[timeline_id]);
+    state.prune_marker_selection(&project.timelines[timeline_id]);
 
     let total_secs = (max_end_frames as f64 / fps + TRAILING_MARGIN_SECS).max(MIN_TIMELINE_SECS);
     // At low zoom the natural content is narrower than the panel: we force
