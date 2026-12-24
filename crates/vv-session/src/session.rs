@@ -154,6 +154,7 @@ impl Session {
         self.path = path;
         self.epoch += 1;
         self.mark_saved();
+        self.detach_jobs_from_replaced_project();
     }
 
     /// Adds a timeline and its media pool entry, through which it can be

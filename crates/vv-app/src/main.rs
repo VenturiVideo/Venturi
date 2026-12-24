@@ -3235,7 +3235,7 @@ impl VenturiApp {
     /// Drops the UI's references to timelines, media and folders gone from
     /// the project, e.g. by undoing the import or the timeline that
     /// created them.
-    fn forget_removed_entities(&mut self) {
+    pub(crate) fn forget_removed_entities(&mut self) {
         if self.browsing.is_some() && self.browsing_item().is_none() {
             self.stop_browsing();
         }
@@ -3275,6 +3275,14 @@ impl VenturiApp {
                     self.timeline_id = None;
                     self.timeline_state = timeline_ui::TimelineState::default();
                     self.active_clip = None;
+                    // While browsing, the audio and the frame are the preview's.
+                    if self.browsing.is_none() {
+                        if let Some(audio) = &mut self.timeline_audio {
+                            audio.pause();
+                        }
+                        self.reset_playback_speed_to_normal();
+                        self.last_viewer_frame_kind = None;
+                    }
                     return;
                 }
             }

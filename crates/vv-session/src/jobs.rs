@@ -83,6 +83,17 @@ pub enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    /// What to report once the project it happened in is replaced: the ids
+    /// of an import can match unrelated entities of the new one.
+    pub fn after_project_replaced(self) -> Self {
+        match self {
+            Self::OtioImported { job, .. } => Self::OtioCancelled { job },
+            event => event,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OtioMerged {
     /// The first one is the natural one to open.
@@ -172,6 +183,38 @@ pub fn file_label(path: &Path) -> String {
 }
 
 impl Session {
+    /// Imports go on into the new project; what they and the other jobs hold
+    /// of the old one is dropped, its ids can match unrelated entities.
+    pub(crate) fn detach_jobs_from_replaced_project(&mut self) {
+        if let Some(import) = &mut self.jobs.import {
+            import.imported.clear();
+            import.folders.clear();
+        }
+        for (_, files) in &mut self.jobs.queued_imports {
+            for (_, folder) in files {
+                *folder = None;
+            }
+        }
+        self.jobs.import_step = None;
+        self.cancel_relink();
+        // Not left to `poll_relink`: it may have finished already.
+        if let Some((job, _)) = self.jobs.relink.take() {
+            self.jobs.events.push(SessionEvent::RelinkFinished {
+                job,
+                end: RelinkEnd::Cancelled,
+            });
+        }
+        self.jobs.events = std::mem::take(&mut self.jobs.events)
+            .into_iter()
+            .map(SessionEvent::after_project_replaced)
+            .collect();
+        // Still asked without matches: the import can be declined.
+        if let Some((job, mut merge)) = self.jobs.otio_merge.take() {
+            merge.matches = self.media_with_same_name(&merge.imported.project);
+            self.jobs.otio_merge = Some((job, merge));
+        }
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = waker;
     }

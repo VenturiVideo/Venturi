@@ -128,8 +128,12 @@ impl VenturiApp {
             E::ImportStarted { job } if !self.is_agent_job(job) => self.import_warnings.clear(),
             E::ImportStarted { .. } => {}
             E::MediaAdded { job, media_id } => {
+                // An agent's undo can remove the media while the event is queued.
+                let Some(item) = self.session.project.media_pool.get(media_id) else {
+                    return;
+                };
                 if !self.is_agent_job(job) {
-                    let meta = self.session.project.media_pool[media_id].meta.clone();
+                    let meta = item.meta.clone();
                     if meta.has_video {
                         self.ensure_timeline_for(&meta, Some(job));
                     } else {
@@ -140,13 +144,14 @@ impl VenturiApp {
             }
             E::ImportFinished {
                 job,
-                imported,
+                mut imported,
                 errors,
             } => {
                 // Everything was already in the pool: nothing started.
                 if (imported.is_empty() && errors.is_empty()) || self.is_agent_job(job) {
                     return;
                 }
+                imported.retain(|&id| self.session.project.media_pool.contains_key(id));
                 self.import_warnings = errors;
                 if let Some(&last) = imported.last() {
                     self.preview_media(last);
@@ -662,7 +667,11 @@ impl VenturiApp {
             return;
         }
         self.import_warnings = result.warnings.iter().map(otio_warning_text).collect();
-        if let Some(&timeline_id) = result.timelines.first() {
+        if let Some(&timeline_id) = result
+            .timelines
+            .iter()
+            .find(|&&id| self.session.project.timelines.contains_key(id))
+        {
             self.open_timeline(timeline_id);
             self.spawn_render_ahead_if_needed(timeline_id);
         }
@@ -675,8 +684,13 @@ impl VenturiApp {
         let name = name.to_owned();
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::new("otio_merge")).show(ui.ctx(), |ui| {
-            ui.heading(t!("project.otio_media_exist"));
-            ui.label(t!("project.otio_media_exist_detail", count = matches));
+            // None are left once the project is replaced meanwhile.
+            if matches > 0 {
+                ui.heading(t!("project.otio_media_exist"));
+                ui.label(t!("project.otio_media_exist_detail", count = matches));
+            } else {
+                ui.heading(t!("project.otio_import_confirm"));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
@@ -685,7 +699,7 @@ impl VenturiApp {
                 {
                     choice = Some(Some(false));
                 }
-                if ui.button(t!("project.otio_use_existing")).clicked() {
+                if matches > 0 && ui.button(t!("project.otio_use_existing")).clicked() {
                     choice = Some(Some(true));
                 }
                 if ui.button(t!("common.cancel")).clicked() {

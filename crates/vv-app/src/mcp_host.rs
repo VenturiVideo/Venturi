@@ -49,11 +49,13 @@ struct UiSide {
     mid_gesture: bool,
     modal_open: bool,
     state: vv_mcp::GuiState,
-    /// Events the host ticked, for the UI's next frame.
-    events_for_ui: Vec<SessionEvent>,
-    /// Events the UI ticked, for the calls waiting on them.
-    events_for_host: Vec<SessionEvent>,
-    open_timeline: Option<TimelineId>,
+    /// Events the host ticked, for the UI's next frame, each with the
+    /// `Session::epoch` its ids belong to.
+    events_for_ui: Vec<(u64, SessionEvent)>,
+    /// Events the UI ticked, for the calls waiting on them, with their epoch.
+    events_for_host: Vec<(u64, SessionEvent)>,
+    /// Asked for by the agent, with the `Session::epoch` the id belongs to.
+    open_timeline: Option<(u64, TimelineId)>,
     screenshots: Vec<(Reply, Instant)>,
     /// Jobs the agent started: their outcome does not move the user's view.
     agent_jobs: HashSet<JobId>,
@@ -203,8 +205,13 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
                 !ui.mid_gesture && !ui.modal_open
             };
             pending.poll(session, can_edit);
-            for event in &events {
-                pending.resolve(session, event);
+            for (epoch, event) in events {
+                let event = if epoch == session.epoch() {
+                    event
+                } else {
+                    event.after_project_replaced()
+                };
+                pending.resolve(session, &event);
             }
             // Only for the calls waiting on jobs: otherwise the UI ticks.
             // Not mid-gesture: the imports it applies would land in the
@@ -214,7 +221,11 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
                 for event in &ticked {
                     pending.resolve(session, event);
                 }
-                shared.ui().events_for_ui.extend(ticked);
+                let epoch = session.epoch();
+                shared
+                    .ui()
+                    .events_for_ui
+                    .extend(ticked.into_iter().map(|event| (epoch, event)));
             }
         }
         let mid_gesture = shared.ui().mid_gesture;
@@ -295,7 +306,7 @@ fn handle_request(
         }
         ToolCall::SetActiveTimeline(args) => {
             let result = vv_mcp::parse_timeline_id(&session.project, &args.timeline_id).map(|id| {
-                shared.ui().open_timeline = Some(id);
+                shared.ui().open_timeline = Some((session.epoch(), id));
                 ToolOutput::json(serde_json::json!({ "active_timeline": args.timeline_id }))
             });
             return reply(request, result);
@@ -451,6 +462,8 @@ impl VenturiApp {
         if self.session.epoch() != self.seen_epoch {
             self.reset_for_replaced_project();
         }
+        // An undo by the agent can remove what the UI has open.
+        self.forget_removed_entities();
         let (events, open_timeline) = {
             let mut ui = shared.ui();
             (
@@ -458,12 +471,16 @@ impl VenturiApp {
                 ui.open_timeline.take(),
             )
         };
-        for event in events {
-            self.handle_session_event(event);
+        for (epoch, event) in events {
+            // Ids of a replaced project can match unrelated entities of this
+            // one. The end of an export has none, and resumes the proxies.
+            if epoch == self.seen_epoch || matches!(event, SessionEvent::ExportFinished { .. }) {
+                self.handle_session_event(event);
+            }
         }
-        if let Some(id) =
-            open_timeline.filter(|&id| self.session.project.timelines.contains_key(id))
-        {
+        if let Some((_, id)) = open_timeline.filter(|&(epoch, id)| {
+            epoch == self.seen_epoch && self.session.project.timelines.contains_key(id)
+        }) {
             self.stop_browsing();
             self.open_timeline(id);
             self.spawn_render_ahead_if_needed(id);
@@ -540,7 +557,8 @@ impl VenturiApp {
     /// Events the UI ticked also go to the agent's calls waiting on them.
     pub(crate) fn mcp_session_event(&mut self, event: &SessionEvent) {
         if let Some(mcp) = &self.mcp {
-            mcp.shared.ui().events_for_host.push(event.clone());
+            let event = (self.session.epoch(), event.clone());
+            mcp.shared.ui().events_for_host.push(event);
             mcp.shared.wake_host.wake();
         }
     }

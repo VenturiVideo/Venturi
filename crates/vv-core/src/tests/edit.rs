@@ -805,6 +805,117 @@ fn slip_range_is_the_media_left_on_each_side() {
 }
 
 #[test]
+fn moving_several_clips_over_a_long_one_cuts_it_under_each() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    put(&mut project, &mut history, tl, 0, 0, 100);
+    // Out of order: the later stretch is cut first.
+    let b = put(&mut project, &mut history, tl, 1, 50, 10);
+    let a = put(&mut project, &mut history, tl, 1, 10, 10);
+    let before = snapshot(&project, tl);
+
+    move_clips(
+        &mut project,
+        &mut history,
+        tl,
+        vec![(b, 1, 0, 50), (a, 1, 0, 10)],
+    );
+
+    assert_eq!(
+        spans(&project, tl, 0),
+        [
+            (0, 10, 0),
+            (10, 20, 0),
+            (20, 50, 20),
+            (50, 60, 0),
+            (60, 100, 60)
+        ]
+    );
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+}
+
+#[test]
+fn every_cut_of_a_linked_pair_relinks_its_right_halves() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    linked_av(&mut project, &mut history, tl);
+    let ranges = [(0, 10, 20), (1, 10, 20), (0, 50, 60), (1, 50, 60)];
+
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    let left = [(0, 10, 0), (20, 50, 20), (60, 100, 60)];
+    assert_eq!(snapshot(&project, tl), [left, left]);
+    let timeline = &project.timelines[tl];
+    for (v, a) in timeline.tracks[0]
+        .clips
+        .iter()
+        .zip(&timeline.tracks[1].clips)
+    {
+        assert_eq!(timeline.linked_members(0, v.id), [(1, a.id)]);
+    }
+}
+
+#[test]
+fn cutting_an_unlinked_right_half_spares_the_former_partner() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 15, 85);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+    let before = snapshot(&project, tl);
+
+    // The first range splits the video but only trims the audio.
+    let ranges = [(0, 10, 20), (0, 50, 60), (1, 200, 210)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(
+        spans(&project, tl, 0),
+        [(0, 10, 0), (20, 50, 20), (60, 100, 60)]
+    );
+    assert_eq!(spans(&project, tl, 1), [(20, 100, 5)]);
+    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+}
+
+#[test]
+fn a_linked_clip_away_from_the_range_is_not_touched() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 200, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let mut commands = Vec::new();
+    let ranges = [(0, 10, 20), (1, 10, 20)];
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(spans(&project, tl, 1), [(200, 300, 0)]);
+}
+
+#[test]
 fn slip_clips_moves_the_content_of_the_whole_group_and_undoes() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();

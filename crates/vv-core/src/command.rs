@@ -2960,73 +2960,87 @@ impl Command for SetMediaPath {
     }
 }
 
-/// `(timeline_start, timeline_end)` of a clip, if it exists.
-fn clip_bounds(
-    project: &Project,
-    timeline_id: TimelineId,
+/// A clip, or what the cuts planned so far leave of it.
+#[derive(Clone, Copy)]
+struct Piece {
     track_index: usize,
-    clip_id: ClipId,
-) -> Option<(FrameIdx, FrameIdx)> {
-    let clip = project.timelines[timeline_id].clip(track_index, clip_id)?;
-    Some((clip.timeline_start, clip.timeline_end()))
+    id: ClipId,
+    start: FrameIdx,
+    end: FrameIdx,
+    group: Option<PieceGroup>,
 }
 
-/// Appends the commands freeing `[new_start, new_end)` from a clip invading
-/// it: removed if covered, shortened if it sticks out on one side, split if
-/// the stretch falls in the middle (returns the right half).
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq)]
+enum PieceGroup {
+    Existing(LinkGroupId),
+    /// Relinked by a planned command, which gets its id only once applied:
+    /// known by its first member.
+    Planned(ClipId),
+}
+
+impl Piece {
+    fn overlaps(&self, start: FrameIdx, end: FrameIdx) -> bool {
+        self.start < end && self.end > start
+    }
+}
+
+/// Appends the commands freeing `[new_start, new_end)` from `piece`: removed
+/// if covered, shortened if it sticks out on one side, split if the stretch
+/// falls in the middle. Returns what is left of it: the piece itself and the
+/// right half of a split, which starts unlinked.
 fn resolve_overlap(
     project: &mut Project,
     timeline_id: TimelineId,
-    track_index: usize,
-    clip_id: ClipId,
-    old_start: FrameIdx,
-    old_end: FrameIdx,
-    new_start: FrameIdx,
-    new_end: FrameIdx,
+    piece: Piece,
+    (new_start, new_end): (FrameIdx, FrameIdx),
     commands: &mut Vec<Box<dyn Command>>,
-) -> Option<ClipId> {
-    if old_start >= new_start && old_end <= new_end {
-        commands.push(Box::new(LiftDelete::new(timeline_id, track_index, clip_id)));
-        None
-    } else if old_start < new_start && old_end > new_end {
-        // The new interval falls in the middle: splits the clip in two,
-        // then shortens the right half from its left edge up to
-        // `new_end`.
-        let right_id = project.alloc_clip_id();
-        commands.push(Box::new(
-            SplitClip::new(timeline_id, track_index, clip_id, new_start).with_new_clip_id(right_id),
-        ));
-        commands.push(Box::new(TrimClip::new(
-            timeline_id,
-            track_index,
-            right_id,
-            TrimEdge::Start,
-            new_end,
-        )));
-        Some(right_id)
-    } else if old_start < new_start {
-        // The tail sticks out past `new_start`: shortens the right edge
-        // (end) up to there.
-        commands.push(Box::new(TrimClip::new(
-            timeline_id,
-            track_index,
-            clip_id,
-            TrimEdge::End,
-            new_start,
-        )));
-        None
-    } else {
-        // The head sticks out before `new_end`: shortens the left
-        // edge (start) up to there.
-        commands.push(Box::new(TrimClip::new(
-            timeline_id,
-            track_index,
-            clip_id,
-            TrimEdge::Start,
-            new_end,
-        )));
-        None
+) -> (Option<Piece>, Option<Piece>) {
+    if !piece.overlaps(new_start, new_end) {
+        return (Some(piece), None);
+    }
+    let track_index = piece.track_index;
+    let trim = |id, edge, value| {
+        Box::new(TrimClip::new(timeline_id, track_index, id, edge, value)) as Box<dyn Command>
+    };
+    let until_start = Piece {
+        end: new_start,
+        ..piece
+    };
+    let from_end = Piece {
+        start: new_end,
+        ..piece
+    };
+    match (piece.start < new_start, piece.end > new_end) {
+        (false, false) => {
+            commands.push(Box::new(LiftDelete::new(
+                timeline_id,
+                track_index,
+                piece.id,
+            )));
+            (None, None)
+        }
+        (true, true) => {
+            let right_id = project.alloc_clip_id();
+            commands.push(Box::new(
+                SplitClip::new(timeline_id, track_index, piece.id, new_start)
+                    .with_new_clip_id(right_id),
+            ));
+            commands.push(trim(right_id, TrimEdge::Start, new_end));
+            let right = Piece {
+                id: right_id,
+                group: None,
+                ..from_end
+            };
+            (Some(until_start), Some(right))
+        }
+        (true, false) => {
+            commands.push(trim(piece.id, TrimEdge::End, new_start));
+            (Some(until_start), None)
+        }
+        (false, true) => {
+            commands.push(trim(piece.id, TrimEdge::Start, new_end));
+            (Some(from_end), None)
+        }
     }
 }
 
@@ -3041,82 +3055,59 @@ pub fn make_room_for_ranges(
     exclude: &[(usize, ClipId)],
     commands: &mut Vec<Box<dyn Command>>,
 ) {
-    let mut processed: BTreeSet<(usize, ClipId)> = exclude.iter().copied().collect();
     let range_tracks: BTreeSet<usize> = ranges.iter().map(|(t, _, _)| *t).collect();
+    // The commands are not applied yet: a later range must cut what the
+    // earlier ones leave, with its links, not the clip as it is in the project.
+    let mut pieces: Vec<Piece> = Vec::new();
+    for &track_index in &range_tracks {
+        let Some(track) = project.timelines[timeline_id].tracks.get(track_index) else {
+            continue;
+        };
+        pieces.extend(
+            track
+                .clips
+                .iter()
+                .filter(|c| !exclude.contains(&(track_index, c.id)))
+                .map(|c| Piece {
+                    track_index,
+                    id: c.id,
+                    start: c.timeline_start,
+                    end: c.timeline_end(),
+                    group: c.linked_group.map(PieceGroup::Existing),
+                }),
+        );
+    }
 
     for &(track_index, new_start, new_end) in ranges {
         if new_start >= new_end {
             continue;
         }
-        type Overlapping = (ClipId, FrameIdx, FrameIdx, Option<LinkGroupId>);
-        let overlapping: Vec<Overlapping> = project.timelines[timeline_id]
-            .tracks
-            .get(track_index)
-            .map(|t| {
-                t.clips
-                    .iter()
-                    .filter(|c| c.timeline_start < new_end && c.timeline_end() > new_start)
-                    .map(|c| (c.id, c.timeline_start, c.timeline_end(), c.linked_group))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for (clip_id, old_start, old_end, group) in overlapping {
-            if !processed.insert((track_index, clip_id)) {
-                continue;
+        while let Some(hit) = pieces
+            .iter()
+            .copied()
+            .find(|p| p.track_index == track_index && p.overlaps(new_start, new_end))
+        {
+            let (cut, untouched): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| {
+                (p.track_index, p.id) == (track_index, hit.id)
+                    || (hit.group.is_some() && p.group == hit.group)
+            });
+            pieces = untouched;
+            let mut rights: Vec<Piece> = Vec::new();
+            for piece in cut {
+                let (kept, right) =
+                    resolve_overlap(project, timeline_id, piece, (new_start, new_end), commands);
+                pieces.extend(kept);
+                rights.extend(right);
             }
-            let split_halves = resolve_overlap(
-                project,
-                timeline_id,
-                track_index,
-                clip_id,
-                old_start,
-                old_end,
-                new_start,
-                new_end,
-                commands,
-            );
-
-            if group.is_none() {
-                continue;
-            }
-            let mut new_rights: Vec<(usize, ClipId)> = split_halves
-                .map(|right| (track_index, right))
-                .into_iter()
-                .collect();
-
-            for (member_track, member_id) in
-                project.timelines[timeline_id].linked_members(track_index, clip_id)
-            {
-                if !range_tracks.contains(&member_track)
-                    || !processed.insert((member_track, member_id))
-                {
-                    continue;
+            if rights.len() >= 2 {
+                let group = PieceGroup::Planned(rights[0].id);
+                for right in &mut rights {
+                    right.group = Some(group);
                 }
-                let Some((m_start, m_end)) =
-                    clip_bounds(project, timeline_id, member_track, member_id)
-                else {
-                    continue;
-                };
-                let member_split = resolve_overlap(
-                    project,
-                    timeline_id,
-                    member_track,
-                    member_id,
-                    m_start,
-                    m_end,
-                    new_start,
-                    new_end,
-                    commands,
-                );
-                if let Some(right) = member_split {
-                    new_rights.push((member_track, right));
-                }
+                let targets = rights.iter().map(|r| (r.track_index, r.id)).collect();
+                commands.push(Box::new(LinkClips::new(timeline_id, targets)));
             }
-
-            if new_rights.len() >= 2 {
-                commands.push(Box::new(LinkClips::new(timeline_id, new_rights)));
-            }
+            pieces.extend(rights);
         }
     }
 }

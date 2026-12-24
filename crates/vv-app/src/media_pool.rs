@@ -182,6 +182,7 @@ impl<I: PoolId, F: PoolId> PoolState<I, F> {
         }
         self.expanded.retain(&folder_exists);
         self.selected_folder = self.selected_folder.take().filter(&folder_exists);
+        self.file_drop_folder = self.file_drop_folder.take().filter(&folder_exists);
     }
 
     /// `order` is the order the items are drawn in the panel: that is what

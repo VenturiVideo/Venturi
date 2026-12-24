@@ -348,3 +348,219 @@ fn editors_are_not_pumped_after_the_agent_replaced_the_project() {
     assert!(!slot.in_ui);
     assert_eq!(slot.session.history.labels().count(), 0);
 }
+
+#[test]
+fn an_agent_undoing_the_open_timeline_closes_it() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    app.open_timeline(first);
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert_eq!(app.timeline_id, None);
+    app.transport_state();
+}
+
+#[test]
+fn an_agent_undoing_the_open_timeline_stops_playback_and_clears_the_viewer() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    app.open_timeline(first);
+    app.timeline_audio().play();
+    app.playback_speed = 2.0;
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert!(!app.is_timeline_playing());
+    assert_eq!(app.playback_speed, 1.0);
+    assert!(app.last_viewer_frame_kind.is_none());
+}
+
+fn queue_for_ui(app: &VenturiApp, epoch: u64, events: impl IntoIterator<Item = SessionEvent>) {
+    let mut ui = app.mcp.as_ref().unwrap().shared.ui();
+    ui.events_for_ui
+        .extend(events.into_iter().map(|event| (epoch, event)));
+}
+
+#[test]
+fn queued_events_of_a_replaced_project_do_not_move_the_view() {
+    let (_dir_path, path) = video_file("replacement.mp4");
+    let (mut app, _handle, ctx) = attached();
+    app.session.import_media(vec![path]);
+    app.wait_for_import();
+    let media_id = app.session.project.media_pool.keys().next().unwrap();
+    let active = app.timeline_id.unwrap();
+    let unrelated = app.create_timeline("B".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let mut replacement = app.session.project.clone();
+    replacement.view.active_timeline = Some(active);
+    let old_epoch = app.session.epoch();
+    app.proxy_paused_for_export = true;
+
+    app.mcp_checkin(&ctx);
+    queue_for_ui(
+        &app,
+        old_epoch,
+        [
+            SessionEvent::ImportFinished {
+                job: 100,
+                imported: vec![media_id],
+                errors: Vec::new(),
+            },
+            SessionEvent::OtioImported {
+                job: 101,
+                result: vv_session::OtioMerged {
+                    timelines: vec![unrelated],
+                    added_media: Vec::new(),
+                    folder: None,
+                    warnings: Vec::new(),
+                },
+            },
+            SessionEvent::ExportFinished {
+                job: 102,
+                result: Ok(()),
+            },
+        ],
+    );
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let mut slot = shared.take_slot().unwrap();
+    slot.session.install_project(replacement, None);
+    drop(slot);
+    app.mcp_checkout();
+
+    assert_eq!(app.timeline_id, Some(active));
+    assert_eq!(app.browsing, None);
+    assert!(!app.proxy_paused_for_export);
+}
+
+#[test]
+fn a_timeline_the_agent_activated_is_not_opened_in_a_replacement_project() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let second = app.create_timeline("B".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let mut replacement = app.session.project.clone();
+    replacement.view.active_timeline = Some(first);
+    app.open_timeline(first);
+    let activate = || {
+        ToolCall::SetActiveTimeline(TimelineArgs {
+            timeline_id: timeline_id_string(second),
+        })
+    };
+
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(activate());
+    wait(&mut reply, Duration::from_secs(30)).unwrap().unwrap();
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let mut slot = shared.take_slot().unwrap();
+    slot.session.install_project(replacement, None);
+    drop(slot);
+    app.mcp_checkout();
+    assert_eq!(app.timeline_id, Some(first));
+
+    call_hidden(&mut app, &handle, &ctx, activate()).unwrap();
+    assert_eq!(app.timeline_id, Some(second));
+}
+
+#[test]
+fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
+    let (_dir_path, path) = video_file("undone.mp4");
+    let (mut app, handle, ctx) = attached();
+    let job = app.session.import_media(vec![path]);
+    app.wait_for_import();
+    let media_id = app.session.project.media_pool.keys().next().unwrap();
+    let timeline_id = app.timeline_id.unwrap();
+    let events = [
+        SessionEvent::MediaAdded { job, media_id },
+        SessionEvent::ImportFinished {
+            job,
+            imported: vec![media_id],
+            errors: Vec::new(),
+        },
+        SessionEvent::OtioImported {
+            job,
+            result: vv_session::OtioMerged {
+                timelines: vec![timeline_id],
+                added_media: vec![media_id],
+                folder: None,
+                warnings: Vec::new(),
+            },
+        },
+    ];
+    queue_for_ui(&app, app.session.epoch(), events);
+
+    call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
+
+    assert!(app.session.project.media_pool.is_empty());
+    assert_eq!(app.timeline_id, None);
+    assert_eq!(app.browsing, None);
+    assert!(app.media_pool_state.selected.is_empty());
+}
+
+/// The answer to an agent's OTIO import that ended in the window's frame,
+/// with `then` run on the session before the host could answer.
+#[cfg(unix)]
+fn otio_import_answered_after(then: impl FnOnce(&mut Session)) -> ToolResult {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-otio");
+    let (mut app, handle, ctx) = attached();
+    let mut source = Session::default();
+    let timeline = source.create_timeline(vv_core::Timeline {
+        name: "A".into(),
+        fps: vv_core::Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![vv_core::Track::new(vv_core::TrackKind::Video)],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let otio = dir.join("edit.otio");
+    vv_core::export_otio(&source.project, timeline, &otio, None).unwrap();
+    // The import waits for a writer: it cannot end before the window has
+    // the session.
+    let pipe = dir.join("pipe.otio");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(ToolCall::ImportOtio(vv_mcp::ImportOtioArgs {
+        path: pipe.to_str().unwrap().into(),
+        reuse_existing_media: false,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.mcp.as_ref().unwrap().shared.ui().agent_jobs.is_empty() {
+        assert!(Instant::now() < deadline, "the import never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.mcp_checkout();
+    std::fs::write(&pipe, std::fs::read(&otio).unwrap()).unwrap();
+    while app.session.has_running_jobs() {
+        assert!(Instant::now() < deadline, "the import never ended");
+        app.poll_session(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.session.project.timelines.len(), 1);
+    then(&mut app.session);
+    app.mcp_checkin(&ctx);
+    wait(&mut reply, Duration::from_secs(30)).expect("answered")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_otio_import_into_a_replaced_project_is_answered_as_cancelled() {
+    let result = otio_import_answered_after(|session| {
+        // Reuses the id of the imported timeline.
+        let replacement = session.project.clone();
+        session.install_project(replacement, None);
+    });
+    assert!(result.unwrap_err().0.contains("cancelled"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_otio_import_undone_before_the_answer_reports_nothing_left() {
+    let result = otio_import_answered_after(|session| {
+        session.history.undo(&mut session.project);
+    });
+    let value = result.unwrap().value;
+    assert_eq!(value["timelines"], serde_json::json!([]));
+    assert_eq!(value["added_media"], serde_json::json!([]));
+    assert_eq!(value["folder"], serde_json::Value::Null);
+}
