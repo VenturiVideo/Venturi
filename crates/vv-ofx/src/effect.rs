@@ -3,7 +3,7 @@ use crate::params::ParamSet;
 use crate::props::PropertySet;
 use crate::sys::*;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Depth {
@@ -46,9 +46,14 @@ unsafe impl Sync for Frame {}
 pub(crate) const OUTPUT: &CStr = c"Output";
 pub(crate) const SOURCE: &CStr = c"Source";
 
+pub(crate) fn same_time(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.01
+}
+
 pub(crate) struct Clip {
     pub(crate) name: CString,
     pub(crate) props: PropertySet,
+    pub(crate) size: OnceLock<(u32, u32)>,
     frame: Mutex<Option<Frame>>,
 }
 
@@ -108,6 +113,7 @@ impl Effect {
                 Box::new(Clip {
                     name: c.name.clone(),
                     props: c.props.clone(),
+                    size: OnceLock::new(),
                     frame: Mutex::new(None),
                 })
             })
@@ -166,6 +172,7 @@ unsafe extern "C" fn clip_define(
     let clip = Box::new(Clip {
         name: name.to_owned(),
         props,
+        size: OnceLock::new(),
         frame: Mutex::new(None),
     });
     let props_handle = clip.props.handle();
@@ -246,7 +253,7 @@ unsafe extern "C" fn clip_get_image(
         return status::FAILED;
     };
 
-    if (frame.time - time).abs() > 0.01 {
+    if !same_time(frame.time, time) {
         return status::FAILED;
     }
 
@@ -304,16 +311,15 @@ unsafe extern "C" fn clip_get_region_of_definition(
     let Some(clip) = (unsafe { clip_from(clip) }) else {
         return status::ERR_BAD_HANDLE;
     };
-    let guard = lock(&clip.frame);
-    let Some(frame) = guard.as_ref() else {
+    let Some(&(w, h)) = clip.size.get() else {
         return status::FAILED;
     };
     // SAFETY: out is a valid pointer provided by the plugin.
     unsafe {
         (*out).x1 = 0.0;
         (*out).y1 = 0.0;
-        (*out).x2 = frame.width as f64;
-        (*out).y2 = frame.height as f64;
+        (*out).x2 = w as f64;
+        (*out).y2 = h as f64;
     }
     status::OK
 }
@@ -330,6 +336,8 @@ unsafe extern "C" fn image_memory_alloc(
     if out.is_null() {
         return status::ERR_VALUE;
     }
+    // SAFETY: out is a valid pointer provided by the plugin.
+    unsafe { *out = std::ptr::null_mut() };
     let words = size.div_ceil(16);
     let mut v: Vec<u128> = Vec::new();
     // try_reserve avoids panicking on allocation failure.
@@ -355,11 +363,13 @@ unsafe extern "C" fn image_memory_free(handle: ImageMemoryHandle) -> Status {
 }
 
 unsafe extern "C" fn image_memory_lock(handle: ImageMemoryHandle, out: *mut *mut c_void) -> Status {
-    if handle.is_null() {
-        return status::ERR_BAD_HANDLE;
-    }
     if out.is_null() {
         return status::ERR_VALUE;
+    }
+    // SAFETY: out is a valid pointer provided by the plugin.
+    unsafe { *out = std::ptr::null_mut() };
+    if handle.is_null() {
+        return status::ERR_BAD_HANDLE;
     }
     // SAFETY: handle was produced by image_memory_alloc and points to a boxed Vec<u128>.
     unsafe {
@@ -418,3 +428,7 @@ pub(crate) static IMAGE_EFFECT_SUITE: ImageEffectSuiteV1 = ImageEffectSuiteV1 {
     image_memory_lock,
     image_memory_unlock,
 };
+
+#[cfg(test)]
+#[path = "tests/effect.rs"]
+mod tests;

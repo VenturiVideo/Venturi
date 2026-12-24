@@ -1,6 +1,6 @@
 //! OpenFX plugins for the tests of `vv-ofx`.
 
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 // The host's declarations, of which a plugin needs only a part.
@@ -21,6 +21,7 @@ const FILTER: &CStr = c"OfxImageEffectContextFilter";
 const GENERAL: &CStr = c"OfxImageEffectContextGeneral";
 const FLOAT: &CStr = c"OfxBitDepthFloat";
 const BYTE: &CStr = c"OfxBitDepthByte";
+const RGBA: &CStr = c"OfxImageComponentRGBA";
 
 static HOST: AtomicPtr<OfxHost> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -40,11 +41,13 @@ const fn plugin(id: &'static CStr, main_entry: Action) -> Shared {
     })
 }
 
-static PLUGINS: [Shared; 4] = [
+static PLUGINS: [Shared; 6] = [
     plugin(c"org.venturi.fixture.gain", gain),
     plugin(c"org.venturi.fixture.gradient", gradient),
     plugin(c"org.venturi.fixture.failing", failing),
     plugin(c"org.venturi.fixture.transition", transition),
+    plugin(c"org.venturi.fixture.alpha", alpha),
+    plugin(c"org.venturi.fixture.reactive", reactive),
 ];
 
 #[unsafe(no_mangle)]
@@ -141,7 +144,7 @@ unsafe fn describe(
     status::OK
 }
 
-unsafe fn define_clips(effect: ImageEffectHandle) -> Status {
+unsafe fn define_clips(effect: ImageEffectHandle, components: &CStr) -> Status {
     for name in [c"Source", c"Output"] {
         let mut set = std::ptr::null_mut();
         // SAFETY: `effect` is a live image-effect handle and `set` will receive a valid pointer.
@@ -151,11 +154,7 @@ unsafe fn define_clips(effect: ImageEffectHandle) -> Status {
         }
         // SAFETY: `set` was just returned by the host and is live.
         unsafe {
-            set_str(
-                set,
-                c"OfxImageEffectPropSupportedComponents",
-                &[c"OfxImageComponentRGBA"],
-            );
+            set_str(set, c"OfxImageEffectPropSupportedComponents", &[components]);
         }
     }
     status::OK
@@ -254,7 +253,7 @@ unsafe extern "C" fn gain(
             }
             b"OfxImageEffectActionDescribeInContext" => {
                 gain_params(effect);
-                define_clips(effect)
+                define_clips(effect, RGBA)
             }
             b"OfxImageEffectActionIsIdentity" if Gain::read(effect).is_neutral() => {
                 set_str(output, c"OfxPropName", &[c"Source"]);
@@ -334,6 +333,15 @@ unsafe fn gain_params(effect: ImageEffectHandle) {
     }
 }
 
+unsafe fn handle(set: ParamSetHandle, name: &CStr) -> ParamHandle {
+    let mut out = std::ptr::null_mut();
+    // SAFETY: `set` is a live parameter set and the output pointer is valid.
+    unsafe {
+        (params().param_get_handle)(set, name.as_ptr(), &mut out, std::ptr::null_mut());
+    }
+    out
+}
+
 struct Gain {
     gain: f64,
     tint: [f64; 4],
@@ -348,14 +356,6 @@ impl Gain {
         // SAFETY: `effect` is a live image-effect handle.
         unsafe {
             (effects().get_param_set)(effect, &mut set);
-        }
-        unsafe fn handle(set: ParamSetHandle, name: &CStr) -> ParamHandle {
-            let mut out = std::ptr::null_mut();
-            // SAFETY: `set` is a live parameter set and the output pointer is valid.
-            unsafe {
-                (params().param_get_handle)(set, name.as_ptr(), &mut out, std::ptr::null_mut());
-            }
-            out
         }
         let mut gain = 1.0f64;
         let mut tint = [1.0f64; 4];
@@ -534,7 +534,7 @@ unsafe extern "C" fn gradient(
     unsafe {
         match CStr::from_ptr(action).to_bytes() {
             b"OfxActionDescribe" => describe(effect, c"Fixture Gradient", &[FILTER], &[BYTE]),
-            b"OfxImageEffectActionDescribeInContext" => define_clips(effect),
+            b"OfxImageEffectActionDescribeInContext" => define_clips(effect, RGBA),
             b"OfxImageEffectActionRender" => {
                 paint(effect, input, |x, y| [x as u8, y as u8, 0, 255])
             }
@@ -555,7 +555,7 @@ unsafe extern "C" fn failing(
     unsafe {
         match CStr::from_ptr(action).to_bytes() {
             b"OfxActionDescribe" => describe(effect, c"Fixture Failing", &[FILTER], &[FLOAT]),
-            b"OfxImageEffectActionDescribeInContext" => define_clips(effect),
+            b"OfxImageEffectActionDescribeInContext" => define_clips(effect, RGBA),
             b"OfxImageEffectActionRender" => {
                 paint(effect, input, |_, _| [9.0f32; 4]);
                 status::FAILED
@@ -584,4 +584,177 @@ unsafe extern "C" fn transition(
             _ => status::REPLY_DEFAULT,
         }
     }
+}
+
+/// Accepts only images without color.
+unsafe extern "C" fn alpha(
+    action: *const c_char,
+    handle: *const c_void,
+    _input: PropertySetHandle,
+    _output: PropertySetHandle,
+) -> Status {
+    let effect = handle.cast_mut();
+    // SAFETY: the host passes a C string and live handles.
+    unsafe {
+        match CStr::from_ptr(action).to_bytes() {
+            b"OfxActionDescribe" => describe(effect, c"Fixture Alpha", &[FILTER], &[FLOAT]),
+            b"OfxImageEffectActionDescribeInContext" => {
+                define_clips(effect, c"OfxImageComponentAlpha")
+            }
+            _ => status::REPLY_DEFAULT,
+        }
+    }
+}
+
+unsafe fn string(set: PropertySetHandle, name: &CStr) -> String {
+    let mut out = std::ptr::null();
+    // SAFETY: `set` is a live property set, whose strings are C strings.
+    unsafe {
+        (props().prop_get_string)(set, name.as_ptr(), 0, &mut out);
+        if out.is_null() {
+            return String::new();
+        }
+        CStr::from_ptr(out).to_string_lossy().into_owned()
+    }
+}
+
+/// Adds a line to the label of the instance, where the tests read what happened.
+unsafe fn trace(effect: ImageEffectHandle, line: &str) {
+    let mut set = std::ptr::null_mut();
+    // SAFETY: `effect` is a live image-effect handle.
+    unsafe {
+        (effects().get_property_set)(effect, &mut set);
+        let lines = format!("{}{line}\n", string(set, c"OfxPropLabel"));
+        set_str(
+            set,
+            c"OfxPropLabel",
+            &[&CString::new(lines).unwrap_or_default()],
+        );
+    }
+}
+
+/// Sets "double" to twice "value" and traces the changes it is told about.
+unsafe extern "C" fn reactive(
+    action: *const c_char,
+    handle: *const c_void,
+    input: PropertySetHandle,
+    output: PropertySetHandle,
+) -> Status {
+    let effect = handle.cast_mut();
+    // SAFETY: the host passes a C string and live handles.
+    unsafe {
+        match CStr::from_ptr(action).to_bytes() {
+            b"OfxActionDescribe" => {
+                let mut set = std::ptr::null_mut();
+                (effects().get_property_set)(effect, &mut set);
+                set_str(
+                    set,
+                    c"OfxImageEffectPropClipPreferencesSlaveParam",
+                    &[c"straight"],
+                );
+                describe(effect, c"", &[FILTER], &[FLOAT])
+            }
+            b"OfxImageEffectActionDescribeInContext" => {
+                let mut set = std::ptr::null_mut();
+                (effects().get_param_set)(effect, &mut set);
+                for name in [c"value", c"double"] {
+                    define(set, c"OfxParamTypeDouble", name);
+                }
+                for name in [c"straight", c"later", c"flaky"] {
+                    define(set, c"OfxParamTypeBoolean", name);
+                }
+                define_clips(effect, RGBA)
+            }
+            b"OfxActionBeginInstanceChanged" => {
+                trace(effect, "begin");
+                status::OK
+            }
+            b"OfxActionInstanceChanged" => reactive_changed(effect, input),
+            b"OfxActionEndInstanceChanged" => {
+                trace(effect, "end");
+                status::OK
+            }
+            b"OfxImageEffectActionGetClipPreferences" if is_on(effect, c"straight") => {
+                set_str(
+                    output,
+                    c"OfxImageEffectPropPreMultiplication",
+                    &[c"OfxImageAlphaUnPremultiplied"],
+                );
+                status::OK
+            }
+            b"OfxImageEffectActionIsIdentity" => {
+                let mut clip = std::ptr::null_mut();
+                let mut bounds = OfxRectD {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 0.0,
+                    y2: 0.0,
+                };
+                (effects().clip_get_handle)(
+                    effect,
+                    c"Source".as_ptr(),
+                    &mut clip,
+                    std::ptr::null_mut(),
+                );
+                let time = time(input);
+                let known = (effects().clip_get_region_of_definition)(clip, time, &mut bounds);
+                if known != status::OK {
+                    return known;
+                }
+                trace(effect, &format!("source {}x{}", bounds.x2, bounds.y2));
+                if !is_on(effect, c"later") {
+                    return status::REPLY_DEFAULT;
+                }
+                set_str(output, c"OfxPropName", &[c"Source"]);
+                set_double(output, c"OfxPropTime", &[time + 1.0]);
+                status::OK
+            }
+            b"OfxImageEffectActionRender" => {
+                let Some(source) = Image::get(effect, c"Source", time(input)) else {
+                    return status::FAILED;
+                };
+                let identifier = string(source.set, c"OfxImagePropUniqueIdentifier");
+                trace(effect, &format!("image {identifier}"));
+                status::OK
+            }
+            _ => status::REPLY_DEFAULT,
+        }
+    }
+}
+
+unsafe fn reactive_changed(effect: ImageEffectHandle, input: PropertySetHandle) -> Status {
+    // SAFETY: the host passes live handles.
+    unsafe {
+        let name = string(input, c"OfxPropName");
+        trace(
+            effect,
+            &format!("{name} {}", string(input, c"OfxPropChangeReason")),
+        );
+        let mut set = std::ptr::null_mut();
+        (effects().get_param_set)(effect, &mut set);
+        if name == "value" {
+            let mut value = 0.0f64;
+            (params().param_get_value)(handle(set, c"value"), &raw mut value);
+            (params().param_set_value)(handle(set, c"double"), 2.0 * value);
+        }
+        if name == "flaky" {
+            let mut props = std::ptr::null_mut();
+            (effects().get_property_set)(effect, &mut props);
+            if string(props, c"OfxPropLabel").matches("flaky").count() == 1 {
+                return status::FAILED;
+            }
+        }
+    }
+    status::OK
+}
+
+unsafe fn is_on(effect: ImageEffectHandle, param: &CStr) -> bool {
+    let mut set = std::ptr::null_mut();
+    let mut value: c_int = 0;
+    // SAFETY: `effect` is a live image-effect handle and `param` one of its booleans.
+    unsafe {
+        (effects().get_param_set)(effect, &mut set);
+        (params().param_get_value)(handle(set, param), &raw mut value);
+    }
+    value != 0
 }

@@ -7,9 +7,10 @@ fn threads(func: ThreadFunctionV1, count: c_uint, arg: *mut c_void) -> Status {
 }
 
 #[test]
-fn every_index_runs_once_even_with_more_threads_than_cpus() {
+fn every_index_runs_once_on_no_more_threads_than_cpus() {
     unsafe extern "C" fn count(index: c_uint, max: c_uint, arg: *mut c_void) {
-        // SAFETY: the test passes a slice of `max` counters.
+        assert_eq!(max, cpus());
+        // SAFETY: the test passes more than `max` counters.
         let runs = unsafe { std::slice::from_raw_parts(arg.cast::<AtomicU32>(), max as usize) };
         let mut current = c_uint::MAX;
         // SAFETY: `current` is writable.
@@ -20,7 +21,10 @@ fn every_index_runs_once_even_with_more_threads_than_cpus() {
     let runs: Vec<AtomicU32> = (0..cpus() * 3).map(|_| AtomicU32::new(0)).collect();
     let arg = runs.as_ptr().cast_mut().cast();
     assert_eq!(threads(count, runs.len() as c_uint, arg), status::OK);
-    assert!(runs.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    let runs: Vec<u32> = runs.into_iter().map(AtomicU32::into_inner).collect();
+    let (called, spare) = runs.split_at(cpus() as usize);
+    assert!(called.iter().all(|n| *n == 1));
+    assert!(spare.iter().all(|n| *n == 0));
 }
 
 #[test]

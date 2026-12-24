@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::bundle::{self, PluginPtr};
-use crate::effect::{Clip, Depth, Effect, Frame, OUTPUT, SOURCE};
+use crate::effect::{Clip, Depth, Effect, Frame, OUTPUT, SOURCE, same_time};
 use crate::params::{ParamInfo, ParamValue};
 use crate::props::PropertySet;
 use crate::sys::{Status, status};
@@ -14,6 +15,7 @@ const FILTER: &CStr = c"OfxImageEffectContextFilter";
 const GENERAL: &CStr = c"OfxImageEffectContextGeneral";
 const RGBA: &CStr = c"OfxImageComponentRGBA";
 const PREMULTIPLIED: &CStr = c"OfxImageAlphaPremultiplied";
+const UNPREMULTIPLIED: &CStr = c"OfxImageAlphaUnPremultiplied";
 
 static LOADED: LazyLock<Mutex<HashMap<PathBuf, Vec<Plugin>>>> = LazyLock::new(Mutex::default);
 
@@ -45,8 +47,13 @@ pub struct InstanceInfo {
 pub struct Instance {
     plugin: Plugin,
     effect: Box<Effect>,
+    info: InstanceInfo,
     width: usize,
     height: usize,
+    /// Set when a parameter that the clip preferences depend on changes.
+    preferences_dirty: Arc<AtomicBool>,
+    /// Parameters whose last change the plugin failed to take in.
+    unnotified: HashSet<String>,
     /// Bottom row first; a pixel is four words of float bits, or one of bytes.
     source: Vec<u32>,
     output: Vec<u32>,
@@ -55,8 +62,9 @@ pub struct Instance {
 impl Plugin {
     /// The usable plugins of a bundle, described once per process.
     pub fn load_bundle(bundle: &Path) -> Result<Vec<Plugin>, OfxError> {
+        let identity = bundle::identity(bundle);
         let mut loaded = lock(&LOADED);
-        if let Some(plugins) = loaded.get(bundle) {
+        if let Some(plugins) = loaded.get(&identity) {
             return Ok(plugins.clone());
         }
         let module = bundle::module(bundle).map_err(OfxError::Load)?;
@@ -68,7 +76,7 @@ impl Plugin {
                 Err(err) => eprintln!("vv-ofx: {id}: {err}"),
             }
         }
-        loaded.insert(bundle.to_path_buf(), plugins.clone());
+        loaded.insert(identity, plugins.clone());
         Ok(plugins)
     }
 
@@ -125,12 +133,16 @@ impl Plugin {
         let instance = Instance {
             plugin: self.clone(),
             effect,
+            info: *info,
             width: info.width as usize,
             height: info.height as usize,
+            preferences_dirty: Arc::default(),
+            unnotified: HashSet::new(),
             source: vec![0; words],
             output: vec![0; words],
         };
-        instance.check_preferences(info)?;
+        instance.listen();
+        instance.check_preferences()?;
         Ok(instance)
     }
 }
@@ -174,6 +186,20 @@ impl PluginPtr {
             status::OK | status::REPLY_DEFAULT => Ok(()),
             status => Err(failed(action, status)),
         }
+    }
+
+    fn notify(self, effect: &Effect, param: &CStr, reason: &CStr) -> Result<(), OfxError> {
+        let input = PropertySet::new();
+        input.define_str(c"OfxPropType", &[c"OfxTypeParameter"]);
+        input.define_str(c"OfxPropName", &[param]);
+        input.define_str(c"OfxPropChangeReason", &[reason]);
+        input.define_double(c"OfxPropTime", &[0.0]);
+        input.define_double(c"OfxImageEffectPropRenderScale", &[1.0, 1.0]);
+        let act = |action| self.act(action, Some(effect), Some(&input), None);
+        act(c"OfxActionBeginInstanceChanged")?;
+        let changed = act(c"OfxActionInstanceChanged");
+        let ended = act(c"OfxActionEndInstanceChanged");
+        changed.and(ended)
     }
 }
 
@@ -234,12 +260,16 @@ fn describe(plugin: PluginPtr, id: &str, bundle: &Path) -> Result<Inner, OfxErro
         None,
     )?;
     for name in descriptor.clip_names() {
-        if name.as_c_str() == SOURCE || name.as_c_str() == OUTPUT {
-            continue;
-        }
         let Some(clip) = descriptor.clip(&name) else {
             continue;
         };
+        if is_connected(clip) {
+            let components = clip.props.strings(c"OfxImageEffectPropSupportedComponents");
+            if !components.iter().any(|c| c.as_bytes() == RGBA.to_bytes()) {
+                return Err(OfxError::Unsupported("its pixel components"));
+            }
+            continue;
+        }
         // A clip the host never marks optional is mandatory, and the host feeds one image.
         let optional = clip
             .props
@@ -317,9 +347,16 @@ fn descriptor_props(props: &PropertySet, id: &str, (major, minor): (u32, u32), b
     );
 }
 
-/// Only Source and Output are connected: the host feeds one image.
+/// Only Source and Output are: the host feeds one image.
+fn is_connected(clip: &Clip) -> bool {
+    [SOURCE, OUTPUT].contains(&clip.name.as_c_str())
+}
+
 fn connect(clip: &Clip, depth: Depth, info: &InstanceInfo) {
-    let connected = [SOURCE, OUTPUT].contains(&clip.name.as_c_str());
+    let connected = is_connected(clip);
+    if connected {
+        let _ = clip.size.set((info.width, info.height));
+    }
     let (components, depth) = if connected {
         (RGBA, depth.name())
     } else {
@@ -350,29 +387,40 @@ impl Instance {
     }
 
     pub fn set_param(&mut self, name: &str, value: ParamValue) -> Result<(), OfxError> {
-        let before = self.effect.params.get(name);
-        self.effect.params.set(name, value)?;
-        if self.effect.params.get(name) == before {
+        if !self.effect.params.set(name, value)? && !self.unnotified.contains(name) {
             return Ok(());
         }
-        let input = PropertySet::new();
-        input.define_str(c"OfxPropType", &[c"OfxTypeParameter"]);
-        input.define_str(c"OfxPropName", &[&CString::new(name).unwrap_or_default()]);
-        input.define_str(c"OfxPropChangeReason", &[c"OfxChangeUserEdited"]);
-        input.define_double(c"OfxPropTime", &[0.0]);
-        input.define_double(c"OfxImageEffectPropRenderScale", &[1.0, 1.0]);
-        let effect = Some(&*self.effect);
-        for action in [
-            c"OfxActionBeginInstanceChanged",
-            c"OfxActionInstanceChanged",
-            c"OfxActionEndInstanceChanged",
-        ] {
-            self.plugin
-                .0
-                .plugin
-                .act(action, effect, Some(&input), None)?;
+        let param = CString::new(name).unwrap_or_default();
+        if is_slave(&self.effect, &param) {
+            self.preferences_dirty.store(true, Ordering::Relaxed);
         }
-        Ok(())
+        let notified = self
+            .plugin
+            .0
+            .plugin
+            .notify(&self.effect, &param, c"OfxChangeUserEdited");
+        if notified.is_ok() {
+            self.unnotified.remove(name);
+        } else {
+            self.unnotified.insert(name.to_owned());
+        }
+        notified
+    }
+
+    /// Passes on to the plugin the changes that it makes itself.
+    fn listen(&self) {
+        let plugin = self.plugin.0.plugin;
+        let dirty = self.preferences_dirty.clone();
+        let effect = EffectPtr(&*self.effect);
+        self.effect.params.listen(Some(Arc::new(move |param| {
+            // SAFETY: `drop` removes the listener before the boxed effect goes away.
+            let effect = unsafe { effect.get() };
+            if is_slave(effect, param) {
+                dirty.store(true, Ordering::Relaxed);
+            }
+            // The setter that got here did store the value, so it has not failed.
+            let _ = plugin.notify(effect, param, c"OfxChangePluginEdited");
+        })));
     }
 
     /// `rgba` is premultiplied, top row first; an error leaves it as it was.
@@ -384,6 +432,10 @@ impl Instance {
         let _turn = plugin.0.render.as_ref().map(lock);
         if rgba.is_empty() {
             return Ok(());
+        }
+        if self.preferences_dirty.load(Ordering::Relaxed) {
+            self.check_preferences()?;
+            self.preferences_dirty.store(false, Ordering::Relaxed);
         }
         let input = self.render_input(time);
         if self.is_identity(time, &input)? {
@@ -417,6 +469,9 @@ impl Instance {
     }
 
     fn set_frames(&mut self, time: f64, depth: Depth) {
+        static RENDERS: AtomicU64 = AtomicU64::new(0);
+        // Plugins cache what they learn of an image under its identifier.
+        let render = RENDERS.fetch_add(1, Ordering::Relaxed);
         let frames = [
             (SOURCE, self.source.as_mut_ptr()),
             (OUTPUT, self.output.as_mut_ptr()),
@@ -425,8 +480,8 @@ impl Instance {
             let Some(clip) = self.effect.clip(name) else {
                 continue;
             };
-            let identifier =
-                CString::new(format!("{}@{time}", name.to_string_lossy())).unwrap_or_default();
+            let identifier = CString::new(format!("{}@{time}#{render}", name.to_string_lossy()))
+                .unwrap_or_default();
             clip.set_frame(Some(Frame {
                 data: data.cast::<c_void>(),
                 width: self.width as u32,
@@ -464,9 +519,16 @@ impl Instance {
         output.define_double(c"OfxPropTime", &[time]);
         let plugin = self.plugin.0.plugin;
         match plugin.call(IDENTITY, Some(&self.effect), Some(input), Some(&output)) {
-            status::OK => Ok(output
-                .string(c"OfxPropName")
-                .is_some_and(|name| name.as_bytes() == SOURCE.to_bytes())),
+            status::OK => {
+                let source = output
+                    .string(c"OfxPropName")
+                    .is_some_and(|name| name.as_bytes() == SOURCE.to_bytes());
+                let times = output.doubles(c"OfxPropTime");
+                if source && !times.iter().all(|&t| same_time(t, time)) {
+                    return Err(OfxError::Unsupported("a frame at another time"));
+                }
+                Ok(source)
+            }
             status::REPLY_DEFAULT => Ok(false),
             status => Err(failed(IDENTITY, status)),
         }
@@ -497,7 +559,7 @@ impl Instance {
     }
 
     /// The host converts nothing: a plugin may not ask for another output format.
-    fn check_preferences(&self, info: &InstanceInfo) -> Result<(), OfxError> {
+    fn check_preferences(&self) -> Result<(), OfxError> {
         let depth = self.plugin.0.depth.name();
         let prefs = PropertySet::new();
         let key = |suffix: &CStr, clip: &CStr| {
@@ -524,7 +586,7 @@ impl Instance {
             }
             prefs.define_double(&key(c"OfxImageClipPropPAR", &name), &[1.0]);
         }
-        prefs.define_double(c"OfxImageEffectPropFrameRate", &[info.frame_rate]);
+        prefs.define_double(c"OfxImageEffectPropFrameRate", &[self.info.frame_rate]);
         prefs.define_str(c"OfxImageEffectPropPreMultiplication", &[PREMULTIPLIED]);
         prefs.define_str(c"OfxImageClipPropFieldOrder", &[c"OfxFieldNone"]);
         prefs.define_int(c"OfxImageClipPropContinuousSamples", &[0]);
@@ -537,8 +599,10 @@ impl Instance {
         )?;
         let components = prefs.string(c"OfxImageClipPropComponents_Output");
         let pixel_depth = prefs.string(c"OfxImageClipPropDepth_Output");
+        let alpha = prefs.string(c"OfxImageEffectPropPreMultiplication");
         if components.as_deref() == Some(RGBA.to_str().unwrap_or_default())
             && pixel_depth.as_deref() == Some(depth.to_str().unwrap_or_default())
+            && alpha.as_deref() != Some(UNPREMULTIPLIED.to_str().unwrap_or_default())
         {
             Ok(())
         } else {
@@ -547,8 +611,34 @@ impl Instance {
     }
 }
 
+/// Whether the clip preferences of the plugin depend on `param`.
+fn is_slave(effect: &Effect, param: &CStr) -> bool {
+    effect
+        .props
+        .strings(c"OfxImageEffectPropClipPreferencesSlaveParam")
+        .iter()
+        .any(|name| name.as_bytes() == param.to_bytes())
+}
+
+struct EffectPtr(*const Effect);
+
+// SAFETY: an `Effect` is shared between threads through its handle anyway.
+unsafe impl Send for EffectPtr {}
+// SAFETY: as above.
+unsafe impl Sync for EffectPtr {}
+
+impl EffectPtr {
+    /// # Safety
+    /// The effect must still be alive.
+    unsafe fn get(&self) -> &Effect {
+        // SAFETY: guaranteed by the caller.
+        unsafe { &*self.0 }
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
+        self.effect.params.listen(None);
         self.plugin
             .0
             .plugin

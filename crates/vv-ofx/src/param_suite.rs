@@ -81,7 +81,7 @@ unsafe fn write(param: ParamHandle, args: &mut VaList<'_>) -> Status {
                 // SAFETY: the caller passed one c_int per component of this param.
                 v.push(unsafe { args.next_arg::<c_int>() });
             }
-            done(param.set(ParamValue::Ints(v)))
+            done(param.set_by_plugin(ParamValue::Ints(v)))
         }
         Some(Shape::Doubles(n)) => {
             let mut v = Vec::with_capacity(n);
@@ -89,7 +89,7 @@ unsafe fn write(param: ParamHandle, args: &mut VaList<'_>) -> Status {
                 // SAFETY: the caller passed one f64 per component of this param.
                 v.push(unsafe { args.next_arg::<f64>() });
             }
-            done(param.set(ParamValue::Doubles(v)))
+            done(param.set_by_plugin(ParamValue::Doubles(v)))
         }
         Some(Shape::Text) => {
             // SAFETY: the caller passed one *const c_char holding the new text.
@@ -99,7 +99,7 @@ unsafe fn write(param: ParamHandle, args: &mut VaList<'_>) -> Status {
             }
             // SAFETY: a text the plugin passes is NUL-terminated.
             let text = unsafe { CStr::from_ptr(text) };
-            done(param.set(ParamValue::Text(text.to_string_lossy().into_owned())))
+            done(param.set_by_plugin(ParamValue::Text(text.to_string_lossy().into_owned())))
         }
     }
 }
@@ -317,8 +317,8 @@ unsafe extern "C" fn param_delete_all_keys(param: ParamHandle) -> Status {
 }
 
 unsafe extern "C" fn param_copy(
-    from: ParamHandle,
     to: ParamHandle,
+    from: ParamHandle,
     _time: OfxTime,
     _range: *const OfxRangeD,
 ) -> Status {
@@ -336,7 +336,7 @@ unsafe extern "C" fn param_copy(
     let Some(value) = value else {
         return status::ERR_BAD_HANDLE;
     };
-    done(to.set(value))
+    done(to.set_by_plugin(value))
 }
 
 unsafe extern "C" fn param_edit_begin(set: ParamSetHandle, _name: *const c_char) -> Status {

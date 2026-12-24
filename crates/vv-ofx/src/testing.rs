@@ -57,13 +57,21 @@ fn build_bundle() -> PathBuf {
     // Windows refuses to rename over a library that is already loaded, so an install that
     // already holds the same bytes is left alone.
     let built = std::fs::read(&cdylib).expect("read fixture binary");
-    if std::fs::read(&file).is_ok_and(|installed| installed == built) {
+    let same = |path: &Path| std::fs::read(path).is_ok_and(|installed| installed == built);
+    if same(&file) {
         return bundle;
     }
 
     let tmp = root.join(format!(".{BUNDLE}-{}.tmp", std::process::id()));
     std::fs::copy(&cdylib, &tmp).expect("copy fixture binary");
-    std::fs::rename(&tmp, &file).expect("install fixture binary");
+    // Another test process may install and load the same bytes between the check and the rename.
+    match std::fs::rename(&tmp, &file) {
+        Ok(()) => {}
+        Err(_) if same(&file) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Err(e) => panic!("install fixture binary: {e}"),
+    }
     bundle
 }
 

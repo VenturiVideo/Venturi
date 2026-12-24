@@ -134,3 +134,39 @@ fn a_name_is_defined_once() {
         Some(status::ERR_EXISTS)
     );
 }
+
+#[test]
+fn a_copy_goes_from_the_second_param_to_the_first() {
+    let set = ParamSet::new();
+    for (name, default) in [(c"to", 1.0), (c"from", 2.0)] {
+        define(&set, c"OfxParamTypeDouble", name).define_double(c"OfxParamPropDefault", &[default]);
+    }
+    let instance = set.instantiate((1.0, 1.0));
+    let handle = |name: &CStr| instance.find(name).unwrap().handle();
+    // SAFETY: both params are alive, and there is no range to copy.
+    let copied = unsafe {
+        (PARAMETER_SUITE.param_copy)(handle(c"to"), handle(c"from"), 0.0, std::ptr::null())
+    };
+    assert_eq!(copied, status::OK);
+    for name in ["to", "from"] {
+        assert_eq!(instance.get(name), Some(ParamValue::Doubles(vec![2.0])));
+    }
+}
+
+#[test]
+fn a_string_choice_starts_from_its_first_option_when_it_has_no_default() {
+    let set = ParamSet::new();
+    for name in [c"free", c"chosen"] {
+        define(&set, c"OfxParamTypeStrChoice", name)
+            .define_str(c"OfxParamPropChoiceEnum", &[c"color", c"alpha"]);
+    }
+    let chosen = set.find(c"chosen").unwrap();
+    chosen.props.define_str(c"OfxParamPropDefault", &[c"alpha"]);
+    let instance = set.instantiate((1.0, 1.0));
+    let info = set.describe();
+    for (param, start) in info.iter().zip(["color", "alpha"]) {
+        let start = Some(ParamValue::Text(start.into()));
+        assert_eq!(param.default, start);
+        assert_eq!(instance.get(&param.name), start);
+    }
+}

@@ -104,6 +104,10 @@ pub(crate) fn binary_path(bundle: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+pub(crate) fn identity(bundle: &Path) -> PathBuf {
+    fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PluginPtr(pub(crate) *mut OfxPlugin);
 
@@ -126,7 +130,7 @@ pub(crate) fn module(bundle: &Path) -> Result<Arc<Module>, String> {
     let slot = {
         let mut modules = lock(&MODULES);
         modules
-            .entry(bundle.to_path_buf())
+            .entry(identity(bundle))
             .or_insert_with(|| Arc::new(OnceLock::new()))
             .clone()
     };

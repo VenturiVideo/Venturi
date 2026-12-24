@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString, c_int};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::props::{PropertySet, Values};
 use crate::sys::{ParamHandle, ParamSetHandle, Status, status};
@@ -62,17 +62,23 @@ pub struct ParamInfo {
     pub enabled: bool,
 }
 
+/// Told the name of a parameter that the plugin itself changed.
+type Listener = Arc<dyn Fn(&CStr) + Send + Sync>;
+type ListenerSlot = Arc<Mutex<Option<Listener>>>;
+
 pub(crate) struct Param {
     pub(crate) name: CString,
     pub(crate) kind: ParamKind,
     pub(crate) props: PropertySet,
     value: Mutex<Option<Stored>>,
+    listener: ListenerSlot,
 }
 
 pub(crate) struct ParamSet {
     #[expect(clippy::vec_box, reason = "plugins hold pointers to them")]
     params: Mutex<Vec<Box<Param>>>,
     props: PropertySet,
+    listener: ListenerSlot,
 }
 
 impl ParamKind {
@@ -123,11 +129,39 @@ impl Param {
         std::ptr::from_ref(self).cast_mut().cast()
     }
 
-    pub(crate) fn set(&self, value: ParamValue) -> Result<(), OfxError> {
+    /// Whether the value changed.
+    fn set(&self, value: ParamValue) -> Result<bool, OfxError> {
         let stored = self.stored(value)?;
         let mut slot = lock(&self.value);
-        *slot = Some(stored);
+        let changed = !slot.as_ref().is_some_and(|old| old.same(&stored));
+        if changed {
+            *slot = Some(stored);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn set_by_plugin(&self, value: ParamValue) -> Result<(), OfxError> {
+        if self.set(value)? {
+            // Out of its lock: the plugin may change other parameters when told.
+            let listener = lock(&self.listener).clone();
+            if let Some(told) = listener {
+                told(&self.name);
+            }
+        }
         Ok(())
+    }
+
+    /// The default as listed, or the first option of a string choice without a valid one.
+    fn default(&self) -> Option<ParamValue> {
+        let default = listed(&self.props, self.kind.shape()?, c"OfxParamPropDefault");
+        if self.kind == ParamKind::StrChoice {
+            let options = self.props.strings(c"OfxParamPropChoiceEnum");
+            let valid = matches!(&default, Some(ParamValue::Text(text)) if options.contains(text));
+            if !valid && let Some(first) = options.into_iter().next() {
+                return Some(ParamValue::Text(first));
+            }
+        }
+        default
     }
 
     fn wrong_type(&self) -> OfxError {
@@ -196,7 +230,12 @@ impl ParamSet {
         Self {
             params: Mutex::new(Vec::new()),
             props: PropertySet::new(),
+            listener: ListenerSlot::default(),
         }
+    }
+
+    pub(crate) fn listen(&self, listener: Option<Listener>) {
+        *lock(&self.listener) = listener;
     }
 
     pub(crate) fn define(&self, kind: &CStr, name: &CStr) -> Result<&Param, Status> {
@@ -210,6 +249,7 @@ impl ParamSet {
             kind,
             props: PropertySet::new(),
             value: Mutex::new(None),
+            listener: self.listener.clone(),
         });
         define_props(&boxed.props, kind, name);
         let param: *const Param = &*boxed;
@@ -235,7 +275,8 @@ impl ParamSet {
         param.value().as_ref().map(ParamValue::from)
     }
 
-    pub(crate) fn set(&self, name: &str, value: ParamValue) -> Result<(), OfxError> {
+    /// Whether the value changed.
+    pub(crate) fn set(&self, name: &str, value: ParamValue) -> Result<bool, OfxError> {
         let param = self
             .find(&CString::new(name).map_err(|_| OfxError::UnknownParam(name.to_owned()))?)
             .ok_or_else(|| OfxError::UnknownParam(name.to_owned()))?;
@@ -261,16 +302,15 @@ impl ParamSet {
         for p in params.iter() {
             let props = p.props.clone();
             props.define_str(c"OfxPropType", &[c"OfxTypeParameterInstance"]);
-            let value = match p.kind.shape() {
-                Some(shape) => listed(&props, shape, c"OfxParamPropDefault")
-                    .and_then(|v| p.stored(normalise(&props, p.kind, v, project_size)).ok()),
-                None => None,
-            };
+            let value = p
+                .default()
+                .and_then(|v| p.stored(normalise(&props, p.kind, v, project_size)).ok());
             out_params.push(Box::new(Param {
                 name: p.name.clone(),
                 kind: p.kind,
                 props,
                 value: Mutex::new(value),
+                listener: out.listener.clone(),
             }));
         }
         drop(out_params);
@@ -291,7 +331,7 @@ impl ParamSet {
                         .unwrap_or_else(|| p.name.to_string_lossy().into_owned()),
                     hint: p.props.string(c"OfxParamPropHint").unwrap_or_default(),
                     kind: p.kind,
-                    default: listed(c"OfxParamPropDefault"),
+                    default: p.default(),
                     min: listed(c"OfxParamPropMin"),
                     max: listed(c"OfxParamPropMax"),
                     display_min: listed(c"OfxParamPropDisplayMin"),
@@ -318,6 +358,21 @@ impl ParamSet {
                 }
             })
             .collect()
+    }
+}
+
+impl Stored {
+    fn same(&self, other: &Stored) -> bool {
+        match (self, other) {
+            (Stored::Ints(a), Stored::Ints(b)) => a == b,
+            // By bits, or setting a NaN would be a change every time.
+            (Stored::Doubles(a), Stored::Doubles(b)) => a
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(b.iter().map(|x| x.to_bits())),
+            (Stored::Text(a), Stored::Text(b)) => a == b,
+            _ => false,
+        }
     }
 }
 

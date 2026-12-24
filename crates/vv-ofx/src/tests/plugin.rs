@@ -38,7 +38,8 @@ fn only_the_plugins_that_can_filter_a_clip_are_listed() {
         [
             "org.venturi.fixture.gain",
             "org.venturi.fixture.gradient",
-            "org.venturi.fixture.failing"
+            "org.venturi.fixture.failing",
+            "org.venturi.fixture.reactive"
         ]
     );
     let gain = &plugins[0];
@@ -153,4 +154,110 @@ fn instances_render_at_the_same_time() {
             });
         }
     });
+}
+
+/// What the "reactive" plugin has done since the last call.
+fn trace(instance: &Instance) -> Vec<String> {
+    let lines = instance.effect.props.string(c"OfxPropLabel").unwrap();
+    instance.effect.props.define_str(c"OfxPropLabel", &[c""]);
+    lines.lines().map(str::to_owned).collect()
+}
+
+fn on() -> ParamValue {
+    ParamValue::Ints(vec![1])
+}
+
+#[test]
+fn a_plugin_is_told_of_the_params_it_changes_itself() {
+    let mut reactive = instance("reactive");
+    trace(&reactive);
+    let value = ParamValue::Doubles(vec![3.0]);
+    reactive.set_param("value", value.clone()).unwrap();
+    assert_eq!(
+        reactive.param("double"),
+        Some(ParamValue::Doubles(vec![6.0]))
+    );
+    assert_eq!(
+        trace(&reactive),
+        [
+            "begin",
+            "value OfxChangeUserEdited",
+            "begin",
+            "double OfxChangePluginEdited",
+            "end",
+            "end"
+        ]
+    );
+    reactive.set_param("value", value).unwrap();
+    assert!(trace(&reactive).is_empty());
+}
+
+#[test]
+fn a_failed_notification_is_closed_and_sent_again() {
+    let mut reactive = instance("reactive");
+    trace(&reactive);
+    let failed = reactive.set_param("flaky", on());
+    assert!(matches!(failed, Err(OfxError::Action { .. })));
+    let told = ["begin", "flaky OfxChangeUserEdited", "end"];
+    assert_eq!(trace(&reactive), told);
+    reactive
+        .effect
+        .props
+        .define_str(c"OfxPropLabel", &[c"flaky\n"]);
+    reactive.set_param("flaky", on()).unwrap();
+    assert_eq!(trace(&reactive)[1..], told);
+    reactive.set_param("flaky", on()).unwrap();
+    assert!(trace(&reactive).is_empty());
+}
+
+#[test]
+fn a_param_that_changes_the_output_format_is_checked_before_rendering() {
+    let mut reactive = instance("reactive");
+    let mut rgba = picture();
+    reactive.set_param("straight", on()).unwrap();
+    for _ in 0..2 {
+        let refused = reactive.render(0.0, &mut rgba);
+        assert!(matches!(refused, Err(OfxError::Unsupported(_))));
+        assert_eq!(rgba, picture());
+    }
+    reactive
+        .set_param("straight", ParamValue::Ints(vec![0]))
+        .unwrap();
+    reactive.render(0.0, &mut rgba).unwrap();
+}
+
+#[test]
+fn an_identity_at_another_time_is_refused() {
+    let mut reactive = instance("reactive");
+    reactive.set_param("later", on()).unwrap();
+    let mut rgba = picture();
+    let refused = reactive.render(0.0, &mut rgba);
+    assert!(matches!(refused, Err(OfxError::Unsupported(_))));
+    assert_eq!(rgba, picture());
+}
+
+#[test]
+fn the_source_has_bounds_before_the_render_and_a_name_for_each_image() {
+    let mut reactive = instance("reactive");
+    trace(&reactive);
+    let mut render = || {
+        reactive.render(0.0, &mut picture()).unwrap();
+        let [bounds, image] = trace(&reactive).try_into().unwrap();
+        assert_eq!(bounds, "source 5x3");
+        image
+    };
+    let first = render();
+    assert!(first.starts_with("image Source"));
+    assert_ne!(first, render());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_reached_through_a_link_is_loaded_once() {
+    let bundle = std::path::absolute(fixture_bundle()).unwrap();
+    let link = std::env::temp_dir().join(format!("vv-ofx-{}-link", std::process::id()));
+    std::os::unix::fs::symlink(bundle.parent().unwrap(), &link).unwrap();
+    let linked = Plugin::load_bundle(&link.join(bundle.file_name().unwrap()));
+    std::fs::remove_file(&link).unwrap();
+    assert!(Arc::ptr_eq(&linked.unwrap()[0].0, &plugin("gain").0));
 }

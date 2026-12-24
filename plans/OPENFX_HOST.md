@@ -14,9 +14,12 @@ preview and in the export.
 - OpenFX 1.5 image effects on Linux, Windows and macOS, in the Filter
   context, or General for a plugin that has no Filter.
 - CPU rendering of whole RGBA frames, float or 8 bit, premultiplied.
-- Out for now: a second mandatory input (transitions), retimers, overlays
-  and other interacts, GPU rendering, animated parameters, and plugins that
-  ask for another output format. Such a plugin is refused with a reason.
+- Out for now: a second mandatory input (transitions), retimers, GPU
+  rendering, animated parameters, and plugins that ask for another output
+  format. A plugin that cannot work without one of these is refused with a
+  reason.
+- Overlays and other interacts are not drawn, and the host says so. A plugin
+  that offers one still loads: its parameters do the same job.
 
 ## 2. Design as built (`vv-ofx`)
 

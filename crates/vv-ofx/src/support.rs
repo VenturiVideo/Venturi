@@ -137,17 +137,22 @@ unsafe extern "C" fn multi_thread(
     if INDEX.with(|c| c.get()).is_some() {
         return status::ERR_EXISTS;
     }
-    let max = if n_threads == 0 { cpus() } else { n_threads };
-    if max == 0 {
-        return status::OK;
-    }
-    // More calls than CPUs is allowed; only the number alive at once is capped.
-    let workers = max.min(cpus());
+    let max = if n_threads == 0 {
+        cpus()
+    } else {
+        n_threads.min(cpus())
+    };
     let job = Job { func, max, arg };
     let next = AtomicU32::new(0);
     thread::scope(|s| {
-        for _ in 1..workers {
-            s.spawn(|| job.run(&next));
+        for _ in 1..max {
+            // A failed spawn leaves the remaining calls to the calling thread below.
+            if thread::Builder::new()
+                .spawn_scoped(s, || job.run(&next))
+                .is_err()
+            {
+                break;
+            }
         }
         job.run(&next);
     });
