@@ -24,6 +24,10 @@ use vv_core::{ClipSource, FrameIdx, MediaId, Project, Timeline, TimelineId};
 use vv_media::proxy::ProxyQuality;
 use vv_media::{Decoder, FrameYuv420, SharedFrameCache, WantedRange};
 
+/// A decoder the playhead has overtaken resumes this far ahead of it, so that
+/// its next frames are in time.
+const LATE_LEAD_SECS: f64 = 0.15;
+
 /// Seconds buffered ahead of the playhead, by default.
 pub const DEFAULT_LOOKAHEAD_SECS: f64 = 3.0;
 
@@ -575,6 +579,13 @@ impl OpenDecoder {
         }
     }
 
+    /// The first frame still to come out: a pending skip has given up the ones
+    /// before its target.
+    fn position(&self) -> FrameIdx {
+        self.next_frame
+            .max(self.decoder.skip_target().unwrap_or_default())
+    }
+
     /// The GOP as far as decoding or seeks have shown it, `None` before any.
     fn known_gop(&self) -> Option<FrameIdx> {
         match (self.gop(), self.min_gop) {
@@ -648,6 +659,8 @@ fn worker_loop(
     // Previous cycle interrupted by a playhead jump: it restarts
     // immediately instead of waiting for `POLL_INTERVAL`.
     let mut retry_immediately = false;
+    let mut late = false;
+    let mut resume_at: FrameIdx = 0;
     let mut sizes = DecodeSizes {
         divisor: 1,
         shown: shown_sizes(&project, timeline_id, 1.0),
@@ -749,7 +762,12 @@ fn worker_loop(
             sizes.shown = shown.shown;
         }
 
-        let from = shared.target.frame();
+        let live = shared.target.frame();
+        let fps = project
+            .timelines
+            .get(timeline_id)
+            .map_or(0.0, |t| t.fps.as_f64());
+        let from = cycle_start(live, fps, shared.target.speed(), late, &mut resume_at);
         let went_backward = last_from_frame.is_some_and(|last| from < last);
         last_from_frame = Some(from);
         let outcome = walk_and_fill_paced(
@@ -771,7 +789,38 @@ fn worker_loop(
             shared.zero_copy.as_ref(),
         );
         retry_immediately = outcome.interrupted;
-        shared.caught_up.store(outcome.caught_up, Ordering::Relaxed);
+        late = outcome.late;
+        // Until the playhead gets to `from`, the viewer waits for the frames
+        // given up instead of dropping the layer.
+        let caught_up = outcome.caught_up && from <= shared.target.frame();
+        shared.caught_up.store(caught_up, Ordering::Relaxed);
+    }
+}
+
+fn playing_up_to_1x(speed: f64) -> bool {
+    speed > 0.0 && speed <= 1.0
+}
+
+/// Where a cycle starts: at the playhead, or at `resume_at` as long as the
+/// frames before it are given up, the previous cycle having ended `late`.
+fn cycle_start(
+    live: FrameIdx,
+    fps: f64,
+    speed: f64,
+    late: bool,
+    resume_at: &mut FrameIdx,
+) -> FrameIdx {
+    if !playing_up_to_1x(speed) {
+        return live;
+    }
+    let lead = ((LATE_LEAD_SECS * fps).ceil() as FrameIdx).max(MIN_MARGIN_FRAMES);
+    if late {
+        *resume_at = live + lead;
+    }
+    if (live..=live + lead).contains(resume_at) {
+        *resume_at
+    } else {
+        live
     }
 }
 
@@ -1138,12 +1187,12 @@ fn position_decoder_with(
         open.remove(&media_id);
     }
     if let Some(o) = open.get_mut(&media_id) {
-        let needs_seek = segment_start > o.next_frame + o.seek_threshold_frames()
-            || (went_backward && segment_start < o.next_frame)
+        let at = o.position();
+        let needs_seek = segment_start > at + o.seek_threshold_frames()
+            || (went_backward && segment_start < at)
             // An eviction may have removed the tail the decoder thinks it already
             // produced: it is checked against the cache.
-            || (o.next_frame > segment_start
-                && !caches.covers(media_id, segment_start, o.next_frame - 1));
+            || (at > segment_start && !caches.covers(media_id, segment_start, at - 1));
         if !needs_seek {
             return Positioned::Reused;
         }
@@ -1283,6 +1332,8 @@ struct WalkOutcome {
     /// The playhead moved enough to make the remaining work obsolete:
     /// it restarts immediately with the new target.
     interrupted: bool,
+    /// Interrupted because the playhead passed the frames being decoded.
+    late: bool,
     /// The whole window is cached: the UI can stop asking for repaints.
     caught_up: bool,
 }
@@ -1290,11 +1341,13 @@ struct WalkOutcome {
 impl WalkOutcome {
     const SETTLED: Self = Self {
         interrupted: false,
+        late: false,
         caught_up: true,
     };
     /// Stopped by the budget or by transit: there is still work, but not right away.
     const UNFINISHED: Self = Self {
         interrupted: false,
+        late: false,
         caught_up: false,
     };
 }
@@ -2070,6 +2123,7 @@ fn fill_keyframes(
         if ctx.target.interrupted_since(ctx.jumps) {
             return ControlFlow::Break(WalkOutcome {
                 interrupted: true,
+                late: false,
                 caught_up: false,
             });
         }
@@ -2151,6 +2205,7 @@ fn fill_keyframes(
             if ctx.target.interrupted_since(ctx.jumps) {
                 return ControlFlow::Break(WalkOutcome {
                     interrupted: true,
+                    late: false,
                     caught_up: false,
                 });
             }
@@ -2205,6 +2260,7 @@ fn fill_segments(
         if ctx.target.interrupted_since(ctx.jumps) {
             return ControlFlow::Break(WalkOutcome {
                 interrupted: true,
+                late: false,
                 caught_up: false,
             });
         }
@@ -2260,7 +2316,7 @@ fn fill_segments(
             Positioned::Reused => {
                 let od = open.get_mut(&segment.media_id).unwrap();
                 let first_wanted = first_wanted_frame(ctx.window, segment, od.next_frame);
-                if first_wanted > od.next_frame {
+                if first_wanted > od.position() {
                     od.decoder.skip_before(first_wanted);
                 }
             }
@@ -2268,6 +2324,8 @@ fn fill_segments(
                 let od = open.get_mut(&segment.media_id).unwrap();
                 if let Some(landing) = od.decoder.landing() {
                     od.record_keyframe_landing(landing, segment.source_start);
+                    // Known already: an interrupted cycle must not seek again.
+                    od.next_frame = landing;
                     let first_wanted = first_wanted_frame(ctx.window, segment, landing);
                     if ctx.keyframe_first && !is_proxy {
                         show_landing_first(ctx, od, segment.media_id, first_wanted - landing);
@@ -2408,7 +2466,15 @@ fn fill_segments(
             // Live target: if the playhead moved past the threshold the prefetch is
             // obsolete and it restarts immediately.
             let live = ctx.target.frame();
+            let late = playing_up_to_1x(ctx.target.speed())
+                // Not the window behind, which the playhead has passed anyway.
+                && segment.timeline_start >= ctx.from_frame
+                && segment.timeline_position_of(od.next_frame.max(segment.source_start)) < live;
+            // The cycle started ahead of a playhead that has now stopped.
+            let stopped_before = ctx.target.speed() <= 0.0 && live < ctx.from_frame;
             if ctx.target.interrupted_since(ctx.jumps)
+                || late
+                || stopped_before
                 || (live - ctx.from_frame).abs() > threshold_frames
                 || ctx.decide_by.is_some_and(|by| Instant::now() >= by)
             {
@@ -2425,6 +2491,7 @@ fn fill_segments(
                 }
                 return ControlFlow::Break(WalkOutcome {
                     interrupted: true,
+                    late,
                     caught_up: false,
                 });
             }
