@@ -459,6 +459,9 @@ impl ExportDialog {
                     ui.end_row();
                 }
 
+                if audio.codec == AudioCodec::Alac {
+                    return;
+                }
                 ui.label("Bitrate");
                 let items: Vec<_> = [96, 128, 160, 192, 256, 320]
                     .into_iter()
@@ -609,6 +612,7 @@ fn audio_codec_label(codec: AudioCodec) -> Cow<'static, str> {
     match codec {
         AudioCodec::Aac => "AAC – ffmpeg".into(),
         AudioCodec::FdkAac => t!("export.codec_fdk"),
+        AudioCodec::Alac => "ALAC".into(),
     }
 }
 

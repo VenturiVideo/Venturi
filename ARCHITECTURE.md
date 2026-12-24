@@ -471,11 +471,11 @@ Done:
   fallback per media.
 - Audio-only media (wav, mp3, flac…): nominal fps `AUDIO_ONLY_FPS`, no proxy
   or thumbnail, only audio clips on the timeline.
-- H.264 + AAC export in MP4 (Ctrl+Shift+E) from a settings window:
+- H.264 export in MP4 with AAC or ALAC (Ctrl+Shift+E) from a settings window:
   destination, in/out range or the whole timeline, decoder (CPU or any GPU
   decoder of the machine, the one of Settings > Playback first), video encoder (x264, NVENC or Vulkan; x264 or
   VideoToolbox on macOS) with preset and quality, reduced resolution, audio encoder
-  (native AAC/FDK) with preset and bitrate. Default: NVENC and FDK if
+  (native AAC/FDK with bitrate control or 24-bit ALAC). Default: NVENC and FDK if
   available, otherwise x264 `superfast` CRF 20 and native AAC. The last
   settings persist for the session.
 - Project as a `.vvproj` file in RON (Ctrl+O, Ctrl+S, Ctrl+Shift+S).
