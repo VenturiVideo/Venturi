@@ -16,6 +16,7 @@ use crate::settings::{Action, Keymap, Settings, Shortcut};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     General,
+    Appearance,
     Playback,
     Recording,
     Integrations,
@@ -25,8 +26,9 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::General,
+        Section::Appearance,
         Section::Playback,
         Section::Recording,
         Section::Integrations,
@@ -38,6 +40,7 @@ impl Section {
     fn title(self) -> Cow<'static, str> {
         match self {
             Section::General => t!("settings.section_general"),
+            Section::Appearance => t!("settings.section_appearance"),
             Section::Playback => t!("settings.section_playback"),
             Section::Recording => t!("settings.section_recording"),
             Section::Integrations => t!("settings.section_integrations"),
@@ -135,16 +138,28 @@ impl SettingsDialog {
             .default_size([640.0, 480.0])
             .show(ctx, |ui| {
                 ui.horizontal_top(|ui| {
+                    let mut next = self.section;
                     ui.vertical(|ui| {
                         ui.set_width(170.0);
                         for section in Section::ALL {
-                            ui.selectable_value(&mut self.section, section, section.title());
+                            ui.selectable_value(&mut next, section, section.title());
                         }
                     });
                     ui.separator();
-                    ui.vertical(|ui| match self.section {
+                    // Let the departing section commit deferred edits on focus loss.
+                    let section = self.section;
+                    if next != section {
+                        self.section = next;
+                        ui.ctx().request_repaint();
+                    }
+                    ui.vertical(|ui| match section {
                         Section::General => {
                             response.changed |= general_section(ui, settings);
+                        }
+                        Section::Appearance => {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .show(ui, crate::ui_scale::show);
                         }
                         Section::Recording => {
                             let (changed, pick) = recording_section(

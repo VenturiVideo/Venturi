@@ -37,6 +37,7 @@ impl VenturiApp {
         let menu_paste = std::mem::take(&mut self.menu_paste_pending);
         let mut open_compound = false;
         let mut exit_compound = false;
+        let mut reset_ui_scale = false;
         ui.input(|i| {
             arrow_input.1 = i.time;
             // Mouse "back" button, as in a web browser.
@@ -190,10 +191,12 @@ impl VenturiApp {
                 self.open_paste_attributes_dialog();
             }
             // An action bound later to the same keys wins over the preset.
-            if !Action::ALL.into_iter().any(pressed)
-                && let Some(id) = self.library.preset_pressed(i)
-            {
-                self.apply_preset_to_selection(&id);
+            if !Action::ALL.into_iter().any(pressed) {
+                if let Some(id) = self.library.preset_pressed(i) {
+                    self.apply_preset_to_selection(&id);
+                } else {
+                    reset_ui_scale = settings::Shortcut::ctrl(egui::Key::Num0).pressed(i);
+                }
             }
             if pressed(Action::ZoomIn) {
                 self.timeline_state.zoom_in();
@@ -239,6 +242,9 @@ impl VenturiApp {
             } else {
                 self.open_selected_pool_compound();
             }
+        }
+        if reset_ui_scale {
+            crate::ui_scale::reset(ui.ctx());
         }
         self.timeline_state.open_selected_compound = open_compound && !pool_focused;
         self.exit_compound_requested = exit_compound;
