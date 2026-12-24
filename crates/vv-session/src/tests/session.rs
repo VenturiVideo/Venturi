@@ -656,8 +656,7 @@ fn import_one(session: &mut Session, path: PathBuf) -> MediaId {
     session.project.media_pool.keys().next().unwrap()
 }
 
-#[test]
-fn a_relink_does_not_touch_a_replacement_project() {
+fn relink_across_a_replacement(wait_for_outcome: bool) {
     let dir = test_dir("relink-replaced");
     let mut session = Session::default();
     let media = import_one(&mut session, clip_file(&dir, "a.mp4"));
@@ -666,9 +665,18 @@ fn a_relink_does_not_touch_a_replacement_project() {
     let unrelated = import_one(&mut other, clip_file(&dir, "unrelated.mp4"));
     assert_eq!(media, unrelated, "the ids must collide");
 
+    let (outcome_ready, ready) = std::sync::mpsc::channel();
+    session.set_waker(Waker::new(move || {
+        let _ = outcome_ready.send(());
+    }));
     session
         .relink(RelinkRequest::Chosen(vec![(media, moved, None)]))
         .unwrap();
+    if wait_for_outcome {
+        ready
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap();
+    }
     session.install_project(other.project, None);
     let events = run_jobs(&mut session);
 
@@ -682,6 +690,16 @@ fn a_relink_does_not_touch_a_replacement_project() {
             ..
         }]
     ));
+}
+
+#[test]
+fn a_running_relink_does_not_touch_a_replacement_project() {
+    relink_across_a_replacement(false);
+}
+
+#[test]
+fn a_relink_done_but_not_applied_does_not_touch_a_replacement_project() {
+    relink_across_a_replacement(true);
 }
 
 #[test]
@@ -740,6 +758,8 @@ fn an_otio_import_does_not_reuse_unrelated_media_of_a_replacement_project() {
     import_one(&mut other, clip_file(&dir, "unrelated.mp4"));
 
     session.install_project(other.project, None);
+    assert!(!session.has_unsaved_changes(), "nothing imported unasked");
+    assert_eq!(session.otio_awaiting_decision(), Some(("edit", 0)));
     session.finish_otio_import(Some(true));
     session.tick();
 
@@ -770,4 +790,34 @@ fn an_otio_import_asks_again_about_the_media_of_a_replacement_project() {
 
     let clip = &session.project.timelines[result.timelines[0]].tracks[0].clips[0];
     assert!(matches!(clip.source, vv_core::ClipSource::Media(id) if id == reused));
+}
+
+#[test]
+fn an_otio_import_can_still_be_declined_in_a_replacement_project() {
+    let dir = test_dir("otio-replaced-cancel");
+    let mut session = awaiting_otio_decision(&dir);
+
+    session.new_project();
+    session.finish_otio_import(None);
+
+    assert!(matches!(
+        session.tick().as_slice(),
+        [SessionEvent::OtioCancelled { .. }]
+    ));
+    assert!(!session.has_unsaved_changes());
+    assert!(session.project.timelines.is_empty());
+}
+
+#[test]
+fn an_otio_import_into_a_replaced_project_is_not_reported_as_done() {
+    let dir = test_dir("otio-replaced-done");
+    let mut session = awaiting_otio_decision(&dir);
+
+    session.finish_otio_import(Some(false));
+    session.new_project();
+
+    assert!(matches!(
+        session.tick().as_slice(),
+        [SessionEvent::OtioCancelled { .. }]
+    ));
 }

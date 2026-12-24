@@ -193,8 +193,15 @@ impl Session {
                 end: RelinkEnd::Cancelled,
             });
         }
-        if let Some((job, merge)) = self.jobs.otio_merge.take() {
-            self.merge_otio_or_ask(job, merge.imported, merge.name);
+        for event in &mut self.jobs.events {
+            if let SessionEvent::OtioImported { job, .. } = event {
+                *event = SessionEvent::OtioCancelled { job: *job };
+            }
+        }
+        // Still asked without matches: the import can be declined.
+        if let Some((job, mut merge)) = self.jobs.otio_merge.take() {
+            merge.matches = self.media_with_same_name(&merge.imported.project);
+            self.jobs.otio_merge = Some((job, merge));
         }
     }
 
@@ -490,7 +497,25 @@ impl Session {
         };
         let job = running.job;
         match running.handle.join() {
-            Ok(Ok(imported)) => self.merge_otio_or_ask(job, imported, running.name),
+            Ok(Ok(imported)) => {
+                let matches = self.media_with_same_name(&imported.project);
+                let merge = PendingOtioMerge {
+                    imported,
+                    name: running.name,
+                    matches,
+                };
+                if merge.matches.is_empty() {
+                    let result = self.merge_otio(merge, false);
+                    self.jobs
+                        .events
+                        .push(SessionEvent::OtioImported { job, result });
+                } else {
+                    self.jobs.otio_merge = Some((job, merge));
+                    self.jobs
+                        .events
+                        .push(SessionEvent::OtioNeedsDecision { job });
+                }
+            }
             Ok(Err(error)) => self
                 .jobs
                 .events
@@ -500,22 +525,6 @@ impl Session {
                 error: "panic".into(),
             }),
         }
-    }
-
-    fn merge_otio_or_ask(&mut self, job: JobId, imported: OtioImport, name: String) {
-        let merge = PendingOtioMerge {
-            matches: self.media_with_same_name(&imported.project),
-            imported,
-            name,
-        };
-        let event = if merge.matches.is_empty() {
-            let result = self.merge_otio(merge, false);
-            SessionEvent::OtioImported { job, result }
-        } else {
-            self.jobs.otio_merge = Some((job, merge));
-            SessionEvent::OtioNeedsDecision { job }
-        };
-        self.jobs.events.push(event);
     }
 
     fn media_with_same_name(&self, imported: &vv_core::Project) -> HashMap<MediaId, MediaId> {

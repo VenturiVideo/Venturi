@@ -68,6 +68,10 @@ project.otio_media_exist_detail:
   en: "%{count} media of the OTIO file have the same name as media already in the project."
   it: "%{count} media del file OTIO hanno lo stesso nome di media già presenti nel progetto."
 
+project.otio_import_confirm:
+  en: "Import the OTIO file into this project?"
+  it: "Importare il file OTIO in questo progetto?"
+
 project.otio_import_into_folder:
   en: "Import into folder \"%{folder}\""
   it: "Importa nella cartella \"%{folder}\""

@@ -684,8 +684,13 @@ impl VenturiApp {
         let name = name.to_owned();
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::new("otio_merge")).show(ui.ctx(), |ui| {
-            ui.heading(t!("project.otio_media_exist"));
-            ui.label(t!("project.otio_media_exist_detail", count = matches));
+            // None are left once the project is replaced meanwhile.
+            if matches > 0 {
+                ui.heading(t!("project.otio_media_exist"));
+                ui.label(t!("project.otio_media_exist_detail", count = matches));
+            } else {
+                ui.heading(t!("project.otio_import_confirm"));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
@@ -694,7 +699,7 @@ impl VenturiApp {
                 {
                     choice = Some(Some(false));
                 }
-                if ui.button(t!("project.otio_use_existing")).clicked() {
+                if matches > 0 && ui.button(t!("project.otio_use_existing")).clicked() {
                     choice = Some(Some(true));
                 }
                 if ui.button(t!("common.cancel")).clicked() {
