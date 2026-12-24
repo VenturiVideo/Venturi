@@ -156,14 +156,6 @@ impl Jobs {
         self.next_id += 1;
         self.next_id
     }
-
-    /// The running import goes on into the new project, but the media it
-    /// already added stayed in the old one.
-    pub(crate) fn project_replaced(&mut self) {
-        if let Some(import) = &mut self.import {
-            import.imported.clear();
-        }
-    }
 }
 
 /// Absolute, symlink-free form of `path`, or `path` itself if the file is
@@ -180,6 +172,32 @@ pub fn file_label(path: &Path) -> String {
 }
 
 impl Session {
+    /// Imports go on into the new project; what they and the other jobs hold
+    /// of the old one is dropped, its ids can match unrelated entities.
+    pub(crate) fn detach_jobs_from_replaced_project(&mut self) {
+        if let Some(import) = &mut self.jobs.import {
+            import.imported.clear();
+            import.folders.clear();
+        }
+        for (_, files) in &mut self.jobs.queued_imports {
+            for (_, folder) in files {
+                *folder = None;
+            }
+        }
+        self.jobs.import_step = None;
+        self.cancel_relink();
+        // Not left to `poll_relink`: it may have finished already.
+        if let Some((job, _)) = self.jobs.relink.take() {
+            self.jobs.events.push(SessionEvent::RelinkFinished {
+                job,
+                end: RelinkEnd::Cancelled,
+            });
+        }
+        if let Some((job, merge)) = self.jobs.otio_merge.take() {
+            self.merge_otio_or_ask(job, merge.imported, merge.name);
+        }
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = waker;
     }
@@ -472,25 +490,7 @@ impl Session {
         };
         let job = running.job;
         match running.handle.join() {
-            Ok(Ok(imported)) => {
-                let matches = self.media_with_same_name(&imported.project);
-                let merge = PendingOtioMerge {
-                    imported,
-                    name: running.name,
-                    matches,
-                };
-                if merge.matches.is_empty() {
-                    let result = self.merge_otio(merge, false);
-                    self.jobs
-                        .events
-                        .push(SessionEvent::OtioImported { job, result });
-                } else {
-                    self.jobs.otio_merge = Some((job, merge));
-                    self.jobs
-                        .events
-                        .push(SessionEvent::OtioNeedsDecision { job });
-                }
-            }
+            Ok(Ok(imported)) => self.merge_otio_or_ask(job, imported, running.name),
             Ok(Err(error)) => self
                 .jobs
                 .events
@@ -500,6 +500,22 @@ impl Session {
                 error: "panic".into(),
             }),
         }
+    }
+
+    fn merge_otio_or_ask(&mut self, job: JobId, imported: OtioImport, name: String) {
+        let merge = PendingOtioMerge {
+            matches: self.media_with_same_name(&imported.project),
+            imported,
+            name,
+        };
+        let event = if merge.matches.is_empty() {
+            let result = self.merge_otio(merge, false);
+            SessionEvent::OtioImported { job, result }
+        } else {
+            self.jobs.otio_merge = Some((job, merge));
+            SessionEvent::OtioNeedsDecision { job }
+        };
+        self.jobs.events.push(event);
     }
 
     fn media_with_same_name(&self, imported: &vv_core::Project) -> HashMap<MediaId, MediaId> {
