@@ -3009,3 +3009,35 @@ fn bench_resampled_audio() {
         }
     }
 }
+
+#[test]
+fn a_buffer_started_before_pause_cannot_move_the_paused_clock() {
+    let clock = PlaybackClock::default();
+    clock.seek(107);
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.pause();
+    clock.seek(start);
+    let mut buffer = [0.25, -0.5];
+    clock.commit_buffer(start, 1, &mut buffer);
+    assert_eq!(buffer, [0.0; 2]);
+    assert_eq!(clock.position(), 107);
+    assert_eq!(clock.playing_position(), None);
+    clock.play();
+    let mut resumed = [0.25, -0.5];
+    clock.commit_buffer(clock.playing_position().unwrap(), 1, &mut resumed);
+    assert_eq!(resumed, [0.25, -0.5]);
+    assert_eq!(clock.position(), 108);
+}
+
+#[test]
+fn a_seek_during_a_mix_wins_over_the_pending_advance() {
+    let clock = PlaybackClock::default();
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(320);
+    let mut buffer = [0.5; 32];
+    clock.commit_buffer(start, 16, &mut buffer);
+    assert_eq!(buffer, [0.0; 32]);
+    assert_eq!(clock.playing_position(), Some(320));
+}
