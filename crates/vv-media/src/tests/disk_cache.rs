@@ -107,3 +107,58 @@ fn custom_dir_overrides_the_default_until_reset() {
     set_dir(name, None);
     assert_eq!(dir(name), default_dir(name));
 }
+
+#[cfg(unix)]
+#[test]
+fn clearing_a_default_cache_protects_linked_folders() {
+    use std::os::unix::fs::symlink;
+
+    // Isolate both the default paths and the active cache map from other tests.
+    if let Some(root) = std::env::var_os("VV_CACHE_CHILD") {
+        assert_eq!(std::env::var_os("XDG_CACHE_HOME"), Some(root));
+    } else {
+        let tmp = TempDir::new("vv-linked-cache");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("XDG_CACHE_HOME", &*tmp)
+            .env("VV_CACHE_CHILD", &*tmp)
+            .args([
+                "--exact",
+                "disk_cache::tests::clearing_a_default_cache_protects_linked_folders",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let models = default_dir("models");
+    let proxies = default_dir("proxies");
+    std::fs::create_dir(models.parent().unwrap()).unwrap();
+    std::fs::create_dir(&models).unwrap();
+    let weights = models.join("weights.bin");
+    std::fs::write(&weights, b"keep").unwrap();
+    symlink(&models, &proxies).unwrap();
+    let result = clear("proxies", &proxies);
+    assert!(weights.exists());
+    assert!(result.is_err());
+
+    std::fs::remove_file(&proxies).unwrap();
+    let unrelated = default_dir("documents");
+    std::fs::create_dir(&unrelated).unwrap();
+    symlink(&unrelated, &proxies).unwrap();
+    assert!(clear("proxies", &proxies).is_err());
+    std::fs::remove_file(&proxies).unwrap();
+
+    std::fs::create_dir(&proxies).unwrap();
+    let nested = proxies.join("other");
+    std::fs::create_dir(&nested).unwrap();
+    symlink(&nested, default_dir("levels")).unwrap();
+    assert!(clear("proxies", &proxies).is_err());
+    assert!(nested.exists());
+    std::fs::remove_file(default_dir("levels")).unwrap();
+    std::fs::write(proxies.join(MARKER), "waveforms").unwrap();
+    assert!(clear("proxies", &proxies).is_err());
+    assert!(nested.exists());
+    std::fs::remove_file(proxies.join(MARKER)).unwrap();
+    clear("proxies", &proxies).unwrap();
+    assert!(!nested.exists());
+}
