@@ -1,6 +1,7 @@
+use super::catch_up::source_frame_at;
 use super::*;
 use vv_core::{Clip, ClipId, MediaItem, MediaMeta, Rational, Track, TrackKind};
-use vv_media::HwPriority;
+use vv_media::{HwPriority, Rounding};
 
 fn make_test_clip(
     dir_name: &str,
@@ -598,20 +599,8 @@ fn collect_media_segments_stops_at_a_cyclic_compound_clip_instead_of_overflowing
 fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
     let (media_a, media_b) = two_media_ids();
     let segments = vec![
-        WantedRange {
-            media_id: media_a,
-            source_start: 0,
-            source_end: 44,
-            timeline_start: 100,
-            rate: Rational::new(1, 1),
-        },
-        WantedRange {
-            media_id: media_b,
-            source_start: 0,
-            source_end: 44,
-            timeline_start: 100,
-            rate: Rational::new(1, 1),
-        },
+        WantedRange::new(media_a, 0, 44, 100, Pace::moving(Rational::new(1, 1))),
+        WantedRange::new(media_b, 0, 44, 100, Pace::moving(Rational::new(1, 1))),
     ];
 
     let chunks = chunk_forward_segments_near_to_far(&segments);
@@ -641,13 +630,8 @@ fn chunk_forward_segments_near_to_far_interleaves_two_overlapping_tracks() {
 #[test]
 fn chunk_behind_segments_near_to_far_splits_from_the_near_edge_without_gaps() {
     let (media_a, _) = two_media_ids();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 100,
-        source_end: 132, // 33 frames: 2 chunks of 15 + 1 of 3
-        timeline_start: 500,
-        rate: Rational::one(),
-    };
+    // 33 frames: 2 chunks of 15 + 1 of 3.
+    let segment = WantedRange::new(media_a, 100, 132, 500, Pace::moving(Rational::one()));
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
 
@@ -671,13 +655,7 @@ fn chunk_behind_segments_near_to_far_splits_from_the_near_edge_without_gaps() {
 #[test]
 fn chunk_behind_segments_near_to_far_keeps_a_short_segment_whole() {
     let (media_a, _) = two_media_ids();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 40,
-        source_end: 44,
-        timeline_start: 40,
-        rate: Rational::one(),
-    };
+    let segment = WantedRange::new(media_a, 40, 44, 40, Pace::moving(Rational::one()));
 
     let chunks = chunk_behind_segments_near_to_far(&[segment]);
 
@@ -707,29 +685,11 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
 
     let chunks = vec![
         // media_a: entirely covered, must be discarded.
-        WantedRange {
-            media_id: media_a,
-            source_start: 118,
-            source_end: 132,
-            timeline_start: 118,
-            rate: Rational::one(),
-        },
+        WantedRange::new(media_a, 118, 132, 118, Pace::moving(Rational::one())),
         // media_b: only partially covered, stays.
-        WantedRange {
-            media_id: media_b,
-            source_start: 95,
-            source_end: 110,
-            timeline_start: 95,
-            rate: Rational::one(),
-        },
+        WantedRange::new(media_b, 95, 110, 95, Pace::moving(Rational::one())),
         // media_a: outside the cached interval, stays.
-        WantedRange {
-            media_id: media_a,
-            source_start: 50,
-            source_end: 64,
-            timeline_start: 50,
-            rate: Rational::one(),
-        },
+        WantedRange::new(media_a, 50, 64, 50, Pace::moving(Rational::one())),
     ];
 
     let remaining = without_already_cached_chunks(&caches, chunks);
@@ -1361,20 +1321,20 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
     // a tight budget or a shrinking window would do).
     let gap_at = advanced_next_frame - 3;
     let window = [
-        WantedRange {
-            media_id: media_a,
-            source_start: 0,
-            source_end: gap_at - 1,
-            timeline_start: 0,
-            rate: vv_core::Rational::one(),
-        },
-        WantedRange {
-            media_id: media_a,
-            source_start: gap_at + 1,
-            source_end: advanced_next_frame - 1,
-            timeline_start: gap_at + 1,
-            rate: vv_core::Rational::one(),
-        },
+        WantedRange::new(
+            media_a,
+            0,
+            gap_at - 1,
+            0,
+            Pace::moving(vv_core::Rational::one()),
+        ),
+        WantedRange::new(
+            media_a,
+            gap_at + 1,
+            advanced_next_frame - 1,
+            gap_at + 1,
+            Pace::moving(vv_core::Rational::one()),
+        ),
     ];
     caches.reconcile(0, &window, usize::MAX);
 
@@ -3154,13 +3114,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
     }
 
     let mut open: HashMap<MediaId, OpenDecoder> = HashMap::new();
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 5,
-        source_end: 50,
-        timeline_start: 5,
-        rate: Rational::one(),
-    };
+    let segment = WantedRange::new(media_a, 5, 50, 5, Pace::moving(Rational::one()));
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
         project: &project,
@@ -3178,6 +3132,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3234,13 +3189,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
     // decode to reach it from the keyframe at 0.
     let frame_bytes = 320 * 240 * 3 / 2;
     let tight_budget = frame_bytes * 11;
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 80,
-        source_end: 90,
-        timeline_start: 80,
-        rate: Rational::one(),
-    };
+    let segment = WantedRange::new(media_a, 80, 90, 80, Pace::moving(Rational::one()));
     let pacing = RefCell::new(Pacing::default());
     let ctx = FillContext {
         project: &project,
@@ -3258,6 +3207,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3331,13 +3281,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
     od.record_keyframe_landing(25, 25);
     open.insert(media_a, od);
 
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 24,
-        source_end: 34,
-        timeline_start: 24,
-        rate: Rational::one(),
-    };
+    let segment = WantedRange::new(media_a, 24, 34, 24, Pace::moving(Rational::one()));
     // Enough for the wanted stretch (11 frames) with plenty of margin, but
     // less than the estimated transit (24 frames): with budget=frame_bytes*20
     // the old check (estimated transit >= free space, even
@@ -3361,6 +3305,7 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let outcome = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3525,12 +3470,14 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         compound: None,
         folder: None,
     });
-    let range = |source_start, source_end| WantedRange {
-        media_id: media_a,
-        source_start,
-        source_end,
-        timeline_start: source_start,
-        rate: Rational::one(),
+    let range = |source_start, source_end| {
+        WantedRange::new(
+            media_a,
+            source_start,
+            source_end,
+            source_start,
+            Pace::moving(Rational::one()),
+        )
     };
     let segment = range(80, 90);
     let window = [range(60, 79), segment];
@@ -3553,6 +3500,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
     let _ = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
 
@@ -3585,13 +3533,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         compound: None,
         folder: None,
     });
-    let segment = WantedRange {
-        media_id: media_a,
-        source_start: 10,
-        source_end: 60,
-        timeline_start: 10,
-        rate: Rational::one(),
-    };
+    let segment = WantedRange::new(media_a, 10, 60, 10, Pace::moving(Rational::one()));
     let target = LiveTarget::still(12);
     target.jumps.fetch_add(1, Ordering::Relaxed);
     let caches = SharedFrameCache::new();
@@ -3613,6 +3555,7 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
+        catch_up_lead: None,
     };
 
     let flow = fill_segments(std::slice::from_ref(&segment), &ctx, &mut open);
@@ -3852,6 +3795,7 @@ fn bench_black_frames_after_repositioning_during_playback() {
         armed: Default::default(),
     }]);
     timeline.fps = meta.fps;
+    timeline.resolution = (meta.width, meta.height);
     let fps = meta.fps.as_f64();
     let timeline_id = project.timelines.insert(timeline);
     // Default budget and windows shrunk to fit it, as `effective_window_secs` does.
@@ -3867,6 +3811,8 @@ fn bench_black_frames_after_repositioning_during_playback() {
         DEFAULT_LOOKAHEAD_SECS * scale,
         DEFAULT_BEHIND_SECS * scale,
     );
+
+    render_ahead.set_playback_speed(1.0);
 
     let gop = 250;
     // The first two teach the worker the GOP, as the first clicks in the app do.
@@ -3998,17 +3944,21 @@ fn bench_backward_scrub_with_proxy() {
 
 #[test]
 fn source_stride_follows_the_clip_rate_and_is_one_without_a_stride() {
-    assert_eq!(source_stride(2, Rational::one()), 2);
-    assert_eq!(source_stride(4, Rational::one()), 4);
+    assert_eq!(source_stride(2, Pace::moving(Rational::one())), 2);
+    assert_eq!(source_stride(4, Pace::moving(Rational::one())), 4);
     assert_eq!(
-        source_stride(2, Rational::new(2, 1)),
+        source_stride(2, Pace::moving(Rational::new(2, 1))),
         1,
         "25 fps media on 50 fps"
     );
-    assert_eq!(source_stride(4, Rational::new(2, 1)), 2);
-    assert_eq!(source_stride(2, Rational::new(1, 2)), 4, "a clip at 200%");
-    assert_eq!(source_stride(1, Rational::new(1, 2)), 1);
-    assert_eq!(source_stride(3, Rational::new(4, 5)), 3);
+    assert_eq!(source_stride(4, Pace::moving(Rational::new(2, 1))), 2);
+    assert_eq!(
+        source_stride(2, Pace::moving(Rational::new(1, 2))),
+        4,
+        "a clip at 200%"
+    );
+    assert_eq!(source_stride(1, Pace::moving(Rational::new(1, 2))), 1);
+    assert_eq!(source_stride(3, Pace::moving(Rational::new(4, 5))), 3);
 }
 
 /// 75 frames at 25 fps, cut at frame 0 of the timeline.
@@ -4604,6 +4554,7 @@ fn paused_context<'a>(
         keyframe_first: true,
         pacing,
         decide_by: None,
+        catch_up_lead: None,
     }
 }
 
@@ -5015,6 +4966,535 @@ fn decode_sizes_divide_the_shown_size_and_leave_a_native_one_alone() {
     assert_eq!(native.max_size(media, &item), None);
 }
 
+#[test]
+fn playback_gives_up_the_frames_the_playhead_passes_before_they_are_decoded() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late.mp4");
+    let caches = SharedFrameCache::new();
+    let mut open = HashMap::new();
+    let pacing = RefCell::new(Pacing::default());
+    let target = playing_target(60, 1.0);
+
+    // The seek lands on 50: ten frames behind the playhead.
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(!caches.contains(media, 60), "decoded too late to be shown");
+    assert!(caches.covers(media, 64, 130), "0.15 s ahead it is in time");
+    assert!(
+        !outcome.caught_up,
+        "the viewer must wait, not drop the layer"
+    );
+
+    target.frame.store(64, Ordering::Relaxed);
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        64,
+        &target,
+        &pacing,
+    );
+    assert!(caches.covers(media, 64, 138));
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn pausing_decodes_the_frames_playback_gave_up() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-paused.mp4");
+    let caches = SharedFrameCache::new();
+    let mut open = HashMap::new();
+    let pacing = RefCell::new(Pacing::default());
+    let target = playing_target(60, 1.0);
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(!caches.contains(media, 60));
+
+    store_secs(&target.speed, 0.0);
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        60,
+        &target,
+        &pacing,
+    );
+    assert!(caches.covers(media, 60, 134));
+    assert!(outcome.caught_up);
+}
+
+/// Past the picture the viewer asks for, skipping would drop it.
+#[test]
+fn source_frame_at_never_goes_past_the_picture_shown() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 640, 360);
+    for (num, den) in [(1, 1), (2, 1), (1, 2), (5, 4), (4, 5), (5, 2), (1001, 960)] {
+        for in_frame in 0..4 {
+            let mut clip = media_clip(1, media, 3, 200);
+            clip.set_speed(Rational::new(den, num), Rational::one());
+            clip.source_offset = in_frame;
+            let timeline = timeline_at((640, 360), vec![clip.clone()]);
+            for from in 20..24 {
+                let segments = collect_media_segments(&project, &timeline, from, from + 60);
+                for chunk in chunk_forward_segments_near_to_far(&segments) {
+                    for frame in from..from + 60 {
+                        let shown = clip.picture_frame_at(frame);
+                        let found = source_frame_at(&chunk, frame).unwrap();
+                        assert!(
+                            (shown - 2..=shown).contains(&found),
+                            "rate {num}/{den}, frame {frame}: {found}, shown {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_frame_at_never_goes_past_the_picture_of_a_nested_clip() {
+    let rates = [(1, 1), (2, 1), (1, 2), (5, 4), (2, 5), (4, 1), (1, 4)];
+    for outer_rate in rates {
+        for inner_rate in rates {
+            for from in 20..24 {
+                let (mut project, mut root, media, compound) = project_with_compound_clip();
+                let mut inner = media_clip(100, media, 0, 400);
+                inner.set_speed(Rational::new(inner_rate.1, inner_rate.0), Rational::one());
+                let mut outer = media_clip(1, compound, 0, 200);
+                outer.set_speed(Rational::new(outer_rate.1, outer_rate.0), Rational::one());
+                let nested = project.media_pool[compound].compound.unwrap();
+                project.timelines.get_mut(nested).unwrap().tracks[0].clips = vec![inner.clone()];
+                root.tracks[0].clips = vec![outer.clone()];
+                let shown_at = |frame| inner.picture_frame_at(outer.picture_frame_at(frame));
+                let segments = collect_media_segments(&project, &root, from, from + 60);
+                for chunk in chunk_forward_segments_near_to_far(&segments) {
+                    let Pace::Moving {
+                        rounding: Rounding::Within(rounding),
+                        ..
+                    } = chunk.pace
+                    else {
+                        panic!("{:?}", chunk.pace);
+                    };
+                    for frame in from..from + 60 {
+                        let shown = shown_at(frame);
+                        let earliest = shown_at(frame - 2 * rounding - 1) - 1;
+                        let found = source_frame_at(&chunk, frame).unwrap();
+                        assert!(
+                            (earliest..=shown).contains(&found),
+                            "outer {outer_rate:?}, inner {inner_rate:?}, frame {frame}: {found}, shown {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_rounding_too_large_to_tell_gives_no_source_frame() {
+    let mut project = Project::default();
+    let media_id = video_media(&mut project, 640, 360);
+    let range = |rounding| {
+        let pace = Pace::Moving {
+            rate: Rational::new(1, 100),
+            rounding,
+        };
+        WantedRange::new(media_id, 60, 120, 20, pace)
+    };
+    assert_eq!(source_frame_at(&range(Rounding::Unknown), 25), None);
+    assert_eq!(
+        source_frame_at(&range(Rounding::Within(FrameIdx::MAX / 2)), 25),
+        None
+    );
+}
+
+#[test]
+fn a_frozen_picture_is_never_late() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("late-freeze.mp4");
+    // It starts at the playhead: no window behind to decode the frame instead.
+    let mut clip = media_clip(1, media, 90, 100);
+    clip.freeze = Some(60);
+    project.timelines[timeline_id].tracks[0].clips = vec![clip];
+    let caches = SharedFrameCache::new();
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut HashMap::new(),
+        90,
+        &playing_target(90, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.contains(media, 60));
+}
+
+/// A crossing past the end of the left media and before the start of the right
+/// one: both hold their edge picture, however late the decoder is.
+#[test]
+fn the_picture_held_by_a_crossing_is_never_late() {
+    let (mut project, timeline_id, left, _dir) = project_with_gop_25("late-crossing.mp4");
+    let right = project.media_pool.insert(project.media_pool[left].clone());
+    let track = &mut project.timelines[timeline_id].tracks[0];
+    track.clips.push(media_clip(2, right, 200, 100));
+    track.crossings = vec![vv_core::CrossTransition {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        transition: vv_core::Transition {
+            kind: vv_core::TransitionKind::Push,
+            duration: 40,
+            direction: vv_core::PushDirection::Right,
+            ease: vv_core::Ease::None,
+            curve: 0.0,
+        },
+    }];
+    for (playhead, media, held) in [(205, left, 199), (185, right, 0)] {
+        let caches = SharedFrameCache::new();
+        let pacing = RefCell::new(Pacing::default());
+        fill_paced(
+            &project,
+            timeline_id,
+            &caches,
+            &mut HashMap::new(),
+            playhead,
+            &playing_target(playhead, 1.0),
+            &pacing,
+        );
+        // The pass behind the playhead may decode it anyway, if it gets to run.
+        let late = pacing.borrow().catch_up.late_until.contains_key(&media);
+        assert!(!late && caches.contains(media, held), "playhead {playhead}");
+    }
+}
+
+#[test]
+fn pausing_halfway_through_a_skip_decodes_the_frame_shown() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-halfway.mp4");
+    let caches = SharedFrameCache::new();
+    let path = project.media_pool[media].path.clone();
+    let mut decoder = Decoder::open(&path).unwrap();
+    decoder.seek_to_time(2.0).unwrap();
+    decoder.skip_before(70);
+    let skipped = decoder.skip_some(16).unwrap().unwrap();
+    let mut od = OpenDecoder::fresh(decoder, path, false);
+    od.next_frame = skipped + 1;
+    let paused_at = od.next_frame;
+    let mut open = HashMap::from([(media, od)]);
+    let pacing = RefCell::new(Pacing::default());
+    pacing.borrow_mut().catch_up.late_until.insert(media, 70);
+
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        paused_at,
+        &playing_target(paused_at, 0.0),
+        &pacing,
+    );
+    assert!(caches.contains(media, paused_at), "paused at {paused_at}");
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn a_seek_landing_on_the_playhead_keeps_its_frame() {
+    let (project, timeline_id, media, _dir) = project_with_gop_25("late-landing.mp4");
+    let caches = SharedFrameCache::new();
+    let outcome = fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut HashMap::new(),
+        50,
+        &playing_target(50, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.covers(media, 50, 124));
+    assert!(outcome.caught_up);
+}
+
+#[test]
+fn a_frozen_picture_survives_a_skip_left_halfway() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("freeze-after-skip.mp4");
+    let caches = SharedFrameCache::new();
+    let path = project.media_pool[media].path.clone();
+    let mut decoder = Decoder::open(&path).unwrap();
+    decoder.seek_to_time(2.0).unwrap();
+    decoder.skip_before(90);
+    let skipped = decoder.skip_some(16).unwrap().unwrap();
+    let mut od = OpenDecoder::fresh(decoder, path, false);
+    od.next_frame = skipped + 1;
+    let frozen_at = od.next_frame;
+    let mut open = HashMap::from([(media, od)]);
+
+    let mut clip = media_clip(1, media, 90, 100);
+    clip.freeze = Some(frozen_at);
+    project.timelines[timeline_id].tracks[0].clips = vec![clip];
+
+    fill_paced(
+        &project,
+        timeline_id,
+        &caches,
+        &mut open,
+        90,
+        &playing_target(90, 1.0),
+        &RefCell::new(Pacing::default()),
+    );
+    assert!(caches.contains(media, frozen_at), "frozen at {frozen_at}");
+}
+
+/// A media can be shorter than it declares: there the skip never gets to its
+/// target.
+#[test]
+fn a_skip_past_the_last_frame_ends_the_cycle() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("late-eof.mp4");
+    project.media_pool[media].meta.duration_frames = 300;
+    project.timelines[timeline_id].tracks[0].clips = vec![media_clip(1, media, 0, 300)];
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        fill_paced(
+            &project,
+            timeline_id,
+            &SharedFrameCache::new(),
+            &mut HashMap::new(),
+            205,
+            &playing_target(205, 1.0),
+            &RefCell::new(Pacing::default()),
+        );
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the cycle never ended");
+}
+
+#[test]
+fn frames_given_up_as_late_are_wanted_again_after_a_jump() {
+    let (media, _) = two_media_ids();
+    let mut pacing = Pacing::default();
+    for (from, lead, still_late) in [
+        (60, Some(4), true),
+        (64, Some(4), false),
+        (10, Some(4), false),
+        (60, None, false),
+    ] {
+        pacing.catch_up.late_until.insert(media, 64);
+        pacing.catch_up.forget(from, lead);
+        assert_eq!(
+            pacing.catch_up.late_until.contains_key(&media),
+            still_late,
+            "playhead at {from}, lead {lead:?}"
+        );
+    }
+}
+
+/// Layouts of the 200 frames of `project_with_gop_25` where catch-up has
+/// something to get wrong: cuts of the same media, a frozen picture, a
+/// retimed clip cut or not, the same media on two tracks. `cut` moves the cuts, so that
+/// skips stop at every distance from them.
+fn catch_up_layouts(media: MediaId, cut: FrameIdx) -> Vec<(&'static str, Vec<Track>)> {
+    let track = |clips| Track {
+        kind: TrackKind::Video,
+        clips,
+        ..Track::new(TrackKind::Video)
+    };
+    let frozen_on = |picture| {
+        let mut clip = media_clip_trimmed(2, media, cut, picture, 30);
+        clip.freeze = Some(picture);
+        clip
+    };
+    let mut slowed = media_clip_trimmed(1, media, 0, 0, cut / 2);
+    slowed.set_speed(Rational::new(1, 2), Rational::one());
+    let mut sped = media_clip_trimmed(2, media, slowed.timeline_end(), 60, 100);
+    sped.set_speed(Rational::new(2, 1), Rational::one());
+    let retimed = |id, start, source_in, len| {
+        let mut clip = media_clip_trimmed(id, media, start, source_in, len);
+        clip.set_speed(Rational::new(4, 5), Rational::one());
+        clip
+    };
+    let retimed_first = retimed(1, 0, 0, cut / 2);
+    let retimed_second = retimed(2, retimed_first.timeline_end(), cut / 2, 100);
+    vec![
+        ("whole", vec![track(vec![media_clip(1, media, 0, 200)])]),
+        (
+            "cut in sequence",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 0, cut),
+                media_clip_trimmed(2, media, cut, cut, 200 - cut),
+            ])],
+        ),
+        (
+            "cut back in the source",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 100, cut),
+                media_clip_trimmed(2, media, cut, 10, 90),
+            ])],
+        ),
+        // The picture right after the cut, where a skip of the clip before
+        // goes through.
+        (
+            "frozen on the next picture",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 0, cut),
+                frozen_on(cut),
+                media_clip_trimmed(3, media, cut + 30, 150, 50),
+            ])],
+        ),
+        // Away from the way of the decoder: only a seek gets it.
+        (
+            "frozen far back",
+            vec![track(vec![
+                media_clip_trimmed(1, media, 0, 100, cut),
+                frozen_on(30),
+                media_clip_trimmed(3, media, cut + 30, 160, 40),
+            ])],
+        ),
+        ("slowed then sped", vec![track(vec![slowed, sped])]),
+        // Rounded on their own, the two halves need not agree on a frame.
+        (
+            "retimed cut in sequence",
+            vec![track(vec![retimed_first, retimed_second])],
+        ),
+        (
+            "same media on two tracks",
+            vec![
+                track(vec![media_clip(1, media, 0, 200)]),
+                track(vec![media_clip_trimmed(2, media, cut - 40, 100, 100)]),
+            ],
+        ),
+    ]
+}
+
+/// Whatever playback, jumps and pauses come: playback gives up no picture
+/// past the lead, nor a held one; a cycle that reports caught up has the
+/// whole window ahead; a pause always gets there.
+#[test]
+fn catch_up_gives_up_only_the_lead() {
+    let (mut project, timeline_id, media, _dir) = project_with_gop_25("catch-up-invariant.mp4");
+    let lead = CatchUp::lead(1.0, 25.0).unwrap();
+    let lookahead = (DEFAULT_LOOKAHEAD_SECS * 25.0) as FrameIdx;
+    for seed in 1..=6u64 {
+        for (name, tracks) in catch_up_layouts(media, 56 + seed as FrameIdx) {
+            project.timelines[timeline_id].tracks = tracks;
+            let end = project.timelines[timeline_id]
+                .visible_video_clips()
+                .map(|(_, c)| c.timeline_end())
+                .max()
+                .unwrap();
+            let cuts: Vec<FrameIdx> = project.timelines[timeline_id]
+                .visible_video_clips()
+                .map(|(_, c)| c.timeline_start)
+                .filter(|&start| start > lead)
+                .collect();
+            let mut rng = seed;
+            let mut next = |n: FrameIdx| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 33) % n as u64) as FrameIdx
+            };
+            let caches = SharedFrameCache::new();
+            let (mut open, mut open_behind, mut open_keys) =
+                (HashMap::new(), HashMap::new(), HashMap::new());
+            let pacing = RefCell::new(Pacing::default());
+            let target = playing_target(0, 0.0);
+            let mut last_from = 0;
+            let mut cycle = |target: &LiveTarget| {
+                let from = target.frame();
+                let outcome = walk_and_fill_paced(
+                    &project,
+                    timeline_id,
+                    &caches,
+                    &mut open,
+                    &mut open_behind,
+                    &mut open_keys,
+                    from,
+                    320 * 240 * 4 * 400,
+                    from < last_from,
+                    None,
+                    &NATIVE_SIZES,
+                    DEFAULT_LOOKAHEAD_SECS,
+                    0.0,
+                    target,
+                    &pacing,
+                    None,
+                );
+                last_from = from;
+                let playing = target.speed() > 0.0;
+                let timeline = &project.timelines[timeline_id];
+                for t in from..(from + lookahead).min(end) {
+                    for (_, clip) in timeline.visible_video_clips() {
+                        let wanted = clip.contains(t)
+                            && (outcome.caught_up
+                                || playing && (t >= from + lead || clip.freeze.is_some()));
+                        let picture = clip.picture_frame_at(t);
+                        assert!(
+                            !wanted || caches.contains(media, picture),
+                            "{name}, seed {seed}: {} at {from} without {picture} at {t}",
+                            if outcome.caught_up {
+                                "caught up"
+                            } else {
+                                "played"
+                            }
+                        );
+                    }
+                }
+                outcome
+            };
+            for _ in 0..8 {
+                match next(3) {
+                    0 => {
+                        store_secs(&target.speed, 1.0);
+                        let step = 1 + next(6);
+                        for _ in 0..1 + next(8) {
+                            let frame = (target.frame() + step).min(end - 1);
+                            target.frame.store(frame, Ordering::Relaxed);
+                            cycle(&target);
+                        }
+                    }
+                    1 => {
+                        // Within the lead before a cut, where a skip runs into the
+                        // next clip.
+                        let frame = match next(2) {
+                            0 if !cuts.is_empty() => {
+                                cuts[next(cuts.len() as FrameIdx) as usize] - 1 - next(lead)
+                            }
+                            _ => next(end),
+                        };
+                        target.frame.store(frame, Ordering::Relaxed);
+                        target.jumps.fetch_add(1, Ordering::Relaxed);
+                        // Far from what is cached, as after a long jump: the
+                        // decoders stay where they were.
+                        caches.clear();
+                        cycle(&target);
+                    }
+                    _ => {
+                        store_secs(&target.speed, 0.0);
+                        let settled = (0..20).any(|_| cycle(&target).caught_up);
+                        assert!(
+                            settled,
+                            "{name}, seed {seed}: paused at {} never caught up",
+                            target.frame()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 1x playback as the viewer does it, on a real file: each 60 Hz refresh
 /// sets the target, builds the layers and composes them. Prints the share
 /// of refreshes with the frame at the playhead and the UI-thread cost.
@@ -5105,6 +5585,7 @@ fn bench_playback() {
 
     render_ahead.jump_to(0);
     std::thread::sleep(Duration::from_secs(2));
+    render_ahead.set_playback_speed(1.0);
     let t0 = std::time::Instant::now();
     let (mut shown, mut refreshes, mut miss_run, mut longest_miss) = (0, 0, 0, 0);
     let (mut ui, mut layers_ms, mut render_ms) = (Vec::new(), 0.0, 0.0);
