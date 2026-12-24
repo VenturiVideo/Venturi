@@ -231,21 +231,16 @@ impl VenturiApp {
         // An image has nothing to gain from a proxy, and its duration is
         // the `IMAGE_DURATION_FRAMES` sentinel.
         if self.settings.proxy_enabled && item.meta.has_video && !item.meta.is_image() {
-            let frames = item.meta.duration_frames.max(0) as u64;
             let quality = self.settings.proxy_quality;
             self.proxy_worker
                 .get_or_insert_with(|| proxy_worker::ProxyWorker::spawn(quality))
-                .enqueue(item.path.clone(), item.content_hash, frames);
+                .enqueue(item);
         }
-        if item.meta.has_video && !self.thumbnails.contains_key(&item.content_hash) {
-            self.thumbnails.insert(item.content_hash, None);
+        if item.meta.has_video && !self.thumbnails.contains_key(&item.picture_hash()) {
+            self.thumbnails.insert(item.picture_hash(), None);
             self.thumbnail_worker
                 .get_or_insert_with(thumbnail_worker::ThumbnailWorker::spawn)
-                .enqueue(
-                    item.path.clone(),
-                    item.content_hash,
-                    item.meta.duration_frames as f64 / item.meta.fps.as_f64(),
-                );
+                .enqueue(item);
         }
         // Only media with audio: the timeline draws the waveform only
         // on audio clips.
@@ -267,10 +262,10 @@ impl VenturiApp {
         let Some(worker) = &mut self.thumbnail_worker else {
             return;
         };
-        for (content_hash, thumb) in worker.drain() {
+        for (picture_hash, thumb) in worker.drain() {
             let texture = thumb.map(|t| {
                 ctx.load_texture(
-                    format!("thumbnail-{content_hash:016x}"),
+                    format!("thumbnail-{picture_hash:016x}"),
                     egui::ColorImage::from_rgba_unmultiplied(
                         [t.width as usize, t.height as usize],
                         &t.rgba,
@@ -278,7 +273,7 @@ impl VenturiApp {
                     egui::TextureOptions::LINEAR,
                 )
             });
-            self.thumbnails.insert(content_hash, texture);
+            self.thumbnails.insert(picture_hash, texture);
         }
     }
 
@@ -1115,21 +1110,12 @@ impl VenturiApp {
         let Some(quality) = proxy else {
             return;
         };
-        let media: Vec<(PathBuf, u64, u64)> = self
+        let media: Vec<&vv_core::MediaItem> = self
             .session
             .project
             .media_pool
-            .iter()
-            .filter(|(_, item)| {
-                item.compound.is_none() && item.meta.has_video && !item.meta.is_image()
-            })
-            .map(|(_, item)| {
-                (
-                    item.path.clone(),
-                    item.content_hash,
-                    item.meta.duration_frames.max(0) as u64,
-                )
-            })
+            .values()
+            .filter(|item| item.compound.is_none() && item.meta.has_video && !item.meta.is_image())
             .collect();
         if media.is_empty() {
             return;
@@ -1141,8 +1127,8 @@ impl VenturiApp {
         if self.proxy_paused_for_export {
             worker.set_paused(true);
         }
-        for (path, content_hash, frames) in media {
-            worker.enqueue(path, content_hash, frames);
+        for item in media {
+            worker.enqueue(item);
         }
     }
 
