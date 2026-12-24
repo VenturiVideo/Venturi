@@ -4,6 +4,9 @@
 //! between pieces in ms, default 300, `0` the round 1 pieces.
 
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
+mod common;
+
+#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 use std::ops::ControlFlow;
 #[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
 use std::path::PathBuf;
@@ -33,7 +36,7 @@ fn main() -> Result<(), String> {
         }
     };
     let bytes = std::fs::read(&wav).map_err(|e| e.to_string())?;
-    let samples: Vec<f32> = wav_data(&bytes)?
+    let samples: Vec<f32> = common::wav_data(&bytes)?
         .as_chunks::<2>()
         .0
         .iter()
@@ -74,22 +77,4 @@ fn main() -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-/// The payload of the `data` chunk, walking the RIFF chunks.
-#[cfg(any(feature = "parakeet-webgpu", feature = "parakeet-cuda"))]
-fn wav_data(bytes: &[u8]) -> Result<&[u8], String> {
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("not a WAV file".into());
-    }
-    let mut at = 12;
-    while at + 8 <= bytes.len() {
-        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
-        let body = at + 8..(at + 8 + len).min(bytes.len());
-        if &bytes[at..at + 4] == b"data" {
-            return Ok(&bytes[body]);
-        }
-        at = body.end + (len & 1);
-    }
-    Err("the WAV file has no data chunk".into())
 }

@@ -276,13 +276,6 @@ fn paint_wand_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Col
     }
 }
 
-pub(crate) fn file_label(path: &std::path::Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("?")
-        .to_string()
-}
-
 /// Context menu entries of the project's pool.
 struct ProjectMenus<'a> {
     keymap: &'a settings::Keymap,

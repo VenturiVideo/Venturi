@@ -75,6 +75,7 @@ use std::sync::mpsc;
 use timeline_audio::TimelineAudio;
 use vv_core::edit::TargetTracks;
 use vv_core::{ClipId, FolderId, FrameIdx, MediaId, TimelineId, Track, TrackKind};
+use vv_session::file_label;
 use vv_session::{export, forced_relink, frame_provider, relink_job, worker};
 
 /// ~6 s of margin at 1080p, ~1.5 s at 4K.

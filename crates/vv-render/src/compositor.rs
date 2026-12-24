@@ -1681,8 +1681,8 @@ impl Compositor {
         })
     }
 
-    /// Multi-layer version of [`Compositor::render_frame_to_texture`]
-    /// (see [`Compositor::render_layers`]). Opaque black background: for the
+    /// Like [`Compositor::render_layers`] but stays on the GPU. No waiting: the
+    /// egui pass sampling it is submitted afterwards on the same queue. Opaque black background: for the
     /// final video (preview, export) there is no "transparent".
     pub fn render_layers_to_texture(&self, layers: &[Layer], output: OutputFrame) -> wgpu::Texture {
         self.render_resolved(layers, output, BLACK)
@@ -3338,25 +3338,6 @@ impl Compositor {
         output: OutputFrame,
     ) -> Vec<u8> {
         self.render_layers(
-            &[Layer::new(
-                LayerContent::Video {
-                    frame: frame.borrowed(),
-                    source_size: (frame.width, frame.height),
-                },
-                *transform,
-            )],
-            output,
-        )
-    }
-    /// Like `render_frame` but stays on the GPU. No waiting: the egui pass
-    /// sampling it is submitted afterwards on the same queue.
-    pub fn render_frame_to_texture(
-        &self,
-        frame: &YuvFrame,
-        transform: &Transform,
-        output: OutputFrame,
-    ) -> wgpu::Texture {
-        self.render_layers_to_texture(
             &[Layer::new(
                 LayerContent::Video {
                     frame: frame.borrowed(),
