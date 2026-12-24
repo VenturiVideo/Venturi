@@ -32,6 +32,8 @@ mod menu_list;
 mod mix_buffers;
 mod mixer_panel;
 mod new_timeline_dialog;
+mod panel_drag;
+mod panel_window;
 mod paste_attributes;
 mod paste_image;
 mod plugin_editors;
@@ -4369,6 +4371,25 @@ fn frame_stride(shown_frames_only: bool, playing: bool, speed: f64) -> FrameIdx 
 impl eframe::App for VenturiApp {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let root_focused = raw_input.focused;
+        let (native, source) = panel_window::forward_to_root(
+            ctx,
+            raw_input,
+            &self.settings.keymap,
+            self.transcript_panel.text_focused,
+        );
+        if raw_input.viewport_id == egui::ViewportId::ROOT
+            && (source.is_some_and(|id| id != "properties")
+                || (root_focused && self.settings.panels.inspector_window.native(ctx)))
+        {
+            self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
+        }
+        if native {
+            self.media_pool_state.focused = source == Some("media_pool");
+            self.keyframe_editor
+                .set_panel_focus(source == Some("keyframe_editor"));
+        }
         unstick_wheel_modifiers(raw_input);
         self.paste_key_watch.feed(raw_input);
         #[cfg(target_os = "macos")]
@@ -4456,11 +4477,39 @@ impl VenturiApp {
         }
     }
 
+    fn draw_pool_panel(&mut self, ui: &mut egui::Ui, preview_action: &mut Option<Browsed>) {
+        let pool = ui
+            .scope(|ui| self.show_media_pool(ui, preview_action))
+            .response;
+        if let Some(pos) = ui.input(|i| {
+            i.pointer
+                .any_pressed()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        }) {
+            self.media_pool_state.focused = pool.rect.contains(pos);
+        }
+        if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.ctx()
+                .layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("media_pool_drop_highlight"),
+                ))
+                .rect_stroke(
+                    pool.rect,
+                    4.0,
+                    egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+                    egui::StrokeKind::Inside,
+                );
+        }
+    }
+
     fn frame_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_close_request(&ui.ctx().clone());
         self.poll_pending_dialog(&ui.ctx().clone());
         self.poll_dropped_files(&ui.ctx().clone());
         self.poll_clipboard_image();
+        panel_window::begin_frame(ui.ctx());
         self.poll_plugin_scan();
         self.langpacks.poll();
         self.poll_disk_caches();
@@ -4659,55 +4708,80 @@ impl VenturiApp {
         }
 
         let mut preview_action = None;
-        if self.settings.panels.media_pool_open || self.settings.panels.effects_open {
+        let pool_native = self.settings.panels.docked_windows[0].native(ui.ctx());
+        let effects_native = self.settings.panels.docked_windows[1].native(ui.ctx());
+        if pool_native && self.settings.panels.media_pool_open {
+            let mut placement = self.settings.panels.docked_windows[0];
+            let mut open = self.settings.panels.media_pool_open;
+            panel_window::show_native(
+                ui.ctx(),
+                "media_pool",
+                &t!("toolbar.media_pool"),
+                [360.0, 600.0],
+                &mut open,
+                &mut placement,
+                |ui| self.draw_pool_panel(ui, &mut preview_action),
+            );
+            self.settings.panels.media_pool_open = open;
+            self.settings.panels.docked_windows[0] = placement;
+        }
+        if effects_native && self.settings.panels.effects_open {
+            let mut placement = self.settings.panels.docked_windows[1];
+            let mut open = self.settings.panels.effects_open;
+            panel_window::show_native(
+                ui.ctx(),
+                "effects",
+                &t!("toolbar.effects"),
+                [320.0, 560.0],
+                &mut open,
+                &mut placement,
+                |ui| self.show_effects_list(ui),
+            );
+            self.settings.panels.effects_open = open;
+            self.settings.panels.docked_windows[1] = placement;
+        }
+        let show_pool = self.settings.panels.media_pool_open && !pool_native;
+        let show_effects = self.settings.panels.effects_open && !effects_native;
+        if show_pool || show_effects {
             egui::Panel::left("left_column")
                 .default_size(self.settings.panels.left_column_width)
                 .show(ui, |ui| {
                     let mut effects_rect = None;
-                    if self.settings.panels.media_pool_open {
-                        let pool = if self.settings.panels.effects_open {
+                    if show_pool {
+                        if show_effects {
                             let (pool_rect, rest) = split_left_column(
                                 ui,
                                 &mut self.settings.panels.media_pool_fraction,
                             );
                             effects_rect = Some(rest);
                             ui.scope_builder(egui::UiBuilder::new().max_rect(pool_rect), |ui| {
-                                self.show_media_pool(ui, &mut preview_action)
-                            })
-                            .response
-                        } else {
-                            ui.scope(|ui| self.show_media_pool(ui, &mut preview_action))
-                                .response
-                        };
-                        // Whoever got the last click decides who gets Del/Backspace.
-                        if let Some(pos) = ui.ctx().input(|i| {
-                            i.pointer
-                                .any_pressed()
-                                .then(|| i.pointer.interact_pos())
-                                .flatten()
-                        }) {
-                            self.media_pool_state.focused = pool.rect.contains(pos);
-                        }
-                        // Highlights the pool while a file is dragged from the file manager.
-                        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-                            ui.ctx()
-                                .layer_painter(egui::LayerId::new(
-                                    egui::Order::Foreground,
-                                    egui::Id::new("media_pool_drop_highlight"),
-                                ))
-                                .rect_stroke(
-                                    pool.rect,
-                                    4.0,
-                                    egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-                                    egui::StrokeKind::Inside,
+                                panel_window::detach_button(
+                                    ui,
+                                    &mut self.settings.panels.docked_windows[0],
                                 );
+                                self.draw_pool_panel(ui, &mut preview_action);
+                            });
+                        } else {
+                            panel_window::detach_button(
+                                ui,
+                                &mut self.settings.panels.docked_windows[0],
+                            );
+                            self.draw_pool_panel(ui, &mut preview_action);
                         }
                     }
                     if let Some(rect) = effects_rect {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                            self.show_effects_list(ui)
+                            panel_window::detach_button(
+                                ui,
+                                &mut self.settings.panels.docked_windows[1],
+                            );
+                            self.show_effects_list(ui);
                         });
-                    } else if self.settings.panels.effects_open {
+                    } else if show_effects {
+                        panel_window::detach_button(
+                            ui,
+                            &mut self.settings.panels.docked_windows[1],
+                        );
                         self.show_effects_list(ui);
                     }
                 });
@@ -4729,10 +4803,19 @@ impl VenturiApp {
             timeline_ui::MediaDropTarget,
         )> = None;
         let mut dropped_on_empty_timeline: Option<timeline_ui::TimelineDrag> = None;
-        egui::Panel::bottom("timeline")
-            .default_size(self.settings.panels.timeline_height)
-            .resizable(true)
-            .show(ui, |ui| {
+        let mut timeline_placement = self.settings.panels.docked_windows[2];
+        let mut timeline_open = true;
+        panel_window::docked(
+            ui,
+            panel_window::DockedPanel {
+                id: "timeline",
+                title: &t!("menu.timeline"),
+                size: [1100.0, 400.0],
+                dock: panel_window::Dock::Bottom(self.settings.panels.timeline_height),
+            },
+            &mut timeline_open,
+            &mut timeline_placement,
+            |ui| {
                 if self.audiometer_enabled {
                     // Narrow band on the right, carved out *before*
                     // showing the timeline: it steals only this fixed
@@ -4817,8 +4900,16 @@ impl VenturiApp {
                     dropped_on_empty_timeline = timeline_ui::TimelineDrag::released(&drop_resp);
                     ui.label(t!("timeline.empty_hint"));
                 }
-            });
-        if let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("timeline")) {
+            },
+        );
+        if !timeline_open {
+            timeline_placement.detached = false;
+            ui.ctx().request_repaint();
+        }
+        self.settings.panels.docked_windows[2] = timeline_placement;
+        if !timeline_placement.native(ui.ctx())
+            && let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("timeline"))
+        {
             self.settings.panels.timeline_height = state.size().y;
         }
         if let Some(drag) = dropped_on_empty_timeline {
@@ -4895,6 +4986,7 @@ impl VenturiApp {
             let editor = keyframe_editor::show_keyframe_editor(
                 ui.ctx(),
                 &mut self.settings.panels.keyframe_editor_open,
+                &mut self.settings.panels.floating_windows[0],
                 &mut self.keyframe_editor,
                 &self.session.project,
                 target,
@@ -4915,6 +5007,7 @@ impl VenturiApp {
             pending_effects.extend(mixer_panel::show_mixer(
                 ui.ctx(),
                 &mut self.settings.panels.mixer_open,
+                &mut self.settings.panels.floating_windows[1],
                 &mut self.mixer_panel,
                 &self.session.project,
                 self.timeline_id,
@@ -4988,6 +5081,7 @@ impl VenturiApp {
             let mut response = color_window::show_color_window(
                 ui.ctx(),
                 &mut self.settings.panels.color_window_open,
+                &mut self.settings.panels.floating_windows[2],
                 &mut self.settings.panels.color_scopes,
                 &mut self.scope_view,
                 grade,
@@ -5027,13 +5121,6 @@ impl VenturiApp {
             self.timeline_state.playhead = frame.max(0);
         }
 
-        // A change from the panel can touch several clips (multiple
-        // selection): a single composite command, so the undo brings them
-        // all back together.
-        // An open dropdown is applying the preview of its entries:
-        // its changes go into a single undo step, like a drag.
-        let holding = ui.input(|i| i.pointer.any_down()) || preview_combo_open(ui.ctx());
-        self.apply_effect_changes(pending_effects, holding);
         if let Some(request) = self.mixer_panel.editor_requested.take() {
             let current = self.timeline_id;
             self.timeline_audio();
@@ -5050,7 +5137,9 @@ impl VenturiApp {
         // edge of the frame must stay grabbable outside too.
         let mut viewer_area = None;
         let mut overlay_effects: Vec<BoxedCommand> = Vec::new();
-        egui::CentralPanel::default().show(ui, |ui| {
+        let mut viewer_placement = self.settings.panels.docked_windows[3];
+        let viewer_native = viewer_placement.native(ui.ctx());
+        let show_viewer = |ui: &mut egui::Ui| {
             // Inside the CentralPanel: it occupies only the viewer column.
             egui::Panel::bottom("view_toggles")
                 .default_size(28.0)
@@ -5303,14 +5392,43 @@ impl VenturiApp {
                     }
                 }
             }
-        });
+        };
+        let mut viewer_open = true;
+        panel_window::docked(
+            ui,
+            panel_window::DockedPanel {
+                id: "viewer",
+                title: &t!("panels.viewer"),
+                size: [900.0, 640.0],
+                dock: panel_window::Dock::Central,
+            },
+            &mut viewer_open,
+            &mut viewer_placement,
+            show_viewer,
+        );
 
-        if self.viewer_fullscreen {
+        if !viewer_open || (viewer_native && !viewer_placement.detached) {
+            viewer_placement.detached = false;
+            self.viewer_fullscreen = false;
+            ui.ctx().request_repaint();
+        }
+        self.settings.panels.docked_windows[3] = viewer_placement;
+        if viewer_placement.native(ui.ctx()) {
+            if !viewer_native && self.viewer_fullscreen {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            panel_window::fullscreen(ui.ctx(), "viewer", self.viewer_fullscreen);
+        } else if self.viewer_fullscreen {
             transport_action = self.show_fullscreen_viewer(ui.ctx());
         }
 
-        let pointer_down = ui.input(|i| i.pointer.any_down());
-        self.apply_effect_changes(overlay_effects, pointer_down);
+        // Collect every viewport before deciding whether the drag has ended.
+        let holding = ui.input(|i| i.pointer.any_down())
+            || preview_combo_open(ui.ctx())
+            || panel_window::interaction_held(ui.ctx());
+        pending_effects.extend(overlay_effects);
+        self.apply_effect_changes(pending_effects, holding);
         self.update_scopes(ui.ctx());
 
         if transport_action.toggle_play {
@@ -5479,6 +5597,15 @@ fn main() -> eframe::Result<()> {
             {
                 app.wayland_dnd = wayland_dnd::WaylandDnd::start(cc);
             }
+            #[cfg(target_os = "linux")]
+            let native_drag = app
+                .wayland_dnd
+                .as_ref()
+                .map(|dnd| panel_drag::NativeDrag::with_wayland(dnd.pointer_bridge()))
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let native_drag = panel_drag::NativeDrag::default();
+            cc.egui_ctx.add_plugin(native_drag);
             app.open_paths(startup_paths);
             app.apply_mcp_setting(&cc.egui_ctx);
             Ok(Box::new(app))
