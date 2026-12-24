@@ -135,6 +135,24 @@ fn restrict(path: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
+async fn accept_or_stop<T>(
+    mut next: impl AsyncFnMut() -> std::io::Result<T>,
+    stop: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Option<T> {
+    loop {
+        tokio::select! {
+            _ = &mut *stop => return None,
+            result = next() => if let Ok(stream) = result { return Some(stream); },
+        }
+        // Out of file descriptors, accept fails again at once.
+        tokio::select! {
+            _ = &mut *stop => return None,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn accept(
     listener: std::os::unix::net::UnixListener,
     handle: McpHandle,
@@ -146,18 +164,8 @@ async fn accept(
         return;
     };
     loop {
-        let stream = tokio::select! {
-            _ = &mut stop => return,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                // Out of file descriptors, it fails again at once.
-                Err(_) => {
-                    tokio::select! {
-                        _ = &mut stop => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => continue,
-                    }
-                }
-            },
+        let Some((stream, _)) = accept_or_stop(|| listener.accept(), &mut stop).await else {
+            return;
         };
         let server = crate::VenturiServer::new(handle.clone());
         let (clients, handle) = (clients.clone(), handle.clone());

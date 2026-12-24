@@ -83,3 +83,28 @@ fn the_export_details_table_keeps_its_texts_apart() {
         }
     }
 }
+
+#[test]
+fn a_delayed_media_added_event_after_undo_does_not_create_a_timeline() {
+    let mut app = VenturiApp::default();
+    let media_id = app.session.add_media(
+        "late.mp4".into(),
+        vv_core::MediaMeta {
+            duration_frames: 10,
+            fps: vv_core::Rational::new(25, 1),
+            width: 1920,
+            height: 1080,
+            has_video: true,
+            has_audio: false,
+            sample_rate: 0,
+            channels: 0,
+            audio_streams: 0,
+            file: Default::default(),
+        },
+    );
+    app.session.history.undo(&mut app.session.project);
+    assert!(app.session.project.media_pool.get(media_id).is_none());
+    app.handle_session_event(vv_session::SessionEvent::MediaAdded { job: 1, media_id });
+    assert!(app.session.project.timelines.is_empty());
+    assert!(app.thumbnails.is_empty());
+}
