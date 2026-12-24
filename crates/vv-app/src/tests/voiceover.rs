@@ -85,8 +85,8 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
     let steps_before = app.session.history.labels().count();
 
     let recordings = app.recordings_dir().unwrap();
-    app.place_take(&recordings, timeline, 25, &[1], &one_second_take())
-        .unwrap();
+    let path = write_take(&recordings, None, &one_second_take()).unwrap();
+    app.place_take(path, timeline, 25, &[1]).unwrap();
 
     let format = AudioFileFormat::resolve(None);
     let file = format!("Voiceover 001.{}", format.extension());
@@ -283,4 +283,39 @@ fn a_take_stays_in_the_folder_it_started_with() {
     assert_eq!(app.project_error, None);
     assert_eq!(std::fs::read_dir(&target.dir).unwrap().count(), 1);
     assert!(!elsewhere.exists());
+}
+
+#[test]
+fn a_take_its_folder_refuses_goes_to_the_one_selected_since() {
+    let dir = temp_dir("unwritable");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    // A file in place of the folder makes every write fail.
+    std::fs::write(&target.dir, b"").unwrap();
+    let elsewhere = dir.join("Elsewhere");
+    app.settings.recording_dir = Some(elsewhere.clone());
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    let track = &app.session.project.timelines[timeline].tracks[1];
+    assert_eq!(track.clips.len(), 3);
+}
+
+#[test]
+fn a_take_its_folder_refuses_does_not_go_to_another_project() {
+    let dir = temp_dir("unwritable-other-project");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    std::fs::write(&target.dir, b"").unwrap();
+    let other = dir.join("Other");
+    let same_ids = app.session.project.clone();
+    app.session
+        .replace_project(same_ids, Some(other.join("project.vvproj")));
+
+    app.save_take(&target, &one_second_take());
+
+    assert!(app.project_error.is_some());
+    assert!(!other.exists());
 }

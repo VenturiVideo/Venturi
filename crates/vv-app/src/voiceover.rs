@@ -213,40 +213,48 @@ impl VenturiApp {
         self.save_take(&take.target, &recorded);
     }
 
+    /// Writes `recorded` into the folder of `target` or, if that fails, into
+    /// the one selected since: the take exists nowhere else.
+    fn write_target_take(&self, target: &TakeTarget, recorded: &Take) -> Result<PathBuf, String> {
+        let format = self.settings.recording_format;
+        write_take(&target.dir, format, recorded).or_else(|e| {
+            let selected = self
+                .recordings_dir()
+                .filter(|dir| target.epoch == self.session.epoch() && *dir != target.dir);
+            match selected {
+                Some(dir) => write_take(&dir, format, recorded),
+                None => Err(e),
+            }
+        })
+    }
+
     fn save_take(&mut self, target: &TakeTarget, recorded: &Take) {
         let tracks = self.remaining_tracks(target);
-        let saved = if tracks.is_empty() {
-            // Only the file: a history step would drop the redo steps that
-            // bring the timeline or the tracks back.
-            write_take(&target.dir, self.settings.recording_format, recorded).map(|path| {
+        let saved = self.write_target_take(target, recorded).and_then(|path| {
+            if tracks.is_empty() {
+                // Only the file: a history step would drop the redo steps that
+                // bring the timeline or the tracks back.
                 self.project_error =
                     Some(t!("voiceover.kept_as_file", path = path.display()).into_owned());
-            })
-        } else {
-            self.place_take(
-                &target.dir,
-                target.timeline,
-                target.start,
-                &tracks,
-                recorded,
-            )
-        };
+                Ok(())
+            } else {
+                self.place_take(path, target.timeline, target.start, &tracks)
+            }
+        });
         if let Err(e) = saved {
             self.project_error = Some(t!("voiceover.save_failed", error = e).into_owned());
         }
     }
 
-    /// Writes `recorded` into `dir` and puts it on `tracks`
-    /// from `start`, overwriting what it meets, as one history step.
+    /// Puts the take at `path` on `tracks` from `start`, overwriting what it
+    /// meets, as one history step.
     fn place_take(
         &mut self,
-        dir: &Path,
+        path: PathBuf,
         timeline: TimelineId,
         start: FrameIdx,
         tracks: &[usize],
-        recorded: &Take,
     ) -> Result<(), String> {
-        let path = write_take(dir, self.settings.recording_format, recorded)?;
         let meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
 
         let group = self.session.history.begin_group();
