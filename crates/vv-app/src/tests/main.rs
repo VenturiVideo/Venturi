@@ -5987,6 +5987,32 @@ fn relinking_the_previewed_media_refreshes_the_preview() {
 }
 
 #[test]
+fn a_relinked_preview_cannot_be_marked_until_its_new_frame_arrives() {
+    let (dir, mut app, media_id) = browse_fixture("before.mp4");
+    let replacement = dir.join("after.mp4");
+    std::fs::copy(&app.session.project.media_pool[media_id].path, &replacement).unwrap();
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+    app.seek_browse(10);
+
+    app.apply_relinks(vec![(media_id, replacement, None)]);
+    app.wait_for_relink();
+    assert!(
+        app.last_viewer_frame_kind.is_none(),
+        "the old picture is gone"
+    );
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.browsing_video_frame().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no frame decoded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
 fn a_preview_that_does_not_decode_shows_its_error_instead_of_the_old_frame() {
     let (dir, mut app, media_id) = browse_fixture("decodes.mp4");
     let broken = dir.join("broken.mp4");

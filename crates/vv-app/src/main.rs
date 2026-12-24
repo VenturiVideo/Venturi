@@ -302,6 +302,9 @@ struct VenturiApp {
     /// Path and content hash of the file the preview was opened on.
     preview_file: Option<(PathBuf, u64)>,
     preview_error: Option<String>,
+    /// Reopened on another file, with no frame of it yet: marking would go by
+    /// the old picture.
+    preview_awaiting_frame: bool,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
     /// `None` without a shared device (tests).
@@ -545,6 +548,7 @@ impl Default for VenturiApp {
             preview_meta: None,
             preview_file: None,
             preview_error: None,
+            preview_awaiting_frame: false,
             video_texture_id: None,
             video_display_size: None,
             viewer_content: None,
@@ -769,6 +773,7 @@ impl VenturiApp {
         self.preview_meta = Some(meta);
         self.preview_file = Some((path.clone(), item.content_hash));
         self.preview_error = None;
+        self.preview_awaiting_frame = false;
         self.browse_playhead = 0;
         self.browse_marks = transport::MarkRange::default();
         if !has_video {
@@ -807,6 +812,8 @@ impl VenturiApp {
         self.preview(&browsed);
         self.browse_marks = marks;
         self.seek_browse(playhead);
+        self.last_viewer_frame_kind = None;
+        self.preview_awaiting_frame = self.browsing_render_ahead.is_some();
     }
 
     /// An undone or redone relink changes the file under the preview.
@@ -1105,7 +1112,7 @@ impl VenturiApp {
 
     fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
         if self.browsing.is_some() {
-            if self.preview_error.is_some() {
+            if self.preview_error.is_some() || self.preview_awaiting_frame {
                 None
             } else {
                 let total = self.browse_total_frames();
@@ -2386,7 +2393,11 @@ impl VenturiApp {
     fn browsing_video_frame(&mut self) -> Option<std::sync::Arc<vv_media::FrameYuv420>> {
         let (render_ahead, media_id) = self.browsing_render_ahead.as_ref()?;
         render_ahead.set_target(self.browse_playhead);
-        render_ahead.get_frame(*media_id, self.browse_playhead)
+        let frame = render_ahead.get_frame(*media_id, self.browse_playhead);
+        if frame.is_some() {
+            self.preview_awaiting_frame = false;
+        }
+        frame
     }
 
     /// Appends the media to the video track (and the audio clips alongside).
