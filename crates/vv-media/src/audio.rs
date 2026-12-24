@@ -2,6 +2,7 @@
 //! entirely in RAM; the streaming version delivers it in chunks so the mixer
 //! can play its start before the decode is over.
 
+use crate::seek_grid::Grid;
 use ffmpeg::ChannelLayout;
 use ffmpeg::format::sample::{Sample, Type as SampleType};
 use ffmpeg::media::Type;
@@ -43,7 +44,7 @@ const SEEK_PREROLL_SECS: f64 = 0.5;
 const MAX_ORIGIN_PACKETS: usize = 2000;
 
 /// Frames decoded from the start of each stream before a seek.
-const ORIGIN_FRAMES: usize = 8;
+pub(crate) const ORIGIN_FRAMES: usize = 8;
 
 /// How far the packets of different streams can be out of timestamp order.
 /// The mov and avi demuxers reorder by timestamp within 1 s; Matroska and
@@ -56,7 +57,7 @@ const INTERLEAVE_SLACK_SECS: f64 = 30.0;
 /// stream (a gap, an overlap): placed by timestamp, as the video is, so a
 /// decode from the start and one from a seek agree. Above the rounding of
 /// millisecond timestamps.
-const DISCONTINUITY_SECS: f64 = 0.005;
+pub(crate) const DISCONTINUITY_SECS: f64 = 0.005;
 
 /// Where a decode from the start puts a frame with timestamp `ts`.
 #[derive(Clone, Copy)]
@@ -89,6 +90,7 @@ struct StreamDecoder {
     firsts: Vec<(Option<i64>, u64)>,
     /// After a seek, until a whole frame is placed by its timestamp.
     placing: bool,
+    grid: Option<Grid>,
     /// Input frame of the next sample fed to the resampler.
     fed: u64,
     /// Output frame of the next sample.
@@ -136,6 +138,7 @@ impl StreamDecoder {
             anchor: None,
             firsts: Vec::new(),
             placing: false,
+            grid: None,
             fed: 0,
             next: 0,
         })
@@ -190,6 +193,9 @@ impl StreamDecoder {
             let (Some(anchor), Some(ts)) = (self.anchor, ts) else {
                 return Place::Counted;
             };
+            if self.grid.as_ref().is_some_and(|grid| grid.counts(ts)) {
+                return Place::Counted;
+            }
             let input = anchor.position as f64 + self.input_at(anchor, ts);
             let tolerance = DISCONTINUITY_SECS * self.in_rate as f64;
             return if (input - self.fed as f64).abs() > tolerance {
@@ -204,6 +210,14 @@ impl StreamDecoder {
         let mut offset = self.input_at(anchor, ts);
         match anchor.frame_samples {
             Some(frame) => {
+                if samples == frame
+                    && let Some(value) = self
+                        .grid
+                        .as_ref()
+                        .and_then(|grid| grid.offset(ts, anchor.ts, frame))
+                {
+                    offset = value;
+                }
                 if anchor.trims_first && samples < frame {
                     offset += (frame - samples) as f64;
                 }
@@ -525,6 +539,17 @@ fn seek(
                 trims_first: false,
             })
         });
+        if ictx.format().name().split(',').any(|name| name == "mov")
+            && fresh.time_base == 1.0 / f64::from(fresh.in_rate)
+            && let Some(Anchor {
+                ts,
+                position,
+                frame_samples: Some(frame),
+                ..
+            }) = fresh.anchor
+        {
+            fresh.grid = Grid::read(&stream, ts, position, frame, fresh.in_rate, secs);
+        }
         fresh.placing = true;
         if let Some(start) = fresh.origin_secs() {
             first_secs = first_secs.min(start);
