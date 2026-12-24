@@ -258,10 +258,16 @@ fn import_otio(session: &mut Session, args: ImportOtioArgs) -> Dispatch {
 
 fn otio_json(session: &Session, result: &OtioMerged) -> Value {
     let project = &session.project;
+    // The user can undo the import before it is reported.
+    let timelines = result.timelines.iter().copied();
+    let timelines = timelines.filter(|&id| project.timelines.contains_key(id));
+    let media = result.added_media.iter().copied();
+    let media = media.filter(|&id| project.media_pool.contains_key(id));
+    let folder = result.folder.filter(|&id| project.folders.contains_key(id));
     json!({
-        "timelines": result.timelines.iter().map(|&id| timeline_json(session, id)).collect::<Vec<_>>(),
-        "added_media": result.added_media.iter().map(|&id| media_json(project, id)).collect::<Vec<_>>(),
-        "folder": result.folder.map(key_to_string),
+        "timelines": timelines.map(|id| timeline_json(session, id)).collect::<Vec<_>>(),
+        "added_media": media.map(|id| media_json(project, id)).collect::<Vec<_>>(),
+        "folder": folder.map(key_to_string),
         "warnings": result.warnings.iter().map(|w| format!("{w:?}")).collect::<Vec<_>>(),
     })
 }

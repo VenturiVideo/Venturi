@@ -495,3 +495,72 @@ fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
     assert_eq!(app.browsing, None);
     assert!(app.media_pool_state.selected.is_empty());
 }
+
+/// The answer to an agent's OTIO import that ended in the window's frame,
+/// with `then` run on the session before the host could answer.
+#[cfg(unix)]
+fn otio_import_answered_after(then: impl FnOnce(&mut Session)) -> ToolResult {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-otio");
+    let (mut app, handle, ctx) = attached();
+    let mut source = Session::default();
+    let timeline = source.create_timeline(vv_core::Timeline {
+        name: "A".into(),
+        fps: vv_core::Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: vec![vv_core::Track::new(vv_core::TrackKind::Video)],
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    let otio = dir.join("edit.otio");
+    vv_core::export_otio(&source.project, timeline, &otio, None).unwrap();
+    // The import waits for a writer: it cannot end before the window has
+    // the session.
+    let pipe = dir.join("pipe.otio");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(ToolCall::ImportOtio(vv_mcp::ImportOtioArgs {
+        path: pipe.to_str().unwrap().into(),
+        reuse_existing_media: false,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.mcp.as_ref().unwrap().shared.ui().agent_jobs.is_empty() {
+        assert!(Instant::now() < deadline, "the import never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.mcp_checkout();
+    std::fs::write(&pipe, std::fs::read(&otio).unwrap()).unwrap();
+    while app.session.has_running_jobs() {
+        assert!(Instant::now() < deadline, "the import never ended");
+        app.poll_session(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.session.project.timelines.len(), 1);
+    then(&mut app.session);
+    app.mcp_checkin(&ctx);
+    wait(&mut reply, Duration::from_secs(30)).expect("answered")
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_otio_import_into_a_replaced_project_is_answered_as_cancelled() {
+    let result = otio_import_answered_after(|session| {
+        // Reuses the id of the imported timeline.
+        let replacement = session.project.clone();
+        session.install_project(replacement, None);
+    });
+    assert!(result.unwrap_err().0.contains("cancelled"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_otio_import_undone_before_the_answer_reports_nothing_left() {
+    let result = otio_import_answered_after(|session| {
+        session.history.undo(&mut session.project);
+    });
+    let value = result.unwrap().value;
+    assert_eq!(value["timelines"], serde_json::json!([]));
+    assert_eq!(value["added_media"], serde_json::json!([]));
+    assert_eq!(value["folder"], serde_json::Value::Null);
+}
