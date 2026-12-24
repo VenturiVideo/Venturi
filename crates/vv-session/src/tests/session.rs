@@ -572,6 +572,41 @@ fn save_view_writes_the_file_only_when_nothing_else_is_unsaved() {
     assert!(session.has_unsaved_changes());
 }
 
+#[test]
+fn save_view_keeps_the_edits_another_instance_saved_to_the_file() {
+    let dir = test_dir("save-view-two-instances");
+    let path = dir.join("project.vvproj");
+    let mut first = Session::default();
+    let timeline_id = add_timeline(&mut first);
+    first.save_to(&path).unwrap();
+    let mut stale = Session::default();
+    stale.open(&path).unwrap();
+
+    add_timeline(&mut first);
+    first.save_to(&path).unwrap();
+    stale.project.view.playheads.insert(timeline_id, 40);
+    stale.save_view().unwrap();
+
+    let written = vv_core::load_project(&path).unwrap();
+    assert_eq!(written.timelines.len(), 2, "the newer edit survives");
+    assert_eq!(written.view.playheads.get(&timeline_id), Some(&40));
+}
+
+#[test]
+fn save_view_does_not_recreate_a_deleted_project() {
+    let dir = test_dir("save-view-deleted");
+    let path = dir.join("project.vvproj");
+    let mut session = Session::default();
+    let timeline_id = add_timeline(&mut session);
+    session.save_to(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    session.project.view.playheads.insert(timeline_id, 40);
+    session.save_view().unwrap();
+
+    assert!(!path.exists());
+}
+
 /// Folder of the media named `name`, and the folder's parent.
 fn folder_of(session: &Session, name: &str) -> (String, Option<String>) {
     let (_, item) = session

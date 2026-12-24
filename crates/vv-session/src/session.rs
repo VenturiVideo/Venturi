@@ -59,17 +59,29 @@ impl Session {
         self.saved_view = self.project.view.clone();
     }
 
-    /// Writes the file again when only `project.view` changed since the
-    /// last save. With unsaved edits it does nothing: saving the view would
-    /// save them too.
+    /// Writes `project.view` into the file when only the view changed since
+    /// the last save. With unsaved edits it does nothing: saving the view
+    /// would save them too. Only the view is replaced: another instance may
+    /// have saved newer edits to the same file since (#159).
     pub fn save_view(&mut self) -> Result<(), PersistenceError> {
         if self.has_unsaved_changes() || self.project.view == self.saved_view {
             return Ok(());
         }
-        match self.path.clone() {
-            Some(path) => self.save_to(&path),
-            None => Ok(()),
-        }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut on_disk = match vv_core::load_project(path) {
+            Ok(project) => project,
+            // Moved or deleted since: nothing left to update.
+            Err(PersistenceError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        on_disk.view = self.project.view.clone();
+        vv_core::save_project(&on_disk, path)?;
+        self.saved_view = on_disk.view;
+        Ok(())
     }
 
     pub fn change_mark(&self) -> ChangeMark {
