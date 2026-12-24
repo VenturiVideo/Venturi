@@ -129,7 +129,7 @@ impl VenturiServer {
     }
 
     #[tool(
-        description = "One clip with its effects: those set only (a fresh clip has none), parameters by name (transform: scale_x/y, position_x/y, rotation, anchor_x/y, crop_left/top/right/bottom, crop_softness, opacity 0-100, flip; gain_db; color; title; filters; masks; transitions; blend_mode; matte). A parameter without keyframes is its value (a number; the title's text a string, a color an {r, g, b, a} object); an animated one is `{default, keyframes: [[frame, value, interpolation], ...]}`."
+        description = "One clip with its effects: those set only (a fresh clip has none), parameters by name (transform: scale_x/y, position_x/y, rotation, anchor_x/y, crop_left/top/right/bottom, crop_softness, opacity 0-100, flip; gain_db; color; title; filters; masks; transitions; blend_mode; matte). A parameter without keyframes is its value (a number; the title's text a string, a color an {r, g, b, a} object); an animated one is `{default, keyframes: [[frame, value, interpolation], ...]}`, on timeline frames."
     )]
     async fn get_clip(&self, Parameters(args): Parameters<ClipArgs>) -> ToolReturn {
         self.call(ToolCall::GetClip(args)).await
@@ -236,6 +236,13 @@ impl VenturiServer {
         self.call(ToolCall::SetClipProperties(args)).await
     }
 
+    #[tool(
+        description = "Animates parameters of a clip with keyframes, in one undo step: smooth zooms and pans, moves, opacity or volume changes. `params`: for each one its `keyframes`, `{frame, value, interpolation}`, `frame` on the timeline and inside the clip, `interpolation` (`linear` by default, `ease_in_out`, `ease_in`, `ease_out`, `hold`) towards the next keyframe. They replace the ones the parameter had; before the first and after the last the value stays still. `scale` animates both axes; transform parameters are for clips on video tracks, `gain_db` for audio ones. To zoom on a point of the picture without touching its clips, animate an adjustment clip above them: with scale s, the point (x, y) of a W x H timeline, from the top left, lands in the center with position_x = -s*(x - W/2) and position_y = s*(y - H/2); no edge shows while |position_x| <= (s-1)*W/2 and |position_y| <= (s-1)*H/2. Give scale and position the same frames and interpolations. Returns the keyframes set, as `get_clip` lists them."
+    )]
+    async fn set_keyframes(&self, Parameters(args): Parameters<SetKeyframesArgs>) -> ToolReturn {
+        self.call(ToolCall::SetKeyframes(args)).await
+    }
+
     #[tool(description = "Adds a text title clip on a video track.")]
     async fn add_title(&self, Parameters(args): Parameters<AddTitleArgs>) -> ToolReturn {
         self.call(ToolCall::AddTitle(args)).await
@@ -318,6 +325,30 @@ impl VenturiServer {
     )]
     async fn render_frame(&self, Parameters(args): Parameters<RenderFrameArgs>) -> ToolReturn {
         self.call(ToolCall::RenderFrame(args)).await
+    }
+
+    #[tool(
+        description = "Many timeline frames in one PNG: a contact sheet, each image with its frame number in the top left corner, in increasing order by rows. Rendered as `render_frame` does, but much faster than a call per frame. Either `frames`, or a range (`start`, `end`, `step`). `crop` shows only a part, larger. At most 100 images; for text to be readable ask fewer, wider ones."
+    )]
+    async fn render_frames(
+        &self,
+        Parameters(args): Parameters<RenderFramesArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        self.call_reporting(ToolCall::RenderFrames(args), context)
+            .await
+    }
+
+    #[tool(
+        description = "When and where the picture of a timeline changes, without looking at it: compares a frame every `step` with the one before, as composited, and lists the changes of at least `min_percent` as tuples named by `fields`: `frame` (the first compared frame showing it: it happened in the `step` frames up to there), `percent` of the picture changed, `box` `[x0, y0, x1, y1]` around it in timeline pixels from the top left, without the outermost 2% of points per side. Use it to find the moments of a screencast worth a zoom, or a still picture, then look at them with `render_frames`. A video playing on screen changes at every step; cuts are already in `get_timeline`. At most 1000 changes: then `next_start` is where to go on from."
+    )]
+    async fn find_visual_changes(
+        &self,
+        Parameters(args): Parameters<FindVisualChangesArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> ToolReturn {
+        self.call_reporting(ToolCall::FindVisualChanges(args), context)
+            .await
     }
 
     #[tool(

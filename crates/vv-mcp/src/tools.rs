@@ -24,6 +24,7 @@ pub enum ToolCall {
     MoveClips(MoveClipsArgs),
     TrimClip(TrimClipArgs),
     SetClipProperties(SetClipPropertiesArgs),
+    SetKeyframes(SetKeyframesArgs),
     AddTitle(AddTitleArgs),
     AddSolidColor(AddSolidColorArgs),
     AddAdjustmentClip(AddAdjustmentClipArgs),
@@ -37,6 +38,8 @@ pub enum ToolCall {
     SetClipMasks(SetClipMasksArgs),
     SetTransition(SetTransitionArgs),
     RenderFrame(RenderFrameArgs),
+    RenderFrames(RenderFramesArgs),
+    FindVisualChanges(FindVisualChangesArgs),
     GetAudioLevels(AudioLevelsArgs),
     Transcribe(TranscribeArgs),
     FindSilences(FindSilencesArgs),
@@ -72,6 +75,7 @@ impl ToolCall {
             ToolCall::MoveClips(_) => "move_clips",
             ToolCall::TrimClip(_) => "trim_clip",
             ToolCall::SetClipProperties(_) => "set_clip_properties",
+            ToolCall::SetKeyframes(_) => "set_keyframes",
             ToolCall::AddTitle(_) => "add_title",
             ToolCall::AddSolidColor(_) => "add_solid_color",
             ToolCall::AddAdjustmentClip(_) => "add_adjustment_clip",
@@ -85,6 +89,8 @@ impl ToolCall {
             ToolCall::SetClipMasks(_) => "set_clip_masks",
             ToolCall::SetTransition(_) => "set_transition",
             ToolCall::RenderFrame(_) => "render_frame",
+            ToolCall::RenderFrames(_) => "render_frames",
+            ToolCall::FindVisualChanges(_) => "find_visual_changes",
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
             ToolCall::Transcribe(_) => "transcribe",
             ToolCall::FindSilences(_) => "find_silences",
@@ -113,6 +119,8 @@ impl ToolCall {
                 | ToolCall::GetClip(_)
                 | ToolCall::GetMarkers(_)
                 | ToolCall::RenderFrame(_)
+                | ToolCall::RenderFrames(_)
+                | ToolCall::FindVisualChanges(_)
                 | ToolCall::GetAudioLevels(_)
                 | ToolCall::Transcribe(_)
                 | ToolCall::ExportStatus(_)
@@ -377,6 +385,68 @@ pub struct SetClipPropertiesArgs {
     /// the letters). "none" makes them ordinary clips again.
     #[serde(default)]
     pub matte: Option<MatteArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct SetKeyframesArgs {
+    pub timeline_id: String,
+    /// The timeline's `revision` from your last read: the call is refused
+    /// if the timeline changed since (e.g. the user edited it meanwhile).
+    #[serde(default)]
+    pub if_revision: Option<String>,
+    pub clip_id: String,
+    /// The parameters to animate, each listed once.
+    pub params: Vec<ParamKeyframesArg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct ParamKeyframesArg {
+    pub param: KeyframeParamArg,
+    /// Replace every keyframe the parameter had; empty: back to its static
+    /// value.
+    pub keyframes: Vec<KeyframeArg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, JsonSchema)]
+pub struct KeyframeArg {
+    /// Timeline frame, inside the clip.
+    pub frame: i64,
+    pub value: f32,
+    /// How the value goes from here to the next keyframe. Default `linear`.
+    #[serde(default)]
+    pub interpolation: InterpolationArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InterpolationArg {
+    Hold,
+    #[default]
+    Linear,
+    EaseInOut,
+    EaseIn,
+    EaseOut,
+}
+
+/// `scale` is both axes. Units as in `set_clip_properties`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeParamArg {
+    Scale,
+    ScaleX,
+    ScaleY,
+    PositionX,
+    PositionY,
+    Rotation,
+    AnchorX,
+    AnchorY,
+    CropLeft,
+    CropTop,
+    CropRight,
+    CropBottom,
+    CropSoftness,
+    Opacity,
+    GainDb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -766,6 +836,60 @@ pub struct RenderFrameArgs {
     /// keeps the aspect ratio. Default 960.
     #[serde(default)]
     pub max_width: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct RenderFramesArgs {
+    pub timeline_id: String,
+    /// The timeline frames to render...
+    #[serde(default)]
+    pub frames: Option<Vec<i64>>,
+    /// ...or a range: its first frame, default 0...
+    #[serde(default)]
+    pub start: Option<i64>,
+    /// ...the frame after its last, default the end...
+    #[serde(default)]
+    pub end: Option<i64>,
+    /// ...and the frames from one image to the next, default 1 second.
+    #[serde(default)]
+    pub step: Option<i64>,
+    /// `[x, y, width, height]` in timeline pixels from the top left: only
+    /// this part of the frames. Default the whole frame.
+    #[serde(default)]
+    pub crop: Option<[u32; 4]>,
+    /// Width of each image in pixels, at most that of the part shown.
+    /// Default 480.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Images per row, default about as many as the rows.
+    #[serde(default)]
+    pub columns: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct FindVisualChangesArgs {
+    pub timeline_id: String,
+    /// First timeline frame, default 0.
+    #[serde(default)]
+    pub start: Option<i64>,
+    /// Frame after the last one, default the end.
+    #[serde(default)]
+    pub end: Option<i64>,
+    /// Frames between two compared pictures, default 0.2 seconds.
+    #[serde(default)]
+    pub step: Option<i64>,
+    /// Smallest change listed, as percent of the picture. Default 1; lower
+    /// it (0.05) for a cursor or a highlighted word.
+    #[serde(default)]
+    pub min_percent: Option<f32>,
+    /// Brightness difference (1-255) from which a point counts as changed,
+    /// default 14.
+    #[serde(default)]
+    pub threshold: Option<u8>,
+    /// `[x, y, width, height]` in timeline pixels from the top left: look
+    /// only here, and count the percent of this part.
+    #[serde(default)]
+    pub crop: Option<[u32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
