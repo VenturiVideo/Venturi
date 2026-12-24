@@ -720,3 +720,20 @@ fn a_headless_transcript_of_a_real_clip() {
     }
     result.unwrap();
 }
+
+#[test]
+fn a_compound_clip_is_told_apart_unless_disabled() {
+    let (mut project, timeline) = two_takes();
+    assert!(!plays_compounds(&project, timeline, 1));
+
+    let ClipSource::Media(media) = project.timelines[timeline].tracks[1].clips[0].source else {
+        unreachable!()
+    };
+    project.media_pool[media].compound = Some(timeline);
+    assert!(plays_compounds(&project, timeline, 1));
+
+    for clip in &mut project.timelines[timeline].tracks[1].clips {
+        clip.disabled = true;
+    }
+    assert!(!plays_compounds(&project, timeline, 1));
+}
