@@ -6,15 +6,15 @@ use std::collections::{BTreeSet, HashSet};
 use serde_json::{Value, json};
 use vv_core::edit::{self, ClipRef, Generator, MediaInsert, RangeDelete, TargetTracks};
 use vv_core::{
-    ClipColor, ClipSource, CommandLabel, Ease, FadeEdge, FrameIdx, LinkClips, Marker, Project,
-    PushDirection, Rgba, SetClipColor, SetClipFade, SetClipsDisabled, SetClipsDisplayColor,
-    SetMarker, SetTrackFlag, TimelineId, TrackFlag, TrackKind, TransformParam, Transition,
-    TransitionKind, TrimEdge, UnlinkClip,
+    ClipColor, ClipSource, CommandLabel, Ease, FadeEdge, FrameIdx, Interpolation, Keyframed,
+    LinkClips, Marker, Project, PushDirection, Rgba, SetClipColor, SetClipFade, SetClipsDisabled,
+    SetClipsDisplayColor, SetMarker, SetTrackFlag, TimelineId, TrackFlag, TrackKind,
+    TransformParam, Transition, TransitionKind, TrimEdge, UnlinkClip,
 };
 use vv_session::Session;
 
 use crate::ids;
-use crate::json::{clip_json, marker_json, timeline_json, track_name};
+use crate::json::{clip_detail_json, clip_json, marker_json, timeline_json, track_name};
 use crate::tools::*;
 
 type Result<T> = std::result::Result<T, ToolError>;
@@ -590,6 +590,137 @@ pub(crate) fn set_clip_properties(
             "clips": clips_json(&s.project, timeline, &refs),
             "warnings": warnings,
         }))
+    })
+}
+
+/// The tracks a parameter animates; `None` is the gain.
+fn keyframe_targets(param: KeyframeParamArg) -> &'static [Option<TransformParam>] {
+    use KeyframeParamArg as P;
+    use TransformParam as T;
+    match param {
+        P::Scale => &[Some(T::ZoomX), Some(T::ZoomY)],
+        P::ScaleX => &[Some(T::ZoomX)],
+        P::ScaleY => &[Some(T::ZoomY)],
+        P::PositionX => &[Some(T::PositionX)],
+        P::PositionY => &[Some(T::PositionY)],
+        P::Rotation => &[Some(T::Rotation)],
+        P::AnchorX => &[Some(T::AnchorX)],
+        P::AnchorY => &[Some(T::AnchorY)],
+        P::CropLeft => &[Some(T::CropLeft)],
+        P::CropTop => &[Some(T::CropTop)],
+        P::CropRight => &[Some(T::CropRight)],
+        P::CropBottom => &[Some(T::CropBottom)],
+        P::CropSoftness => &[Some(T::CropSoftness)],
+        P::Opacity => &[Some(T::Opacity)],
+        P::GainDb => &[None],
+    }
+}
+
+fn interpolation(arg: InterpolationArg) -> Interpolation {
+    match arg {
+        InterpolationArg::Hold => Interpolation::Hold,
+        InterpolationArg::Linear => Interpolation::Linear,
+        InterpolationArg::EaseInOut => Interpolation::EaseInOut,
+        InterpolationArg::EaseIn => Interpolation::EaseIn,
+        InterpolationArg::EaseOut => Interpolation::EaseOut,
+    }
+}
+
+fn check_keyframe_value(param: KeyframeParamArg, value: f32) -> Result<()> {
+    use KeyframeParamArg as P;
+    if !value.is_finite() {
+        return fail("keyframe values must be finite numbers");
+    }
+    match param {
+        P::Opacity if !(0.0..=100.0).contains(&value) => fail("opacity goes from 0 to 100"),
+        P::GainDb if !(vv_core::GAIN_DB_MIN..=vv_core::GAIN_DB_MAX).contains(&value) => {
+            fail(format!(
+                "gain_db goes from {} to {}",
+                vv_core::GAIN_DB_MIN,
+                vv_core::GAIN_DB_MAX
+            ))
+        }
+        P::Scale | P::ScaleX | P::ScaleY if value <= 0.0 => fail("the scale must be positive"),
+        P::CropLeft | P::CropTop | P::CropRight | P::CropBottom if value < 0.0 => {
+            fail("a crop must not be negative")
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn set_keyframes(session: &mut Session, args: SetKeyframesArgs) -> ToolResult {
+    let project = &session.project;
+    let timeline = ids::timeline_id(project, &args.timeline_id)?;
+    ids::check_revision(session, timeline, args.if_revision.as_deref())?;
+    let (track, id) = ids::clip_ref(project, timeline, &args.clip_id)?;
+    ensure_unlocked(project, timeline, track)?;
+    if args.params.is_empty() {
+        return fail("no params given");
+    }
+    let tl = &project.timelines[timeline];
+    let clip = tl.clip(track, id).expect("found above");
+    let mut animations: Vec<(Option<TransformParam>, Keyframed<f32>)> = Vec::new();
+    for arg in &args.params {
+        let gain = arg.param == KeyframeParamArg::GainDb;
+        if gain != (tl.tracks[track].kind == TrackKind::Audio) {
+            return fail(format!(
+                "clip {} is on {}: gain_db is for audio tracks, the other parameters for video ones",
+                id.0,
+                track_name(project, timeline, track)
+            ));
+        }
+        let mut times = BTreeSet::new();
+        for k in &arg.keyframes {
+            if !clip.contains(k.frame) {
+                return fail(format!(
+                    "frame {} is outside clip {}, {} to {}",
+                    k.frame,
+                    id.0,
+                    clip.timeline_start,
+                    clip.timeline_end() - 1
+                ));
+            }
+            check_keyframe_value(arg.param, k.value)?;
+            if !times.insert(clip.source_frame_at(k.frame)) {
+                return fail(format!(
+                    "two keyframes of {:?} fall on the same source frame, at timeline frame {}",
+                    arg.param, k.frame
+                ));
+            }
+        }
+        for &target in keyframe_targets(arg.param) {
+            if animations.iter().any(|(t, _)| *t == target) {
+                return fail(format!("{:?} is set twice", arg.param));
+            }
+            let current = match target {
+                Some(param) => clip.effects.transform.track(param),
+                None => &clip.effects.gain_db,
+            };
+            let mut animation = Keyframed::constant(current.default);
+            for k in &arg.keyframes {
+                animation.upsert(
+                    clip.source_frame_at(k.frame),
+                    k.value,
+                    interpolation(k.interpolation),
+                );
+            }
+            animations.push((target, animation));
+        }
+    }
+    one_step(session, timeline, Some(CommandLabel::SetKeyframe), |s| {
+        for (target, animation) in animations {
+            let command = match target {
+                Some(param) => {
+                    vv_core::set_clip_transform_track(timeline, track, id, param, animation)
+                }
+                None => vv_core::set_clip_gain_track(timeline, track, id, animation),
+            };
+            s.history.do_command(&mut s.project, Box::new(command));
+        }
+        let clip = s.project.timelines[timeline]
+            .clip(track, id)
+            .expect("found above");
+        Ok(json!({ "clip": clip_detail_json(&s.project, timeline, track, clip) }))
     })
 }
 

@@ -1991,6 +1991,41 @@ pub fn set_clip_gain(
     )
 }
 
+/// The whole animation of a transform parameter, static value included.
+pub fn set_clip_transform_track(
+    timeline: TimelineId,
+    track_index: usize,
+    clip_id: ClipId,
+    param: TransformParam,
+    value: Keyframed<f32>,
+) -> SetClipValue<Keyframed<f32>> {
+    SetClipValue::new(
+        timeline,
+        track_index,
+        clip_id,
+        CommandLabel::SetKeyframe,
+        value,
+        move |c| c.effects.transform.track_mut(param),
+    )
+}
+
+/// The whole animation of the gain, static value included.
+pub fn set_clip_gain_track(
+    timeline: TimelineId,
+    track_index: usize,
+    clip_id: ClipId,
+    value: Keyframed<f32>,
+) -> SetClipValue<Keyframed<f32>> {
+    SetClipValue::new(
+        timeline,
+        track_index,
+        clip_id,
+        CommandLabel::SetKeyframe,
+        value,
+        |c| &mut c.effects.gain_db,
+    )
+}
+
 /// Gain at 0 dB, keyframes included.
 pub fn reset_clip_gain(
     timeline: TimelineId,

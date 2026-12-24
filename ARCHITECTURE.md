@@ -383,7 +383,7 @@ host thread of its own (`vv-app/src/mcp_host.rs`): between two frames the
 each frame, so calls are answered even when the window is not drawn. The
 host holds project-changing calls while the user is mid-gesture (so they
 never join the user's undo group) and refuses them while a dialog waits.
-Slow calls (`render_frame`, `get_audio_levels`) run on a worker thread and
+Slow calls (`render_frame`, `find_visual_changes`, `get_audio_levels`...) run on a worker thread and
 are polled. The editor-only tools (`get_state`, `screenshot_ui`,
 `set_active_timeline`) return an error when headless. The window serves on a
 0600 Unix socket; `vv-app mcp --attach` bridges a client's stdio to it.

@@ -8,7 +8,7 @@ use crate::ids::{self, key_to_string};
 use crate::json::*;
 use crate::progress::Progress;
 use crate::tools::*;
-use crate::{edit_tools, media_tools};
+use crate::{edit_tools, frame_tools, media_tools};
 
 pub enum Dispatch {
     Handled(ToolResult),
@@ -114,6 +114,10 @@ pub fn dispatch(session: &mut Session, call: ToolCall, progress: Progress) -> Di
         ToolCall::ImportMedia(args) => import_media(session, args),
         ToolCall::ImportOtio(args) => import_otio(session, args),
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
+        ToolCall::RenderFrames(args) => frame_tools::render_frames(session, args, progress),
+        ToolCall::FindVisualChanges(args) => {
+            frame_tools::find_visual_changes(session, args, progress)
+        }
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
         ToolCall::Transcribe(args) => media_tools::transcribe(session, args, progress),
         ToolCall::FindSilences(args) => media_tools::find_silences(session, args, progress),
@@ -186,6 +190,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::MoveClips(args) => edit_tools::move_clips(session, args),
         ToolCall::TrimClip(args) => edit_tools::trim_clip(session, args),
         ToolCall::SetClipProperties(args) => edit_tools::set_clip_properties(session, args),
+        ToolCall::SetKeyframes(args) => edit_tools::set_keyframes(session, args),
         ToolCall::AddTitle(args) => edit_tools::add_title(session, args),
         ToolCall::AddSolidColor(args) => edit_tools::add_solid_color(session, args),
         ToolCall::AddAdjustmentClip(args) => edit_tools::add_adjustment_clip(session, args),
@@ -228,6 +233,8 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::ImportMedia(_)
         | ToolCall::ImportOtio(_)
         | ToolCall::RenderFrame(_)
+        | ToolCall::RenderFrames(_)
+        | ToolCall::FindVisualChanges(_)
         | ToolCall::GetAudioLevels(_)
         | ToolCall::Transcribe(_)
         | ToolCall::FindSilences(_)

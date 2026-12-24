@@ -871,22 +871,62 @@ pub fn render_frame_rgba(
     size: (u32, u32),
     compositor: &vv_render::Compositor,
 ) -> Result<Vec<u8>, ExportError> {
-    let timeline = project
-        .timelines
-        .get(timeline_id)
-        .ok_or(ExportError::TimelineNotFound)?;
-    let mut provider = StreamingFrameProvider::default();
-    let layers = decode_video_frame(
-        project,
-        timeline,
-        &mut provider,
-        compositor,
-        frame,
-        timeline.resolution,
-    )?;
-    let layers: Vec<vv_render::Layer> = layers.iter().map(OwnedLayer::as_render).collect();
-    let output = vv_render::OutputFrame::scaled(size.0, size.1, timeline.resolution);
-    Ok(compositor.render_layers(&layers, output))
+    FrameRenderer::new(project, timeline_id, compositor)?.render(frame, size)
+}
+
+/// Decoding on to a frame further than this is slower than seeking to it.
+const SEEK_AHEAD_SECS: f64 = 4.0;
+
+/// `render_frame_rgba` for many frames, best asked in increasing order: the
+/// decoders stay open from one to the next.
+pub struct FrameRenderer<'a> {
+    project: &'a Project,
+    timeline: &'a Timeline,
+    compositor: &'a vv_render::Compositor,
+    provider: StreamingFrameProvider,
+    last: Option<FrameIdx>,
+}
+
+impl<'a> FrameRenderer<'a> {
+    pub fn new(
+        project: &'a Project,
+        timeline_id: TimelineId,
+        compositor: &'a vv_render::Compositor,
+    ) -> Result<Self, ExportError> {
+        let timeline = project
+            .timelines
+            .get(timeline_id)
+            .ok_or(ExportError::TimelineNotFound)?;
+        Ok(Self {
+            project,
+            timeline,
+            compositor,
+            provider: StreamingFrameProvider::default(),
+            last: None,
+        })
+    }
+
+    /// RGBA8 at `size` (the timeline's aspect ratio).
+    pub fn render(&mut self, frame: FrameIdx, size: (u32, u32)) -> Result<Vec<u8>, ExportError> {
+        let ahead = (self.timeline.fps.as_f64() * SEEK_AHEAD_SECS) as FrameIdx;
+        // The decoders do not go back.
+        if self.last.is_some_and(|l| frame < l || frame - l > ahead) {
+            self.provider.active.clear();
+        }
+        self.last = Some(frame);
+        let resolution = self.timeline.resolution;
+        let layers = decode_video_frame(
+            self.project,
+            self.timeline,
+            &mut self.provider,
+            self.compositor,
+            frame,
+            resolution,
+        )?;
+        let layers: Vec<vv_render::Layer> = layers.iter().map(OwnedLayer::as_render).collect();
+        let output = vv_render::OutputFrame::scaled(size.0, size.1, resolution);
+        Ok(self.compositor.render_layers(&layers, output))
+    }
 }
 
 /// The layers of the frame, from bottom to top. A missing media frame
