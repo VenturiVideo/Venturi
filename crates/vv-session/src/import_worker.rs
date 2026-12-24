@@ -3,9 +3,12 @@
 //! the UI for seconds.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use vv_core::MediaMeta;
+
+use crate::slots::Slots;
 
 pub type ProbeResult = Result<MediaMeta, String>;
 
@@ -23,10 +26,22 @@ pub struct ImportWorker {
     paths: Vec<PathBuf>,
     next: usize,
     completed: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ImportWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How many files are probed at once, over all the workers sharing `Slots`.
+pub(crate) fn max_probes() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
 }
 
 impl ImportWorker {
-    pub fn spawn(paths: Vec<PathBuf>, waker: crate::Waker) -> Self {
+    pub fn spawn(paths: Vec<PathBuf>, waker: crate::Waker, slots: &Slots) -> Self {
         let (job_tx, job_rx) = mpsc::channel();
         let (result_tx, rx) = mpsc::channel();
         for (index, path) in paths.iter().enumerate() {
@@ -38,14 +53,13 @@ impl ImportWorker {
         drop(job_tx);
 
         let job_rx = Arc::new(Mutex::new(job_rx));
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(paths.len().max(1));
-        for _ in 0..threads {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let max_probes = max_probes();
+        for _ in 0..max_probes.min(paths.len().max(1)) {
             let job_rx = Arc::clone(&job_rx);
             let result_tx = result_tx.clone();
             let waker = waker.clone();
+            let (slots, cancel) = (slots.clone(), cancel.clone());
             std::thread::spawn(move || {
                 loop {
                     let Ok(job) = ({
@@ -54,7 +68,12 @@ impl ImportWorker {
                     }) else {
                         return;
                     };
+                    let slot = slots.acquire(max_probes);
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let probed = vv_media::probe_media(&job.path);
+                    drop(slot);
                     if result_tx
                         .send((job.index, probed.map_err(|e| e.to_string())))
                         .is_err()
@@ -72,6 +91,7 @@ impl ImportWorker {
             paths,
             next: 0,
             completed: 0,
+            cancel,
         }
     }
 

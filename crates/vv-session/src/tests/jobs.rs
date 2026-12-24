@@ -38,3 +38,88 @@ fn a_cancelled_otio_import_probes_nothing() {
     assert_eq!(probes(false), 1);
     assert_eq!(probes(true), 0);
 }
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !condition() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[test]
+fn an_import_waits_for_the_probes_of_a_replaced_project() {
+    let mut session = Session::default();
+    let limit = crate::import_worker::max_probes();
+    let mut retiring: Vec<_> = (0..limit)
+        .map(|_| session.jobs.import_slots.acquire(limit))
+        .collect();
+    session.import_media(vec!["/missing/old.mp4".into()]);
+    session.new_project();
+    let job = session.import_media(vec!["/missing/new.mp4".into()]);
+    session.tick();
+
+    std::thread::sleep(SETTLE);
+    session.tick();
+    assert_eq!(session.import_progress(), Some((0, 1)));
+
+    // One slot is enough: the rest may be stuck for long.
+    retiring.pop();
+    let mut events = Vec::new();
+    wait_until("the import never ran", || {
+        events.extend(session.tick());
+        !session.is_importing()
+    });
+    assert!(matches!(
+        &events[..],
+        [SessionEvent::ImportFinished { job: done, errors, .. }]
+            if *done == job && errors.len() == 1
+    ));
+}
+
+#[test]
+fn a_relink_waits_for_the_one_of_a_replaced_project() {
+    let mut session = Session::default();
+    let retiring = session.jobs.relink_slots.acquire(1);
+    session.relink(RelinkRequest::Chosen(Vec::new()));
+    session.new_project();
+    let job = session.relink(RelinkRequest::Chosen(Vec::new())).unwrap();
+    session.tick();
+
+    std::thread::sleep(SETTLE);
+    assert!(session.tick().is_empty());
+
+    drop(retiring);
+    let mut events = Vec::new();
+    wait_until("the relink never ran", || {
+        events.extend(session.tick());
+        !session.has_running_jobs()
+    });
+    assert!(matches!(
+        events[..],
+        [SessionEvent::RelinkFinished { job: done, end: RelinkEnd::Done { .. } }] if done == job
+    ));
+}
+
+#[test]
+fn an_otio_import_waits_for_the_one_of_a_replaced_project() {
+    let mut session = Session::default();
+    let retiring = session.jobs.otio_slots.acquire(1);
+    session.import_otio(Path::new("/missing/old.otio"));
+    session.new_project();
+    let job = session.import_otio(Path::new("/missing/new.otio")).unwrap();
+    session.tick();
+
+    std::thread::sleep(SETTLE);
+    assert!(session.tick().is_empty());
+
+    drop(retiring);
+    let mut events = Vec::new();
+    wait_until("the import never ran", || {
+        events.extend(session.tick());
+        !session.has_running_jobs()
+    });
+    assert!(matches!(events[..], [SessionEvent::OtioFailed { job: failed, .. }] if failed == job));
+}

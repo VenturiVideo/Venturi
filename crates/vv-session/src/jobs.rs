@@ -17,6 +17,7 @@ use crate::export::{ExportError, ExportProgress, ExportSettings};
 use crate::import_worker::ImportWorker;
 use crate::media_tree::MediaTree;
 use crate::relink_job::{self, RelinkOutcome, RelinkProgress, RelinkRequest};
+use crate::slots::Slots;
 
 pub type JobId = u64;
 
@@ -123,6 +124,9 @@ pub(crate) struct Jobs {
     otio_merge: Option<(JobId, PendingOtioMerge)>,
     relink: Option<(JobId, relink_job::RelinkJob)>,
     export: Option<RunningExport>,
+    import_slots: Slots,
+    otio_slots: Slots,
+    relink_slots: Slots,
     /// Every export of the session, readable after it ended.
     export_progress: HashMap<JobId, Arc<Mutex<ExportProgress>>>,
 }
@@ -353,7 +357,7 @@ impl Session {
             self.jobs.events.push(SessionEvent::ImportStarted { job });
             self.jobs.import = Some(RunningImport {
                 job,
-                worker: ImportWorker::spawn(paths, self.waker.clone()),
+                worker: ImportWorker::spawn(paths, self.waker.clone(), &self.jobs.import_slots),
                 folders,
                 imported: Vec::new(),
                 errors: Vec::new(),
@@ -445,8 +449,11 @@ impl Session {
         let waker = self.waker.clone();
         let handle = std::thread::spawn({
             let (probed, total, cancel) = (probed.clone(), total.clone(), cancel.clone());
+            let slots = self.jobs.otio_slots.clone();
             move || {
+                let slot = slots.acquire(1);
                 let result = read_otio(&path, &probed, &total, &cancel);
+                drop(slot);
                 waker.wake();
                 result
             }
@@ -628,7 +635,10 @@ impl Session {
             return None;
         }
         let job = self.jobs.alloc();
-        self.jobs.relink = Some((job, relink_job::spawn(request, self.waker.clone())));
+        self.jobs.relink = Some((
+            job,
+            relink_job::spawn(request, self.waker.clone(), self.jobs.relink_slots.clone()),
+        ));
         Some(job)
     }
 
@@ -797,13 +807,17 @@ impl Session {
     }
 }
 
-/// Once `cancel` is set it probes nothing more; the result is dropped anyway.
+/// Once `cancel` is set it reads and probes nothing more; the result is
+/// dropped anyway.
 fn read_otio(
     path: &Path,
     probed: &AtomicUsize,
     total: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Result<OtioImport, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     let value: serde_json::Value = std::fs::read_to_string(path)
         .map_err(vv_core::OtioError::from)
         .and_then(|text| Ok(serde_json::from_str(&text)?))
