@@ -229,6 +229,32 @@ fn shared_cache_insert_overwrite_updates_bytes_used_correctly() {
     );
 }
 
+/// A still image hands out the same frame for every index of its clip: it
+/// weighs once, until the last index holding it goes.
+#[test]
+fn shared_cache_counts_a_frame_held_at_several_indices_once() {
+    let (media, _) = two_media_ids();
+    let cache = SharedFrameCache::new();
+    let still = frame_of_size(1000);
+    for idx in 0..3 {
+        cache.insert(media, idx, still.clone());
+    }
+    assert_eq!(cache.bytes_used(), 1000);
+
+    let only_the_last = WantedRange {
+        media_id: media,
+        source_start: 2,
+        source_end: 2,
+        timeline_start: 2,
+        rate: vv_core::Rational::one(),
+    };
+    cache.reconcile(2, &[only_the_last], usize::MAX);
+    assert_eq!(cache.bytes_used(), 1000, "index 2 still holds it");
+
+    cache.reconcile(2, &[], usize::MAX);
+    assert_eq!(cache.bytes_used(), 0);
+}
+
 #[test]
 fn shared_cache_covers_only_contiguous_ranges() {
     let (media_a, media_b) = two_media_ids();
