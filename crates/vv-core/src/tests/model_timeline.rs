@@ -31,6 +31,7 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
             Track {
                 kind: TrackKind::Video,
@@ -41,6 +42,7 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
         ],
         markers: Vec::new(),
@@ -77,6 +79,7 @@ fn active_video_clip_at_skips_what_is_not_composited() {
         crossings: Vec::new(),
         mix: Default::default(),
         armed: Default::default(),
+        take: None,
     };
     let mut disabled = clip_at(0, 10, 2);
     disabled.disabled = true;
@@ -116,6 +119,7 @@ fn active_video_clips_at_returns_every_covering_track_bottom_to_top() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
             Track {
                 kind: TrackKind::Video,
@@ -126,6 +130,7 @@ fn active_video_clips_at_returns_every_covering_track_bottom_to_top() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
         ],
         markers: Vec::new(),
@@ -166,6 +171,7 @@ fn active_video_clip_at_ignores_audio_tracks() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
             Track {
                 kind: TrackKind::Audio,
@@ -176,6 +182,7 @@ fn active_video_clip_at_ignores_audio_tracks() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
         ],
         markers: Vec::new(),
@@ -235,6 +242,7 @@ fn total_frames_is_the_furthest_clip_end_across_tracks() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
             Track {
                 kind: TrackKind::Audio,
@@ -245,6 +253,7 @@ fn total_frames_is_the_furthest_clip_end_across_tracks() {
                 crossings: Vec::new(),
                 mix: Default::default(),
                 armed: Default::default(),
+                take: None,
             },
         ],
         markers: Vec::new(),
@@ -394,6 +403,7 @@ fn refresh_clip_rates_conforms_a_clip_loaded_without_a_rate() {
             crossings: Vec::new(),
             mix: Default::default(),
             armed: Default::default(),
+            take: None,
         }],
         markers: Vec::new(),
         master: Default::default(),

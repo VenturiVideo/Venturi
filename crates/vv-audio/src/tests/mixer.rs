@@ -71,6 +71,7 @@ fn audio_track(clips: Vec<Clip>) -> Track {
         crossings: Vec::new(),
         mix: Default::default(),
         armed: Default::default(),
+        take: None,
     }
 }
 

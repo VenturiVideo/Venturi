@@ -2808,6 +2808,10 @@ pub struct Track {
     /// Audio only.
     #[serde(default)]
     pub mix: ChannelStrip,
+    /// The voiceover take being recorded on it: unlike its index, it stays
+    /// with the track when others are removed, and through undo.
+    #[serde(skip)]
+    pub take: Option<u64>,
 }
 
 impl Track {
@@ -2821,6 +2825,7 @@ impl Track {
             armed: false,
             crossings: Vec::new(),
             mix: ChannelStrip::default(),
+            take: None,
         }
     }
 
