@@ -1,5 +1,286 @@
 use super::*;
 
+#[test]
+fn keyboard_reveal_stops_touch_drag_inertia() {
+    let ctx = egui::Context::default();
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 120.0));
+    let mut state = TimelineState::default();
+    state.pixels_per_sec = 25.0;
+    state.last_rendered_pps = 25.0;
+    state.playhead = 100;
+    for frame in 0..26 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(panel);
+        input.time = Some(frame as f64 / 60.0);
+        // A tap registers the touch device before the first drag.
+        let gesture = frame % 18;
+        if gesture <= 7 {
+            let pos = egui::pos2(210.0 - 36.0 * (gesture - 2).max(0) as f32, 50.0);
+            let phase = match gesture {
+                0 | 2 => egui::TouchPhase::Start,
+                1 | 7 => egui::TouchPhase::End,
+                _ => egui::TouchPhase::Move,
+            };
+            input.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            });
+            input.events.push(egui::Event::PointerMoved(pos));
+            if gesture <= 2 || gesture == 7 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: gesture == 0 || gesture == 2,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let id = ui.make_persistent_id(egui::IdSalt::new("timeline_scroll"));
+            if frame == 8 {
+                let scroll = egui::containers::scroll_area::State::load(&ctx, id).unwrap();
+                assert!(scroll.velocity().x < 0.0 && scroll.offset.x > 100.0);
+                state.reveal_playhead = true;
+            }
+            sync_timeline_scroll(
+                &ctx, id, &mut state, 25.0, 1.0, 240.0, 2000.0, false, panel, true,
+            );
+            let scroll = egui::ScrollArea::horizontal()
+                .id_salt("timeline_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| ui.set_min_size(egui::vec2(2000.0, 100.0)));
+            if (8..18).contains(&frame) {
+                let left = scroll.state.offset.x;
+                let x = state.playhead as f32;
+                assert!(
+                    (left..=left + scroll.inner_rect.width()).contains(&x),
+                    "frame {frame}: playhead {x} outside viewport starting at {left}"
+                );
+            }
+            if frame == 25 {
+                assert!(scroll.state.offset.x > 100.0 && scroll.state.velocity().x < 0.0);
+            }
+        });
+        output.textures_delta.clear();
+    }
+}
+
+#[test]
+fn a_keyboard_reveal_discards_wheel_smoothing_until_fresh_input() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|options| {
+        options.input_options.horizontal_scroll_modifier = egui::Modifiers::CTRL;
+        options.input_options.vertical_scroll_modifier = egui::Modifiers::ALT;
+        options.input_options.zoom_modifier = egui::Modifiers::SHIFT;
+    });
+    let scroll_id = egui::Id::new("keyboard_wheel_smoothing");
+    let mut state = TimelineState::default();
+    state.pixels_per_sec = 25.0;
+    state.last_rendered_pps = 25.0;
+    state.playhead = 100;
+    let panel = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+    let mut scroll = egui::containers::scroll_area::State::default();
+    scroll.offset.x = 100.0;
+    scroll.store(&ctx, scroll_id);
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(-5.0, 0.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+    };
+    for frame in 0..9 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(panel);
+        input.time = Some(frame as f64 / 60.0);
+        input.events = match frame {
+            0 | 7 => vec![egui::Event::PointerMoved(panel.center()), wheel()],
+            2 | 5 | 8 => vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -5.0),
+                modifiers: if frame == 8 {
+                    egui::Modifiers::CTRL
+                } else {
+                    egui::Modifiers::NONE
+                },
+                phase: egui::TouchPhase::Move,
+            }],
+            3 => vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(-5.0, 0.0),
+                modifiers: egui::Modifiers::ALT,
+                phase: egui::TouchPhase::Move,
+            }],
+            4 => vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(-5.0, 0.0),
+                modifiers: egui::Modifiers::SHIFT,
+                phase: egui::TouchPhase::Move,
+            }],
+            _ => Vec::new(),
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            if frame == 0 {
+                return;
+            }
+            if frame == 1 {
+                state.reveal_playhead = true;
+                assert!(ui.input(|i| i.smooth_scroll_delta.x != 0.0));
+            }
+            if frame == 2 || frame == 3 || frame == 5 {
+                assert!(ui.input(|i| i.smooth_scroll_delta.y != 0.0));
+            }
+            sync_timeline_scroll(
+                &ctx, scroll_id, &mut state, 25.0, 1.0, 200.0, 2000.0, false, panel, true,
+            );
+            let offset = egui::containers::scroll_area::State::load(&ctx, scroll_id)
+                .unwrap()
+                .offset
+                .x;
+            if frame < 7 {
+                assert_eq!(
+                    offset, 100.0,
+                    "wheel smoothing undid the reveal in frame {frame}"
+                );
+                assert_eq!(state.hscroll_vel, 0.0);
+            } else {
+                assert!(offset > 100.0, "fresh wheel input must still scroll");
+                assert!(state.hscroll_vel > 0.0);
+            }
+        });
+        output.textures_delta.clear();
+    }
+}
+
+#[test]
+fn the_timeline_reveals_keyboard_steps_beyond_its_last_clip() {
+    let mut app = crate::VenturiApp::default();
+    let timeline = app.ensure_timeline();
+    let id = app.session.project.alloc_clip_id();
+    app.session.project.timelines[timeline].tracks[0]
+        .clips
+        .push(Clip::from_source_range(
+            id,
+            vv_core::ClipSource::SolidColor,
+            0,
+            100,
+            0,
+            vv_core::Rational::one(),
+        ));
+    app.scrub_audio = false;
+    let fps = app.session.project.timelines[timeline].fps.as_f64() as f32;
+    app.timeline_state.pixels_per_sec = fps;
+    app.timeline_state.last_rendered_pps = fps;
+    let ctx = egui::Context::default();
+    let mut scroll_id = None;
+    for frame in 0..5 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        ));
+        if frame == 2 {
+            app.timeline_state.playhead = 5000;
+            app.step_playhead_with_arrows(Some(1), 0.0);
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if frame == 1 {
+                    ui.horizontal_top(|ui| {
+                        scroll_id =
+                            Some(ui.make_persistent_id(egui::IdSalt::new("timeline_scroll")));
+                    });
+                } else {
+                    show_timeline(
+                        ui,
+                        &mut app.session.project,
+                        &mut app.session.history,
+                        timeline,
+                        &|_| "media".to_string(),
+                        &std::collections::HashMap::new(),
+                        &mut app.timeline_state,
+                        true,
+                        true,
+                        &[],
+                        &[],
+                        &[],
+                        &std::collections::HashMap::new(),
+                        false,
+                    );
+                }
+            });
+        });
+        output.textures_delta.clear();
+        if frame >= 2 {
+            let offset = egui::containers::scroll_area::State::load(&ctx, scroll_id.unwrap())
+                .unwrap()
+                .offset
+                .x;
+            let x = app.timeline_state.playhead as f32;
+            assert!(
+                x >= offset && x <= offset + 800.0 - TRACK_HEADER_WIDTH,
+                "playhead {x} beyond last clip is outside viewport at {offset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_steps_keep_the_playhead_visible_after_pan_inertia() {
+    let mut app = crate::VenturiApp::default();
+    let timeline = app.ensure_timeline();
+    let id = app.session.project.alloc_clip_id();
+    app.session.project.timelines[timeline].tracks[0]
+        .clips
+        .push(vv_core::Clip::from_source_range(
+            id,
+            vv_core::ClipSource::SolidColor,
+            0,
+            1000,
+            0,
+            vv_core::Rational::one(),
+        ));
+    app.scrub_audio = false;
+    let fps = app.session.project.timelines[timeline].fps.as_f64();
+    let ctx = egui::Context::default();
+    ctx.input_mut(|input| input.stable_dt = 0.05);
+    let scroll_id = egui::Id::new("keyboard_follow_regression");
+    let viewport = 200.0;
+    for (direction, playhead, offset) in [(1, 600, 0.0), (-1, 300, 500.0)] {
+        let mut scroll = egui::containers::scroll_area::State::default();
+        scroll.offset.x = offset;
+        scroll.store(&ctx, scroll_id);
+        app.arrow_hold = None;
+        app.timeline_state.playhead = playhead;
+        app.timeline_state.pixels_per_sec = fps as f32;
+        app.timeline_state.last_rendered_pps = fps as f32;
+        app.timeline_state.hscroll_vel = direction as f32 * 20_000.0;
+        app.step_playhead_with_arrows(Some(direction), 0.0);
+        sync_timeline_scroll(
+            &ctx,
+            scroll_id,
+            &mut app.timeline_state,
+            fps,
+            1.0,
+            viewport,
+            1000.0,
+            false,
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(viewport, 100.0)),
+            true,
+        );
+        let scroll = egui::containers::scroll_area::State::load(&ctx, scroll_id).unwrap();
+        let x = app.timeline_state.playhead as f32;
+        assert!(
+            x >= scroll.offset.x && x <= scroll.offset.x + viewport,
+            "playhead {x} outside {}..{}",
+            scroll.offset.x,
+            scroll.offset.x + viewport
+        );
+    }
+}
+
 /// Reported bug: splitting an audio clip (`SplitClip`) visibly
 /// moved the drawn waveform exactly at the cut
 /// point, because each half rounded its own bins to its own edges.
