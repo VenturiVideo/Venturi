@@ -325,7 +325,6 @@ fn chain_presets_are_saved_from_a_strip_and_applied_in_one_step() {
         },
         &mut commands,
     );
-    drop(presets);
     assert!(chain.is_empty());
     assert_eq!(default, None, "deleting the default preset forgets it");
 }
