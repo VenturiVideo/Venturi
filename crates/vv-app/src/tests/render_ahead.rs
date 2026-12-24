@@ -3676,6 +3676,30 @@ fn single_media_project(path: std::path::PathBuf) -> (Project, MediaId, Timeline
     (project, media, timeline_id)
 }
 
+#[test]
+fn a_late_walk_cannot_complete_a_new_window() {
+    let progress = WindowProgress::new();
+    let caught_up = AtomicBool::new(false);
+    progress.begin(&caught_up);
+    progress.invalidate();
+    caught_up.store(true, Ordering::Relaxed);
+    assert!(!progress.ready(&caught_up));
+
+    progress.begin(&caught_up);
+    assert!(!progress.ready(&caught_up));
+    caught_up.store(true, Ordering::Relaxed);
+    assert!(progress.ready(&caught_up));
+    progress.begin(&caught_up);
+    assert!(progress.ready(&caught_up));
+
+    progress.invalidate();
+    progress.invalidate();
+    caught_up.store(true, Ordering::Relaxed);
+    assert!(!progress.ready(&caught_up));
+    progress.begin(&caught_up);
+    assert!(!progress.ready(&caught_up));
+}
+
 fn wait_caught_up(render_ahead: &RenderAhead) {
     let start = std::time::Instant::now();
     // Past `POLL_INTERVAL`: `caught_up` is set only by a whole cycle.
