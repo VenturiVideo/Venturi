@@ -7,6 +7,8 @@ members = [
     "crates/vv-audio",
     "crates/vv-plugin",
     "crates/vv-plugin-fixture",
+    "crates/vv-ofx",
+    "crates/vv-ofx-fixture",
     "crates/vv-session",
     "crates/vv-vad",
     "crates/vv-transcribe",
