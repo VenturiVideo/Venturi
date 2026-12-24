@@ -63,6 +63,7 @@ fn timeline(tracks: Vec<Track>) -> Timeline {
 
 fn audio_track(clips: Vec<Clip>) -> Track {
     Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips,
         muted: false,

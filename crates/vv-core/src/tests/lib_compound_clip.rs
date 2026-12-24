@@ -283,6 +283,7 @@ fn would_create_a_cycle_catches_an_indirect_cycle_through_a_nested_compound_clip
     // B already contains a clip referencing A: importing B inside A
     // would close the cycle A -> B -> A.
     project.timelines[b].tracks.push(Track {
+        id: crate::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![Clip::from_source_range(
             ClipId(1),

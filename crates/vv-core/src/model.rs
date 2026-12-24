@@ -32,6 +32,19 @@ pub struct LinkGroupId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
+/// Follows a track while its index shifts. Not saved: a loaded track gets
+/// a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackId(u64);
+
+impl TrackId {
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Unique within its timeline, see `Timeline::alloc_marker_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MarkerId(pub u64);
@@ -2776,6 +2789,8 @@ pub enum SetLevel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(skip, default = "TrackId::fresh")]
+    pub id: TrackId,
     pub kind: TrackKind,
     /// Always sorted by `timeline_start`, never overlapping.
     pub clips: Vec<Clip>,
@@ -2813,6 +2828,7 @@ pub struct Track {
 impl Track {
     pub fn new(kind: TrackKind) -> Self {
         Self {
+            id: TrackId::fresh(),
             kind,
             clips: Vec::new(),
             muted: false,

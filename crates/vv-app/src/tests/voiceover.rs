@@ -84,8 +84,9 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
     app.session.set_path(Some(dir.join("project.vvproj")));
     let steps_before = app.session.history.labels().count();
 
-    app.place_take(timeline, 25, &[1], &one_second_take())
-        .unwrap();
+    let recordings = app.recordings_dir().unwrap();
+    let path = write_take(&recordings, None, &one_second_take()).unwrap();
+    app.place_take(path, timeline, 25, &[1]).unwrap();
 
     let format = AudioFileFormat::resolve(None);
     let file = format!("Voiceover 001.{}", format.extension());
@@ -152,4 +153,169 @@ fn the_live_waveform_grows_by_whole_blocks_as_the_take_arrives() {
     extend_peaks(&mut peaks, &mut done, &take);
     assert_eq!(peaks, [0.9, 0.19, 0.5]);
     assert_eq!(done, 30);
+}
+
+/// A take of the armed track, started in the open project.
+fn target(app: &VenturiApp, timeline: TimelineId, dir: &Path) -> TakeTarget {
+    TakeTarget {
+        epoch: app.session.epoch(),
+        timeline,
+        start: 25,
+        tracks: vec![app.session.project.timelines[timeline].tracks[1].id],
+        dir: dir.join(RECORDINGS_DIR),
+    }
+}
+
+fn assert_kept_only_as_file(app: &VenturiApp, dir: &Path) {
+    let files: Vec<_> = std::fs::read_dir(dir.join(RECORDINGS_DIR))
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let message = app.project_error.as_ref().unwrap();
+    assert!(message.contains(&files[0].display().to_string()));
+    assert!(
+        app.session
+            .project
+            .media_pool
+            .values()
+            .all(|m| m.path != files[0])
+    );
+}
+
+#[test]
+fn a_take_whose_timeline_was_undone_is_kept_as_a_file_and_redo_still_works() {
+    let dir = temp_dir("no-timeline");
+    let mut app = VenturiApp::default();
+    app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
+    let timeline = app.create_timeline("A".into(), Rational::new(25, 1), (64, 48));
+    app.open_timeline(timeline);
+    let target = target(&app, timeline, &dir);
+    assert_eq!(app.remaining_tracks(&target), [1]);
+
+    app.undo();
+    app.save_take(&target, &one_second_take());
+
+    assert_kept_only_as_file(&app, &dir);
+    app.redo();
+    assert!(app.session.project.timelines.contains_key(timeline));
+}
+
+#[test]
+fn a_take_goes_only_on_the_tracks_still_there() {
+    let dir = temp_dir("no-track");
+    let (mut app, timeline) = app_with_armed_track();
+    app.settings.recording_dir = Some(dir.join(RECORDINGS_DIR));
+    let mut target = target(&app, timeline, &dir);
+    target.tracks.push(TrackId::fresh());
+
+    app.save_take(&target, &one_second_take());
+    assert_eq!(app.project_error, None);
+    assert_eq!(
+        app.session.project.timelines[timeline].tracks[1]
+            .clips
+            .len(),
+        3
+    );
+
+    app.session.history.undo(&mut app.session.project);
+    std::fs::remove_dir_all(&target.dir).unwrap();
+    target.tracks.remove(0);
+    app.save_take(&target, &one_second_take());
+    assert_kept_only_as_file(&app, &dir);
+}
+
+#[test]
+fn a_take_does_not_land_in_another_project_with_the_same_timeline_id() {
+    let dir = temp_dir("other-project");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    let same_ids = app.session.project.clone();
+    app.session.replace_project(same_ids, None);
+
+    app.save_take(&target, &one_second_take());
+
+    assert_kept_only_as_file(&app, &dir);
+    let track = &app.session.project.timelines[timeline].tracks[1];
+    assert_eq!(track.clips.len(), 1);
+}
+
+#[test]
+fn a_take_follows_its_track_when_one_before_it_is_removed() {
+    let dir = temp_dir("shifted");
+    let (mut app, timeline) = app_with_armed_track();
+    let tracks = &mut app.session.project.timelines[timeline].tracks;
+    tracks.extend([Track::new(TrackKind::Audio), Track::new(TrackKind::Audio)]);
+    let (first, unarmed, third) = (tracks[1].id, tracks[2].id, tracks[3].id);
+    let mut target = target(&app, timeline, &dir);
+    target.tracks = vec![first, third];
+    assert_eq!(app.remaining_tracks(&target), [1, 3]);
+
+    app.session.history.do_command(
+        &mut app.session.project,
+        Box::new(vv_core::RemoveTrack::new(timeline, 1)),
+    );
+    assert_eq!(app.remaining_tracks(&target), [2], "still recording");
+    app.undo();
+    assert_eq!(app.remaining_tracks(&target), [1, 3]);
+    app.redo();
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    let clips: Vec<_> = app.session.project.timelines[timeline].tracks[1..]
+        .iter()
+        .map(|t| (t.id, t.clips.len()))
+        .collect();
+    assert_eq!(clips, [(unarmed, 0), (third, 1)]);
+}
+
+#[test]
+fn a_take_stays_in_the_folder_it_started_with() {
+    let dir = temp_dir("folder");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    let elsewhere = dir.join("Elsewhere");
+    app.settings.recording_dir = Some(elsewhere.clone());
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    assert_eq!(std::fs::read_dir(&target.dir).unwrap().count(), 1);
+    assert!(!elsewhere.exists());
+}
+
+#[test]
+fn a_take_its_folder_refuses_goes_to_the_one_selected_since() {
+    let dir = temp_dir("unwritable");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    // A file in place of the folder makes every write fail.
+    std::fs::write(&target.dir, b"").unwrap();
+    let elsewhere = dir.join("Elsewhere");
+    app.settings.recording_dir = Some(elsewhere.clone());
+
+    app.save_take(&target, &one_second_take());
+
+    assert_eq!(app.project_error, None);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    let track = &app.session.project.timelines[timeline].tracks[1];
+    assert_eq!(track.clips.len(), 3);
+}
+
+#[test]
+fn a_take_its_folder_refuses_does_not_go_to_another_project() {
+    let dir = temp_dir("unwritable-other-project");
+    let (mut app, timeline) = app_with_armed_track();
+    let target = target(&app, timeline, &dir);
+    std::fs::write(&target.dir, b"").unwrap();
+    let other = dir.join("Other");
+    let same_ids = app.session.project.clone();
+    app.session
+        .replace_project(same_ids, Some(other.join("project.vvproj")));
+
+    app.save_take(&target, &one_second_take());
+
+    assert!(app.project_error.is_some());
+    assert!(!other.exists());
 }
