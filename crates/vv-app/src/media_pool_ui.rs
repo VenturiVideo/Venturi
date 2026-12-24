@@ -331,9 +331,11 @@ impl PoolMenus<MediaId, FolderId> for ProjectMenus<'_> {
         &self,
         ui: &mut egui::Ui,
         entry: &PoolEntry<MediaId, FolderId>,
-        selected: usize,
+        selected: &BTreeSet<MediaId>,
         out: &mut Vec<MenuChoice<MediaId, ProjectAction>>,
     ) {
+        let media: Vec<MediaId> = selected.iter().copied().collect();
+        let selected = media.len();
         let mut action = |ui: &mut egui::Ui, label, action| {
             if ui.button(label).clicked() {
                 out.push(MenuChoice::Action(action));
@@ -352,14 +354,14 @@ impl PoolMenus<MediaId, FolderId> for ProjectMenus<'_> {
         }
         let in_timeline = self
             .timeline
-            .is_some_and(|timeline| !media_starts(self.project, timeline, &[entry.id]).is_empty());
+            .is_some_and(|timeline| !media_starts(self.project, timeline, &media).is_empty());
         let show = if selected > 1 {
             t!("pool.show_in_timeline_many", count = selected)
         } else {
             t!("pool.show_in_timeline")
         };
         if ui
-            .add_enabled(in_timeline || selected > 1, egui::Button::new(show))
+            .add_enabled(in_timeline, egui::Button::new(show))
             .on_hover_text(t!("pool.show_in_timeline_hint"))
             .on_disabled_hover_text(t!("pool.not_in_timeline"))
             .clicked()

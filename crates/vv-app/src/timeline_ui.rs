@@ -1975,7 +1975,7 @@ pub fn show_timeline(
     {
         state.highlight.clear();
     }
-    let highlighted =
+    let mut highlighted =
         (!state.highlight.is_empty()).then(|| project.sources_using(&state.highlight));
 
     // Alt+scroll/pinch zooms only with the pointer over the timeline.
@@ -2580,6 +2580,7 @@ pub fn show_timeline(
                     && !press_over_a_clip(pos)
                 {
                     state.highlight.clear();
+                    highlighted = None;
                     if row_order.is_empty() || !over_rows(pos) {
                         state.clear_selection();
                     } else {

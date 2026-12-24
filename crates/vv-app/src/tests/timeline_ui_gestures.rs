@@ -757,4 +757,5 @@ fn highlighted_media_stand_out_until_escape_or_a_click_on_empty_space() {
     let second = h.rect(ClipId(2));
     h.click(egui::pos2(second.right() + 30.0, second.center().y));
     assert!(h.state.highlight.is_empty());
+    assert!(outlined(&h).is_empty() && dimmed(&h).is_empty());
 }
