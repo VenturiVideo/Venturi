@@ -54,7 +54,8 @@ struct UiSide {
     events_for_ui: Vec<(u64, SessionEvent)>,
     /// Events the UI ticked, for the calls waiting on them.
     events_for_host: Vec<SessionEvent>,
-    open_timeline: Option<TimelineId>,
+    /// Asked for by the agent, with the `Session::epoch` the id belongs to.
+    open_timeline: Option<(u64, TimelineId)>,
     screenshots: Vec<(Reply, Instant)>,
     /// Jobs the agent started: their outcome does not move the user's view.
     agent_jobs: HashSet<JobId>,
@@ -300,7 +301,7 @@ fn handle_request(
         }
         ToolCall::SetActiveTimeline(args) => {
             let result = vv_mcp::parse_timeline_id(&session.project, &args.timeline_id).map(|id| {
-                shared.ui().open_timeline = Some(id);
+                shared.ui().open_timeline = Some((session.epoch(), id));
                 ToolOutput::json(serde_json::json!({ "active_timeline": args.timeline_id }))
             });
             return reply(request, result);
@@ -472,9 +473,9 @@ impl VenturiApp {
                 self.handle_session_event(event);
             }
         }
-        if let Some(id) =
-            open_timeline.filter(|&id| self.session.project.timelines.contains_key(id))
-        {
+        if let Some((_, id)) = open_timeline.filter(|&(epoch, id)| {
+            epoch == self.seen_epoch && self.session.project.timelines.contains_key(id)
+        }) {
             self.stop_browsing();
             self.open_timeline(id);
             self.spawn_render_ahead_if_needed(id);

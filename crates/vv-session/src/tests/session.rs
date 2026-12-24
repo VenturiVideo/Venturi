@@ -93,6 +93,39 @@ fn insert_whole(session: &mut Session, timeline: TimelineId, media: MediaId, sta
     .unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn an_import_does_not_report_the_media_it_added_to_a_replaced_project() {
+    let dir = test_dir("import-replaced");
+    let a = clip_file(&dir, "a.mp4");
+    // Probing a pipe waits for a writer: the import is still running after `a`.
+    let pipe = dir.join("pipe.mp4");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let mut session = Session::default();
+    session.import_media(vec![a, pipe.clone()]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while session.project.media_pool.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "`a` never imported");
+        session.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(session.is_importing());
+
+    session.new_project();
+    drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+
+    let events = run_jobs(&mut session);
+    let Some(SessionEvent::ImportFinished {
+        imported, errors, ..
+    }) = events.last()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(imported.is_empty());
+    assert_eq!(errors.len(), 1);
+}
+
 #[test]
 fn import_adds_the_media_in_order_and_reports_the_failures() {
     let dir = test_dir("import");

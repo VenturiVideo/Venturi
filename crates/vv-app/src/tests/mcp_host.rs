@@ -434,6 +434,34 @@ fn queued_events_of_a_replaced_project_do_not_move_the_view() {
 }
 
 #[test]
+fn a_timeline_the_agent_activated_is_not_opened_in_a_replacement_project() {
+    let (mut app, handle, ctx) = attached();
+    let first = app.create_timeline("A".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let second = app.create_timeline("B".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let mut replacement = app.session.project.clone();
+    replacement.view.active_timeline = Some(first);
+    app.open_timeline(first);
+    let activate = || {
+        ToolCall::SetActiveTimeline(TimelineArgs {
+            timeline_id: timeline_id_string(second),
+        })
+    };
+
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(activate());
+    wait(&mut reply, Duration::from_secs(30)).unwrap().unwrap();
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let mut slot = shared.take_slot().unwrap();
+    slot.session.install_project(replacement, None);
+    drop(slot);
+    app.mcp_checkout();
+    assert_eq!(app.timeline_id, Some(first));
+
+    call_hidden(&mut app, &handle, &ctx, activate()).unwrap();
+    assert_eq!(app.timeline_id, Some(second));
+}
+
+#[test]
 fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
     let (_dir_path, path) = video_file("undone.mp4");
     let (mut app, handle, ctx) = attached();

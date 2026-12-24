@@ -156,6 +156,14 @@ impl Jobs {
         self.next_id += 1;
         self.next_id
     }
+
+    /// The running import goes on into the new project, but the media it
+    /// already added stayed in the old one.
+    pub(crate) fn project_replaced(&mut self) {
+        if let Some(import) = &mut self.import {
+            import.imported.clear();
+        }
+    }
 }
 
 /// Absolute, symlink-free form of `path`, or `path` itself if the file is

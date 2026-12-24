@@ -153,6 +153,7 @@ impl Session {
         self.synced_timeline_generation = self.history.generation();
         self.path = path;
         self.epoch += 1;
+        self.jobs.project_replaced();
         self.mark_saved();
     }
 
