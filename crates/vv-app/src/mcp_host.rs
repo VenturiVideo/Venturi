@@ -49,8 +49,9 @@ struct UiSide {
     mid_gesture: bool,
     modal_open: bool,
     state: vv_mcp::GuiState,
-    /// Events the host ticked, for the UI's next frame.
-    events_for_ui: Vec<SessionEvent>,
+    /// Events the host ticked, for the UI's next frame, each with the
+    /// `Session::epoch` its ids belong to.
+    events_for_ui: Vec<(u64, SessionEvent)>,
     /// Events the UI ticked, for the calls waiting on them.
     events_for_host: Vec<SessionEvent>,
     open_timeline: Option<TimelineId>,
@@ -214,7 +215,11 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
                 for event in &ticked {
                     pending.resolve(session, event);
                 }
-                shared.ui().events_for_ui.extend(ticked);
+                let epoch = session.epoch();
+                shared
+                    .ui()
+                    .events_for_ui
+                    .extend(ticked.into_iter().map(|event| (epoch, event)));
             }
         }
         let mid_gesture = shared.ui().mid_gesture;
@@ -460,8 +465,12 @@ impl VenturiApp {
                 ui.open_timeline.take(),
             )
         };
-        for event in events {
-            self.handle_session_event(event);
+        for (epoch, event) in events {
+            // Ids of a replaced project can match unrelated entities of this
+            // one. The end of an export has none, and resumes the proxies.
+            if epoch == self.seen_epoch || matches!(event, SessionEvent::ExportFinished { .. }) {
+                self.handle_session_event(event);
+            }
         }
         if let Some(id) =
             open_timeline.filter(|&id| self.session.project.timelines.contains_key(id))

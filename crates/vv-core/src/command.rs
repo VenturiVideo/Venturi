@@ -11,7 +11,7 @@ use crate::model::{
     Track, TrackKind, Transform, TransformParam, Transition,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 /// `Send`: an editor serving MCP runs commands from another thread too.
@@ -2962,51 +2962,86 @@ impl Command for SetMediaPath {
     }
 }
 
-/// A clip, or what the cuts planned so far leave of it: id, start, end.
-type Piece = (ClipId, FrameIdx, FrameIdx);
+/// A clip, or what the cuts planned so far leave of it.
+#[derive(Clone, Copy)]
+struct Piece {
+    track_index: usize,
+    id: ClipId,
+    start: FrameIdx,
+    end: FrameIdx,
+    group: Option<PieceGroup>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PieceGroup {
+    Existing(LinkGroupId),
+    /// Relinked by a planned command, which gets its id only once applied:
+    /// known by its first member.
+    Planned(ClipId),
+}
+
+impl Piece {
+    fn overlaps(&self, start: FrameIdx, end: FrameIdx) -> bool {
+        self.start < end && self.end > start
+    }
+}
 
 /// Appends the commands freeing `[new_start, new_end)` from `piece`: removed
 /// if covered, shortened if it sticks out on one side, split if the stretch
-/// falls in the middle. Returns what is left of it.
+/// falls in the middle. Returns what is left of it: the piece itself and the
+/// right half of a split, which starts unlinked.
 fn resolve_overlap(
     project: &mut Project,
     timeline_id: TimelineId,
-    track_index: usize,
     piece: Piece,
     (new_start, new_end): (FrameIdx, FrameIdx),
     commands: &mut Vec<Box<dyn Command>>,
-) -> Vec<Piece> {
-    let (clip_id, old_start, old_end) = piece;
-    if old_start >= new_end || old_end <= new_start {
-        return vec![piece];
+) -> (Option<Piece>, Option<Piece>) {
+    if !piece.overlaps(new_start, new_end) {
+        return (Some(piece), None);
     }
+    let track_index = piece.track_index;
     let trim = |id, edge, value| {
         Box::new(TrimClip::new(timeline_id, track_index, id, edge, value)) as Box<dyn Command>
     };
-    match (old_start < new_start, old_end > new_end) {
+    let until_start = Piece {
+        end: new_start,
+        ..piece
+    };
+    let from_end = Piece {
+        start: new_end,
+        ..piece
+    };
+    match (piece.start < new_start, piece.end > new_end) {
         (false, false) => {
-            commands.push(Box::new(LiftDelete::new(timeline_id, track_index, clip_id)));
-            Vec::new()
+            commands.push(Box::new(LiftDelete::new(
+                timeline_id,
+                track_index,
+                piece.id,
+            )));
+            (None, None)
         }
         (true, true) => {
             let right_id = project.alloc_clip_id();
             commands.push(Box::new(
-                SplitClip::new(timeline_id, track_index, clip_id, new_start)
+                SplitClip::new(timeline_id, track_index, piece.id, new_start)
                     .with_new_clip_id(right_id),
             ));
             commands.push(trim(right_id, TrimEdge::Start, new_end));
-            vec![
-                (clip_id, old_start, new_start),
-                (right_id, new_end, old_end),
-            ]
+            let right = Piece {
+                id: right_id,
+                group: None,
+                ..from_end
+            };
+            (Some(until_start), Some(right))
         }
         (true, false) => {
-            commands.push(trim(clip_id, TrimEdge::End, new_start));
-            vec![(clip_id, old_start, new_start)]
+            commands.push(trim(piece.id, TrimEdge::End, new_start));
+            (Some(until_start), None)
         }
         (false, true) => {
-            commands.push(trim(clip_id, TrimEdge::Start, new_end));
-            vec![(clip_id, new_end, old_end)]
+            commands.push(trim(piece.id, TrimEdge::Start, new_end));
+            (Some(from_end), None)
         }
     }
 }
@@ -3024,59 +3059,57 @@ pub fn make_room_for_ranges(
 ) {
     let range_tracks: BTreeSet<usize> = ranges.iter().map(|(t, _, _)| *t).collect();
     // The commands are not applied yet: a later range must cut what the
-    // earlier ones leave, not the clip as it is in the project.
-    let mut pieces: BTreeMap<(usize, ClipId), Vec<Piece>> = BTreeMap::new();
+    // earlier ones leave, with its links, not the clip as it is in the project.
+    let mut pieces: Vec<Piece> = Vec::new();
     for &track_index in &range_tracks {
         let Some(track) = project.timelines[timeline_id].tracks.get(track_index) else {
             continue;
         };
-        for c in &track.clips {
-            let key = (track_index, c.id);
-            if !exclude.contains(&key) {
-                pieces.insert(key, vec![(c.id, c.timeline_start, c.timeline_end())]);
-            }
-        }
+        pieces.extend(
+            track
+                .clips
+                .iter()
+                .filter(|c| !exclude.contains(&(track_index, c.id)))
+                .map(|c| Piece {
+                    track_index,
+                    id: c.id,
+                    start: c.timeline_start,
+                    end: c.timeline_end(),
+                    group: c.linked_group.map(PieceGroup::Existing),
+                }),
+        );
     }
 
     for &(track_index, new_start, new_end) in ranges {
         if new_start >= new_end {
             continue;
         }
-        let overlapping: Vec<ClipId> = pieces
-            .range((track_index, ClipId(0))..=(track_index, ClipId(u64::MAX)))
-            .filter(|(_, left)| {
-                left.iter()
-                    .any(|&(_, start, end)| start < new_end && end > new_start)
-            })
-            .map(|(&(_, id), _)| id)
-            .collect();
-        for clip_id in overlapping {
-            let members = project.timelines[timeline_id].linked_members(track_index, clip_id);
-            let mut new_rights: Vec<(usize, ClipId)> = Vec::new();
-            for key in std::iter::once((track_index, clip_id)).chain(members) {
-                let Some(before) = pieces.remove(&key) else {
-                    continue;
-                };
-                let mut left = Vec::with_capacity(before.len() + 1);
-                for piece in before {
-                    let rest = resolve_overlap(
-                        project,
-                        timeline_id,
-                        key.0,
-                        piece,
-                        (new_start, new_end),
-                        commands,
-                    );
-                    if let [_, (right, _, _)] = rest[..] {
-                        new_rights.push((key.0, right));
-                    }
-                    left.extend(rest);
+        while let Some(hit) = pieces
+            .iter()
+            .copied()
+            .find(|p| p.track_index == track_index && p.overlaps(new_start, new_end))
+        {
+            let (cut, untouched): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| {
+                (p.track_index, p.id) == (track_index, hit.id)
+                    || (hit.group.is_some() && p.group == hit.group)
+            });
+            pieces = untouched;
+            let mut rights: Vec<Piece> = Vec::new();
+            for piece in cut {
+                let (kept, right) =
+                    resolve_overlap(project, timeline_id, piece, (new_start, new_end), commands);
+                pieces.extend(kept);
+                rights.extend(right);
+            }
+            if rights.len() >= 2 {
+                let group = PieceGroup::Planned(rights[0].id);
+                for right in &mut rights {
+                    right.group = Some(group);
                 }
-                pieces.insert(key, left);
+                let targets = rights.iter().map(|r| (r.track_index, r.id)).collect();
+                commands.push(Box::new(LinkClips::new(timeline_id, targets)));
             }
-            if new_rights.len() >= 2 {
-                commands.push(Box::new(LinkClips::new(timeline_id, new_rights)));
-            }
+            pieces.extend(rights);
         }
     }
 }

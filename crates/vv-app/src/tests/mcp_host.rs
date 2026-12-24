@@ -377,6 +377,62 @@ fn an_agent_undoing_the_open_timeline_stops_playback_and_clears_the_viewer() {
     assert!(app.last_viewer_frame_kind.is_none());
 }
 
+fn queue_for_ui(app: &VenturiApp, epoch: u64, events: impl IntoIterator<Item = SessionEvent>) {
+    let mut ui = app.mcp.as_ref().unwrap().shared.ui();
+    ui.events_for_ui
+        .extend(events.into_iter().map(|event| (epoch, event)));
+}
+
+#[test]
+fn queued_events_of_a_replaced_project_do_not_move_the_view() {
+    let (_dir_path, path) = video_file("replacement.mp4");
+    let (mut app, _handle, ctx) = attached();
+    app.session.import_media(vec![path]);
+    app.wait_for_import();
+    let media_id = app.session.project.media_pool.keys().next().unwrap();
+    let active = app.timeline_id.unwrap();
+    let unrelated = app.create_timeline("B".into(), vv_core::Rational::new(25, 1), (64, 48));
+    let mut replacement = app.session.project.clone();
+    replacement.view.active_timeline = Some(active);
+    let old_epoch = app.session.epoch();
+    app.proxy_paused_for_export = true;
+
+    app.mcp_checkin(&ctx);
+    queue_for_ui(
+        &app,
+        old_epoch,
+        [
+            SessionEvent::ImportFinished {
+                job: 100,
+                imported: vec![media_id],
+                errors: Vec::new(),
+            },
+            SessionEvent::OtioImported {
+                job: 101,
+                result: vv_session::OtioMerged {
+                    timelines: vec![unrelated],
+                    added_media: Vec::new(),
+                    folder: None,
+                    warnings: Vec::new(),
+                },
+            },
+            SessionEvent::ExportFinished {
+                job: 102,
+                result: Ok(()),
+            },
+        ],
+    );
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let mut slot = shared.take_slot().unwrap();
+    slot.session.install_project(replacement, None);
+    drop(slot);
+    app.mcp_checkout();
+
+    assert_eq!(app.timeline_id, Some(active));
+    assert_eq!(app.browsing, None);
+    assert!(!app.proxy_paused_for_export);
+}
+
 #[test]
 fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
     let (_dir_path, path) = video_file("undone.mp4");
@@ -385,7 +441,7 @@ fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
     app.wait_for_import();
     let media_id = app.session.project.media_pool.keys().next().unwrap();
     let timeline_id = app.timeline_id.unwrap();
-    app.mcp.as_ref().unwrap().shared.ui().events_for_ui = vec![
+    let events = [
         SessionEvent::MediaAdded { job, media_id },
         SessionEvent::ImportFinished {
             job,
@@ -402,6 +458,7 @@ fn queued_events_of_an_import_undone_meanwhile_are_skipped() {
             },
         },
     ];
+    queue_for_ui(&app, app.session.epoch(), events);
 
     call_hidden(&mut app, &handle, &ctx, ToolCall::Undo).unwrap();
 
