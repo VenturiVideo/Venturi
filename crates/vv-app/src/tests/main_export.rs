@@ -92,9 +92,7 @@ fn export_timeline_produces_a_playable_file_matching_the_timeline() {
     while decoder.next_frame().unwrap().is_some() {
         count += 1;
     }
-    // ~25fps for 1s, the same tolerance already used for the B-frame
-    // encoder reordering seen in the `vv_media::encode` tests.
-    assert!((24..=25).contains(&count), "count={count}");
+    assert_eq!(count, 25, "1 s at 25 fps, last frame included (#140)");
 
     let audio = vv_media::decode_audio_track(&output_path, 0)
         .unwrap()

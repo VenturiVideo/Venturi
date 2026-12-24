@@ -849,9 +849,15 @@ pub(crate) fn drain_packets(
     time_base: ffmpeg::Rational,
     ost_time_base: ffmpeg::Rational,
 ) -> Result<(), crate::MediaError> {
+    // libx264 leaves the duration unset, and MP4's edit list then drops the
+    // last frame (#140). Video encoders here count pts in frames.
+    let is_video = encoder.medium() == ffmpeg::media::Type::Video;
     let mut packet = ffmpeg::Packet::empty();
     while encoder.receive_packet(&mut packet).is_ok() {
         packet.set_stream(stream_index);
+        if is_video && packet.duration() == 0 {
+            packet.set_duration(1);
+        }
         packet.rescale_ts(time_base, ost_time_base);
         packet.write_interleaved(octx)?;
     }
