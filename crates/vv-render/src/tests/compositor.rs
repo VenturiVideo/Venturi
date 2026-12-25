@@ -29,6 +29,7 @@ impl OwnedYuvFrame {
             chroma_height: self.chroma_height,
             matrix: self.matrix,
             full_range: self.full_range,
+            ten_bit: false,
             alpha: OPAQUE,
         }
     }
@@ -1544,6 +1545,7 @@ fn an_interleaved_chroma_renders_like_the_planar_one() {
         chroma_height: ch,
         matrix: ColorMatrix::Bt709,
         full_range: false,
+        ten_bit: false,
         alpha: OPAQUE,
     };
     let render = |chroma| {
@@ -3498,4 +3500,118 @@ fn bench_adjustment_variants() {
             case.name
         );
     }
+}
+
+/// Uniform P010 frame of these 10-bit codes, rendered to one RGBA pixel.
+fn render_ten_bit(compositor: &Compositor, [y, u, v]: [u16; 3], full_range: bool) -> [u8; 4] {
+    let words =
+        |codes: &[u16]| -> Vec<u8> { codes.iter().flat_map(|c| (c << 6).to_le_bytes()).collect() };
+    let frame = YuvFrame {
+        y: &words(&[y; 4]),
+        width: 2,
+        height: 2,
+        chroma: YuvChroma::Interleaved(&words(&[u, v])),
+        chroma_width: 1,
+        chroma_height: 1,
+        matrix: ColorMatrix::Bt709,
+        full_range,
+        ten_bit: true,
+        alpha: OPAQUE,
+    };
+    let out = compositor.render_frame(&frame, &Transform::default(), OutputFrame::exact(2, 2));
+    out.as_chunks::<4>().0[0]
+}
+
+/// Read as they are, P010 words would come out 0.4% dark in limited range:
+/// red and blue of white at 253.
+#[test]
+fn ten_bit_planes_show_the_colors_of_the_8_bit_ones() {
+    let compositor = Compositor::new_headless();
+    if !compositor.takes_ten_bit() {
+        eprintln!("no 16-bit textures here: skipped");
+        return;
+    }
+    for code in [
+        [16, 128, 128],
+        [126, 128, 128],
+        [235, 128, 128],
+        [100, 90, 180],
+    ] {
+        let [y, u, v] = code;
+        let eight = compositor.render_frame(
+            &solid_frame(2, 2, y, u, v, ColorMatrix::Bt709, false).as_yuv_frame(),
+            &Transform::default(),
+            OutputFrame::exact(2, 2),
+        );
+        let ten = render_ten_bit(&compositor, code.map(|c| c as u16 * 4), false);
+        for (ten, eight) in ten.iter().zip(&eight[..4]) {
+            assert!(
+                ten.abs_diff(*eight) <= 1,
+                "limited {code:?}: {ten} and {eight}"
+            );
+        }
+    }
+    let [r, g, b, _] = render_ten_bit(&compositor, [1023, 512, 512], true);
+    assert!(
+        [r, g, b].iter().all(|c| *c >= 254),
+        "full white: {r} {g} {b}"
+    );
+}
+
+/// Two stops of exposure on a slow luma ramp: 8-bit steps grow visible, the
+/// 10-bit ones stay a quarter of them.
+#[test]
+fn a_brightened_ten_bit_ramp_has_smaller_steps_than_the_8_bit_one() {
+    let compositor = Compositor::new_headless();
+    if !compositor.takes_ten_bit() {
+        eprintln!("no 16-bit textures here: skipped");
+        return;
+    }
+    let filters = [vv_core::FilterValue {
+        amount: 2.0,
+        ..vv_core::FilterValue::new(vv_core::FilterKind::Exposure)
+    }];
+    let largest_step = |ten_bit: bool| {
+        let codes = 160..224u16;
+        let (y, uv): (Vec<u8>, Vec<u8>) = if ten_bit {
+            let neutral = (512u16 << 6).to_le_bytes();
+            (
+                codes.flat_map(|c| (c << 6).to_le_bytes()).collect(),
+                neutral.repeat(64),
+            )
+        } else {
+            (codes.map(|c| (c / 4) as u8).collect(), vec![128; 64])
+        };
+        let frame = YuvFrame {
+            y: &y,
+            width: 64,
+            height: 1,
+            chroma: YuvChroma::Interleaved(&uv),
+            chroma_width: 32,
+            chroma_height: 1,
+            matrix: ColorMatrix::Bt709,
+            full_range: false,
+            ten_bit,
+            alpha: OPAQUE,
+        };
+        let layer = Layer {
+            filters: &filters,
+            ..Layer::new(
+                LayerContent::Video {
+                    frame,
+                    source_size: (64, 1),
+                },
+                Transform::default(),
+            )
+        };
+        let out = compositor.render_layers(&[layer], OutputFrame::exact(64, 1));
+        let greens: Vec<u8> = out.as_chunks::<4>().0.iter().map(|px| px[1]).collect();
+        greens
+            .windows(2)
+            .map(|w| w[0].abs_diff(w[1]))
+            .max()
+            .unwrap()
+    };
+    let (ten, eight) = (largest_step(true), largest_step(false));
+    assert!(2 * ten <= eight, "steps of {ten} and {eight}");
 }

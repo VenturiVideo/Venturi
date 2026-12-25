@@ -1686,8 +1686,35 @@ fn bench_export_copies() {
 /// (no Vulkan video decode; on Intel it needs `ANV_DEBUG=video-decode`).
 #[test]
 fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
-    let (project, timeline_id) =
-        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 12);
+    assert_zero_copy_matches_the_download(&bench_clips()[..1], false);
+}
+
+/// The 10-bit sibling of the test above. Skipped as it is, and without
+/// 16-bit textures.
+#[test]
+fn zero_copy_decode_of_ten_bits_composes_the_same_pixels_as_the_download() {
+    let dir = TempDir::new("vv-zero-copy-ten-bit");
+    let path = dir.join("ten-bit.mkv");
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=30:duration=1",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error",
+            "-pix_fmt",
+            "yuv420p10le",
+        ],
+        &path,
+    );
+    assert_zero_copy_matches_the_download(&[path], true);
+}
+
+fn assert_zero_copy_matches_the_download(clips: &[std::path::PathBuf], ten_bit: bool) {
+    let (project, timeline_id) = precision_bench_project("plain", clips, (1920, 1080), 12);
     let timeline = &project.timelines[timeline_id];
     let vulkan = [vv_media::HwDevice::Vulkan(None)];
     let Some((compositor, importer, hw)) =
@@ -1696,6 +1723,10 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
         eprintln!("no zero-copy decode here: skipped");
         return;
     };
+    if ten_bit && !compositor.takes_ten_bit() {
+        eprintln!("no 16-bit textures here: skipped");
+        return;
+    }
     let output = vv_render::OutputFrame::exact(1920, 1080);
     let render = |provider: &mut StreamingFrameProvider| -> Vec<Vec<u8>> {
         (0..12)
@@ -1715,11 +1746,13 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     };
     let mut downloaded = StreamingFrameProvider {
         hw: hw.clone(),
+        ten_bit,
         ..Default::default()
     };
     let mut zero_copy = StreamingFrameProvider {
         hw,
         importer: Some(importer),
+        ten_bit,
         ..Default::default()
     };
     let expected = render(&mut downloaded);

@@ -42,6 +42,7 @@ fn frame_of_size(bytes: usize) -> Arc<FrameYuv420> {
         chroma_height: 0,
         matrix: crate::decode::ColorMatrix::Bt601,
         full_range: false,
+        ten_bit: false,
         alpha: None,
     })
 }
