@@ -3117,10 +3117,20 @@ impl VenturiApp {
     }
 
     /// Alt+Y: selects from the playhead forward — the clip under the
-    /// playhead is included, those ending earlier stay out.
+    /// playhead is included, those ending earlier stay out. The markers from
+    /// the playhead on come along when the selection is dragged.
     fn select_clips_from_playhead(&mut self) {
         let playhead = self.timeline_state.playhead;
         self.select_clips(|clip| clip.timeline_end() > playhead);
+        if let Some(timeline_id) = self.timeline_id {
+            let markers = self.session.project.timelines[timeline_id]
+                .markers
+                .iter()
+                .filter(|m| m.start >= playhead)
+                .map(|m| m.id)
+                .collect();
+            self.timeline_state.select_markers(markers);
+        }
     }
 
     /// Selects the clips of the unlocked tracks for which `keep` is true.

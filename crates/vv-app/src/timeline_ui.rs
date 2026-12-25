@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use crate::timeline_audio::ClipAudioFailure;
 
 use vv_core::{
-    Clip, ClipId, ClipSource, FadeEdge, FrameIdx, History, Keyframed, Project, TimelineId, Track,
-    TrackFlag, TrackKind, TrimEdge,
+    Clip, ClipId, ClipSource, FadeEdge, FrameIdx, History, Keyframed, MarkerId, Project,
+    TimelineId, Track, TrackFlag, TrackKind, TrimEdge,
 };
 
 #[path = "timeline_markers.rs"]
@@ -154,6 +154,9 @@ pub struct TimelineState {
     /// compound clips containing them, stand out until cleared.
     pub highlight: Vec<vv_core::MediaId>,
     marker_drag: Option<markers::MarkerDrag>,
+    /// Markers moving with the clip selection, which is kept alongside:
+    /// they count only as long as it stays the same.
+    marker_selection: Option<(BTreeSet<ClipKey>, BTreeSet<MarkerId>)>,
     marker_editor: Option<markers::MarkerEditor>,
     /// Where each clip was drawn in the last frame: the tests aim their
     /// synthetic pointer events with it.
@@ -205,6 +208,8 @@ struct DragState {
     /// Drag started with ALT: on release copies are inserted, the
     /// originals stay where they are.
     duplicate: bool,
+    /// Markers following the clips.
+    markers: BTreeSet<MarkerId>,
 }
 
 /// Dragging the handle of a fade or of a single-edge transition: always
@@ -457,6 +462,7 @@ impl Default for TimelineState {
             reveal_in_pool_requested: None,
             highlight: Vec::new(),
             marker_drag: None,
+            marker_selection: None,
             marker_editor: None,
             #[cfg(test)]
             clip_rects: std::collections::HashMap::new(),
@@ -543,9 +549,32 @@ impl TimelineState {
 
     pub fn set_selection(&mut self, selected: BTreeSet<ClipKey>, anchor: Option<ClipKey>) {
         self.selected = selected;
+        self.marker_selection = None;
         self.selection_anchor = anchor;
         self.selected_gap = None;
         self.selected_transition = None;
+    }
+
+    /// Ties `markers` to the current clip selection.
+    pub fn select_markers(&mut self, markers: BTreeSet<MarkerId>) {
+        self.marker_selection = (!self.selected.is_empty() && !markers.is_empty())
+            .then(|| (self.selected.clone(), markers));
+    }
+
+    pub fn selected_markers(&self) -> Option<&BTreeSet<MarkerId>> {
+        self.marker_selection
+            .as_ref()
+            .filter(|(clips, _)| *clips == self.selected)
+            .map(|(_, markers)| markers)
+    }
+
+    /// Forgets the markers once the clip selection changed, and the deleted
+    /// ones: their ids get reused.
+    fn prune_marker_selection(&mut self, timeline: &vv_core::Timeline) {
+        self.marker_selection.take_if(|(clips, markers)| {
+            markers.retain(|&id| timeline.marker(id).is_some());
+            markers.is_empty() || *clips != self.selected
+        });
     }
 
     /// A single clip (or none), for "selection follows playhead".
@@ -583,6 +612,7 @@ impl TimelineState {
     /// Empties the selection (clips, gap and transition).
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.marker_selection = None;
         self.selection_anchor = None;
         self.selected_gap = None;
         self.selected_transition = None;
@@ -636,6 +666,8 @@ enum PendingAction {
         new_audio_tracks: usize,
         moves: Vec<(ClipId, usize, EffectiveTrack, FrameIdx)>,
         duplicate: bool,
+        markers: Vec<MarkerId>,
+        marker_delta: FrameIdx,
     },
     /// (clip_id, track, edge, new position) for every clip, plus the stretches
     /// they take by lengthening: whatever was there gets overwritten.
@@ -2078,6 +2110,7 @@ pub fn show_timeline(
         .collect();
     let track_locked = |track_index: usize| track_flags.get(track_index).is_some_and(|f| f.locked);
     state.drop_locked(&project.timelines[timeline_id]);
+    state.prune_marker_selection(&project.timelines[timeline_id]);
 
     let total_secs = (max_end_frames as f64 / fps + TRAILING_MARGIN_SECS).max(MIN_TIMELINE_SECS);
     // At low zoom the natural content is narrower than the panel: we force
@@ -2571,6 +2604,7 @@ pub fn show_timeline(
                             .map(|v| (v.track_index, v.clip.id))
                             .collect();
                         state.selected = expand_to_linked_groups(&visuals, hits.iter().copied());
+                        state.marker_selection = None;
                         state.selection_anchor = hits.first().copied();
                         state.selected_gap = None;
                         state.selected_transition = None;
@@ -2723,6 +2757,19 @@ pub fn show_timeline(
                     )
                     .clamp(min_start, max_start)
                 });
+
+                // Painted here: the lane is drawn before the drag position is known.
+                if let (Some(d), Some(new_start)) = (state.moving(), dragged_primary_new_start) {
+                    markers::paint_following(
+                        &painter,
+                        origin,
+                        content_width,
+                        &project.timelines[timeline_id].markers,
+                        &d.markers,
+                        new_start - d.original_start,
+                        px_per_frame,
+                    );
+                }
 
                 // As above for the edge of a trim, which changes the length too.
                 let trimmed_primary_new_value = state.trimming().map(|t| {
@@ -3626,6 +3673,7 @@ pub fn show_timeline(
                                 row_height,
                             );
                             state.selected = expand_to_linked_groups(&visuals, selected);
+                            state.marker_selection = None;
                             state.selection_anchor = anchor;
                             state.selected_gap = None;
                             state.selected_transition = None;
@@ -4499,11 +4547,13 @@ fn begin_drag(
     visual: &ClipVisual,
     duplicate: bool,
 ) {
-    let drag_group = drag_group_for(
-        &state.selected,
-        visuals,
-        (visual.track_index, visual.clip.id),
-    );
+    let key = (visual.track_index, visual.clip.id);
+    let markers = state
+        .selected_markers()
+        .filter(|_| !duplicate && state.selected.contains(&key))
+        .cloned()
+        .unwrap_or_default();
+    let drag_group = drag_group_for(&state.selected, visuals, key);
     state.selected = drag_group.clone();
     state.selection_anchor = Some((visual.track_index, visual.clip.id));
 
@@ -4518,6 +4568,7 @@ fn begin_drag(
         accum_px: 0.0,
         followers,
         duplicate,
+        markers,
     }));
 }
 
@@ -5246,6 +5297,8 @@ fn finish_drag(
         new_audio_tracks,
         moves,
         duplicate: d.duplicate,
+        markers: d.markers.iter().copied().collect(),
+        marker_delta: new_start - d.original_start,
     }
 }
 
@@ -5562,6 +5615,8 @@ fn apply_pending_action(
             new_audio_tracks,
             moves,
             duplicate,
+            markers,
+            marker_delta,
         } => {
             // Creating in increasing depth order is enough: both for
             // video and for audio, the depth-th created ends up
@@ -5594,7 +5649,18 @@ fn apply_pending_action(
                 duplicate_clips(project, history, state, timeline_id, &moves);
                 return;
             }
-            vv_core::edit::move_clips(project, history, timeline_id, moves);
+            // The selection is keyed by track: it no longer matches these clips.
+            if moves.iter().any(|&(_, from, to, _)| from != to) {
+                state.marker_selection = None;
+            }
+            vv_core::edit::move_clips_and_markers(
+                project,
+                history,
+                timeline_id,
+                moves,
+                &markers,
+                marker_delta,
+            );
         }
         PendingAction::Slip { clips, delta } => {
             vv_core::edit::slip_clips(project, history, timeline_id, &clips, delta);

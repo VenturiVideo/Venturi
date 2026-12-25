@@ -58,6 +58,14 @@ impl Marker {
     pub fn end(&self) -> FrameIdx {
         self.start + self.duration
     }
+
+    /// Moved by `delta`, stopping at frame 0.
+    pub fn shifted(&self, delta: FrameIdx) -> Self {
+        Self {
+            start: (self.start + delta).max(0),
+            ..self.clone()
+        }
+    }
 }
 
 /// Frame rate as an exact fraction (e.g. 30000/1001 for 29.97fps).
