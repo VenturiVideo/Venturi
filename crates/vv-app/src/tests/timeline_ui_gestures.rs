@@ -20,6 +20,9 @@ struct Harness {
     modifiers: egui::Modifiers,
     /// The last compound clip `show_timeline` asked to open.
     entered: Option<(TimelineId, ClipId, FrameIdx)>,
+    shapes: Vec<egui::epaint::ClippedShape>,
+    /// Text of a search field above the timeline, when shown.
+    search: Option<String>,
 }
 
 impl Harness {
@@ -43,6 +46,8 @@ impl Harness {
             release_rects: std::collections::HashMap::new(),
             modifiers: egui::Modifiers::NONE,
             entered: None,
+            shapes: Vec::new(),
+            search: None,
         };
         // Two frames: the first one only lays the panes out.
         harness.frame(Vec::new());
@@ -63,6 +68,11 @@ impl Harness {
             .collect();
         let mut entered = None;
         let mut output = self.ctx.run_ui(input, |ui| {
+            if let Some(search) = &mut self.search {
+                egui::Panel::top("search").show(ui, |ui| {
+                    crate::pool_view::search_field(ui, search, "test");
+                });
+            }
             egui::CentralPanel::default().show(ui, |ui| {
                 (_, entered) = show_timeline(
                     ui,
@@ -83,6 +93,7 @@ impl Harness {
             });
         });
         output.textures_delta.clear();
+        self.shapes = output.shapes;
         self.entered = entered.or(self.entered);
     }
 
@@ -704,6 +715,83 @@ fn a_compound_clip_opens_at_the_frame_under_the_playhead() {
     h.click(center);
     h.click(center);
     assert_eq!(h.entered, Some((nested, ClipId(1), 299)));
+}
+
+fn painted_rects(
+    h: &Harness,
+    matches: impl Fn(&egui::epaint::RectShape) -> bool,
+) -> Vec<egui::Rect> {
+    h.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if matches(r) => Some(r.rect),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn highlighted_media_stand_out_until_escape_or_a_click_on_empty_space() {
+    let mut h = media_harness();
+    let ClipSource::Media(media) = h.clip(0, ClipId(1)).source else {
+        unreachable!()
+    };
+    let outlined = |h: &Harness| painted_rects(h, |r| r.stroke.color == crate::theme::ACCENT);
+    let dimmed = |h: &Harness| painted_rects(h, |r| r.fill == egui::Color32::from_black_alpha(150));
+    assert!(outlined(&h).is_empty());
+
+    h.state.highlight = vec![media];
+    h.frame(Vec::new());
+    assert_eq!(outlined(&h), [h.rect(ClipId(1))]);
+    assert_eq!(dimmed(&h), [h.rect(ClipId(2))]);
+
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![key(true), key(false)]);
+    assert!(h.state.highlight.is_empty());
+    h.frame(Vec::new());
+    assert!(outlined(&h).is_empty() && dimmed(&h).is_empty());
+
+    h.state.highlight = vec![media];
+    h.click(h.rect(ClipId(1)).center());
+    assert_eq!(h.state.highlight, [media], "a click on a clip keeps it");
+    let second = h.rect(ClipId(2));
+    h.click(egui::pos2(second.right() + 30.0, second.center().y));
+    assert!(h.state.highlight.is_empty());
+    assert!(outlined(&h).is_empty() && dimmed(&h).is_empty());
+}
+
+#[test]
+fn escape_in_a_text_field_keeps_the_highlight() {
+    let mut h = media_harness();
+    let ClipSource::Media(media) = h.clip(0, ClipId(1)).source else {
+        unreachable!()
+    };
+    h.search = Some("query".into());
+    h.frame(Vec::new());
+    h.frame(Vec::new());
+    h.click(egui::pos2(100.0, 12.0));
+    assert!(h.ctx.egui_wants_keyboard_input());
+    h.state.highlight = vec![media];
+
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![key(true), key(false)]);
+    assert_eq!(h.search.as_deref(), Some(""), "the field took the key");
+    assert_eq!(h.state.highlight, [media]);
+
+    h.frame(vec![key(true), key(false)]);
+    assert!(h.state.highlight.is_empty());
 }
 
 /// Clips at 0..50 and 100..150; the second one is selected together with the

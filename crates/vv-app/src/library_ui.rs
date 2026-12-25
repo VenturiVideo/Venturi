@@ -44,7 +44,7 @@ impl PoolMenus<String, String> for LibraryMenus {
         &self,
         ui: &mut egui::Ui,
         entry: &PoolEntry<String, String>,
-        _selected: usize,
+        _selected: &BTreeSet<String>,
         out: &mut Vec<MenuChoice<String, LibraryAction>>,
     ) {
         if ui.button(t!("library.add_to_project")).clicked() {

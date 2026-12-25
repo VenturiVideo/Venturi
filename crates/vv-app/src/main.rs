@@ -1716,11 +1716,12 @@ impl VenturiApp {
     /// notice on its own). The clipboard survives: copying from one
     /// timeline/compound clip and pasting into another must work
     /// (`paste_clipboard_at_playhead` already conforms for different fps).
+    /// So does the highlight: it follows a media into its compound clips.
     fn switch_to_timeline(&mut self, timeline_id: TimelineId) {
         self.timeline_id = Some(timeline_id);
-        let clipboard = std::mem::take(&mut self.timeline_state.clipboard);
-        self.timeline_state = timeline_ui::TimelineState::default();
-        self.timeline_state.clipboard = clipboard;
+        let previous = std::mem::take(&mut self.timeline_state);
+        self.timeline_state.clipboard = previous.clipboard;
+        self.timeline_state.highlight = previous.highlight;
         self.active_clip = None;
         self.media_pool_state.invalidate_offline();
         if let Some(render_ahead) = &self.render_ahead {

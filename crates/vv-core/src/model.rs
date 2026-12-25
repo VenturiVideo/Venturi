@@ -3454,6 +3454,35 @@ impl Project {
         item.content_hash = generation;
     }
 
+    /// `media` with the compound clips in the pool that contain any of them,
+    /// at any depth: the sources of the clips that show them on a timeline.
+    pub fn sources_using(&self, media: &[MediaId]) -> std::collections::HashSet<MediaId> {
+        let mut found: std::collections::HashSet<MediaId> = media.iter().copied().collect();
+        // Each round adds the compounds one level further out.
+        loop {
+            let outer: Vec<MediaId> = self
+                .media_pool
+                .iter()
+                .filter(|&(id, item)| {
+                    !found.contains(&id)
+                        && item
+                            .compound
+                            .and_then(|timeline| self.timelines.get(timeline))
+                            .is_some_and(|timeline| {
+                                timeline.tracks.iter().flat_map(|t| &t.clips).any(|clip| {
+                                    matches!(clip.source, ClipSource::Media(m) if found.contains(&m))
+                                })
+                            })
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if outer.is_empty() {
+                return found;
+            }
+            found.extend(outer);
+        }
+    }
+
     /// `true` if a clip referencing `media_id` (a compound clip, or the
     /// project timeline itself: see `MediaItem::compound`) cannot
     /// land on `destination` without closing a cycle — that is, if

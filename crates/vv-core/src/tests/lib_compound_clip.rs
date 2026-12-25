@@ -331,6 +331,40 @@ fn would_create_a_cycle_is_false_for_unrelated_timelines() {
     assert!(!project.would_create_a_cycle(media_a, b));
 }
 
+fn place_media_clip(project: &mut Project, timeline: TimelineId, media: MediaId) {
+    let id = insert_clip(project, timeline, 0, 0, 10);
+    project.timelines[timeline].clip_mut(0, id).unwrap().source = ClipSource::Media(media);
+}
+
+#[test]
+fn the_sources_using_a_media_are_it_and_the_compounds_around_it_at_any_depth() {
+    let (mut project, timeline) = project_with_tracks(&[TrackKind::Video]);
+    let inner = project.timelines[timeline].clone();
+    let inner = project.timelines.insert(inner);
+    let outer = project.timelines[timeline].clone();
+    let outer = project.timelines.insert(outer);
+    let unrelated = project.timelines[timeline].clone();
+    let unrelated = project.timelines.insert(unrelated);
+    let media = compound_media_for(&mut project, timeline);
+    project.media_pool[media].compound = None;
+    let inner_media = compound_media_for(&mut project, inner);
+    let outer_media = compound_media_for(&mut project, outer);
+    let unrelated_media = compound_media_for(&mut project, unrelated);
+    place_media_clip(&mut project, inner, media);
+    place_media_clip(&mut project, outer, inner_media);
+
+    let found = project.sources_using(&[media]);
+    assert_eq!(
+        found,
+        [media, inner_media, outer_media].into_iter().collect()
+    );
+    assert!(!found.contains(&unrelated_media));
+    assert_eq!(
+        project.sources_using(&[unrelated_media]),
+        [unrelated_media].into_iter().collect()
+    );
+}
+
 #[test]
 fn plan_keeps_the_nested_track_gains_relative_to_the_host_track() {
     let (mut project, timeline) = project_with_tracks(&[TrackKind::Audio, TrackKind::Audio]);

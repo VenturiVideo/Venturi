@@ -150,6 +150,11 @@ pub struct TimelineState {
     pub silence_preview: Vec<(FrameIdx, FrameIdx)>,
     /// "Show in Media Pool" asked for this media: handled by the app.
     pub reveal_in_pool_requested: Option<vv_core::MediaId>,
+    /// Media shown in the timeline from the pool: their clips, and the
+    /// compound clips containing them, stand out until cleared.
+    pub highlight: Vec<vv_core::MediaId>,
+    /// A widget had the keyboard focus in the last frame.
+    had_focus: bool,
     marker_drag: Option<markers::MarkerDrag>,
     /// Markers moving with the clip selection, which is kept alongside:
     /// they count only as long as it stays the same.
@@ -457,6 +462,8 @@ impl Default for TimelineState {
             silence_dialog_requested: None,
             silence_preview: Vec::new(),
             reveal_in_pool_requested: None,
+            highlight: Vec::new(),
+            had_focus: false,
             marker_drag: None,
             marker_selection: None,
             marker_editor: None,
@@ -1997,6 +2004,19 @@ pub fn show_timeline(
     // as a timeline of its own (see `VenturiApp::enter_compound_timeline`),
     // at the frame of it under the playhead.
     let mut enter_compound = None;
+    // egui drops the focus on Escape before the UI runs: only the focus of
+    // the last frame tells whether a text field took the key.
+    let has_focus = ui.memory(|m| m.focused().is_some());
+    let had_focus = std::mem::replace(&mut state.had_focus, has_focus);
+    if !state.highlight.is_empty()
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        && !had_focus
+        && !has_focus
+    {
+        state.highlight.clear();
+    }
+    let mut highlighted =
+        (!state.highlight.is_empty()).then(|| project.sources_using(&state.highlight));
 
     // Alt+scroll/pinch zooms only with the pointer over the timeline.
     let panel_rect = ui.available_rect_before_wrap();
@@ -2601,6 +2621,8 @@ pub fn show_timeline(
                     && let Some(pos) = marquee_resp.interact_pointer_pos()
                     && !press_over_a_clip(pos)
                 {
+                    state.highlight.clear();
+                    highlighted = None;
                     if row_order.is_empty() || !over_rows(pos) {
                         state.clear_selection();
                     } else {
@@ -3154,6 +3176,10 @@ pub fn show_timeline(
                         && resp.hover_pos().is_some_and(|pos| badge.contains(pos))
                     {
                         resp.clone().on_hover_text(warning);
+                    }
+                    if let Some(sources) = &highlighted {
+                        let hit = matches!(visual.clip.source, ClipSource::Media(m) if sources.contains(&m));
+                        paint_highlight(&painter, clip_rect, hit);
                     }
                     if retime_bar_shown {
                         let group: Vec<ClipKey> = expand_to_linked_groups(
@@ -4081,6 +4107,16 @@ fn paint_clip_box(
         painter.rect_stroke(clip_rect, corner, stroke, egui::StrokeKind::Inside);
     } else {
         paint_clip_separator(painter, clip_rect);
+    }
+}
+
+fn paint_highlight(painter: &egui::Painter, clip_rect: egui::Rect, hit: bool) {
+    let corner = clip_corner_radius(clip_rect);
+    if hit {
+        let stroke = egui::Stroke::new(3.0, crate::theme::ACCENT);
+        painter.rect_stroke(clip_rect, corner, stroke, egui::StrokeKind::Inside);
+    } else {
+        painter.rect_filled(clip_rect, corner, egui::Color32::from_black_alpha(150));
     }
 }
 
