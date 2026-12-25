@@ -820,3 +820,93 @@ fn slip_clips_moves_the_content_of_the_whole_group_and_undoes() {
     history.undo(&mut project);
     assert_eq!(snapshot(&project, tl), before);
 }
+
+#[test]
+fn moved_clips_landing_on_each_other_never_overlap() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let low = put(&mut project, &mut history, tl, 0, 0, 100);
+    let high = put(&mut project, &mut history, tl, 1, 0, 100);
+    let before = snapshot(&project, tl);
+    let position = history.position();
+
+    // The UI clamps the lower clip on the bottom track: both land on it.
+    move_clips(
+        &mut project,
+        &mut history,
+        tl,
+        vec![(high, 1, 0, 0), (low, 0, 0, 0)],
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 100, 0)]);
+    assert!(spans(&project, tl, 1).is_empty());
+    assert_eq!(history.position(), position + 1);
+    assert_eq!(history.labels().last(), Some(CommandLabel::MoveClips));
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+}
+
+#[test]
+fn markers_and_the_overlaps_of_moved_clips_share_one_undo_step() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let low = put(&mut project, &mut history, tl, 0, 0, 100);
+    let high = put(&mut project, &mut history, tl, 1, 0, 100);
+    let id = MarkerId(1);
+    project.timelines[tl].markers.push(crate::Marker {
+        id,
+        start: 5,
+        duration: 0,
+        note: String::new(),
+        color: crate::Marker::default_color(),
+    });
+    let before = snapshot(&project, tl);
+    let position = history.position();
+
+    let moves = vec![(high, 1, 0, 10), (low, 0, 0, 10)];
+    move_clips_and_markers(&mut project, &mut history, tl, moves, &[id], 10);
+
+    assert_eq!(spans(&project, tl, 0), [(10, 110, 0)]);
+    assert_eq!(project.timelines[tl].marker(id).unwrap().start, 15);
+    assert_eq!(history.position(), position + 1);
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+    assert_eq!(project.timelines[tl].marker(id).unwrap().start, 5);
+}
+
+#[test]
+fn a_moved_clip_partly_covered_by_another_is_cut_where_the_later_starts() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let long = put(&mut project, &mut history, tl, 0, 0, 100);
+    let short = put(&mut project, &mut history, tl, 1, 0, 50);
+
+    move_clips(
+        &mut project,
+        &mut history,
+        tl,
+        vec![(long, 0, 0, 0), (short, 1, 0, 30)],
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 30, 0), (30, 80, 0)]);
+}
+
+#[test]
+fn moved_clips_of_unequal_length_with_the_same_start_never_overlap() {
+    for long_first in [false, true] {
+        let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+        let mut history = History::default();
+        let short = put(&mut project, &mut history, tl, 0, 0, 10);
+        let long = put(&mut project, &mut history, tl, 1, 0, 20);
+        let mut moves = vec![(short, 0, 0, 0), (long, 1, 0, 0)];
+        if long_first {
+            moves.reverse();
+        }
+        move_clips(&mut project, &mut history, tl, moves);
+        assert_eq!(
+            spans(&project, tl, 0),
+            [(0, 20, 0)],
+            "long first: {long_first}"
+        );
+    }
+}

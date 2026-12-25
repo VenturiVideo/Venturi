@@ -593,7 +593,8 @@ pub fn insert_generator(
 }
 
 /// Moves clips to `(track, start)`, overwriting what is at the destination:
-/// `moves` is `(clip, from track, to track, new start)`.
+/// `moves` is `(clip, from track, to track, new start)`. Moved clips landing
+/// on each other are cut like after a bulk move (see `crate::cut_overlaps`).
 pub fn move_clips(
     project: &mut Project,
     history: &mut History,
@@ -613,7 +614,7 @@ pub fn move_clips_and_markers(
     marker_delta: FrameIdx,
 ) {
     // The moved clips stay out of the room making, even at their old place.
-    let ranges: Vec<(usize, FrameIdx, FrameIdx)> = moves
+    let mut ranges: Vec<(usize, FrameIdx, FrameIdx)> = moves
         .iter()
         .filter_map(|&(id, from_track, to_track, start)| {
             let len = project.timelines[timeline_id]
@@ -636,10 +637,18 @@ pub fn move_clips_and_markers(
             commands.push(Box::new(SetMarker::moved(timeline_id, moved)));
         }
     }
-    history.do_command(
-        project,
-        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
-    );
+    let command = Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands));
+    // A group dragged against the last track of its kind lands on itself.
+    ranges.sort_unstable();
+    let lands_on_itself = ranges
+        .windows(2)
+        .any(|w| w[0].0 == w[1].0 && w[1].1 < w[0].2);
+    let mark = history.begin_group();
+    history.do_command(project, command);
+    if lands_on_itself {
+        cut_overlaps(project, history, timeline_id);
+    }
+    history.end_group(mark);
 }
 
 /// Where `edge` of `clip` can go: at least one frame must remain, and the

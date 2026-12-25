@@ -3175,19 +3175,20 @@ pub fn cut_overlaps(
             .map(|c| (c.id, c.timeline_start, c.timeline_end()))
             .collect();
         for (i, &(clip_id, start, end)) in clips.iter().enumerate() {
+            // Of those starting together the longest stays, covering the others.
+            let covered = clips
+                .iter()
+                .enumerate()
+                .any(|(j, &(_, s, e))| s == start && (e, j) > (end, i));
+            if covered {
+                commands.push(Box::new(LiftDelete::new(timeline_id, track_index, clip_id)));
+                continue;
+            }
             let Some(&(_, cut_at, _)) = clips[i + 1..]
                 .iter()
                 .filter(|&&(_, other_start, _)| other_start > start && other_start < end)
                 .min_by_key(|&&(_, other_start, _)| other_start)
             else {
-                // No clip starting inside this one: either it does not
-                // overlap anything, or it is the one fully covered.
-                if clips[i + 1..]
-                    .iter()
-                    .any(|&(_, other_start, other_end)| other_start <= start && other_end >= end)
-                {
-                    commands.push(Box::new(LiftDelete::new(timeline_id, track_index, clip_id)));
-                }
                 continue;
             };
             commands.push(Box::new(TrimClip::new(
