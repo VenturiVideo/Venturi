@@ -20,7 +20,6 @@ struct Harness {
     modifiers: egui::Modifiers,
     /// The last compound clip `show_timeline` asked to open.
     entered: Option<(TimelineId, ClipId, FrameIdx)>,
-    /// What the last frame painted.
     shapes: Vec<egui::epaint::ClippedShape>,
 }
 
@@ -710,7 +709,6 @@ fn a_compound_clip_opens_at_the_frame_under_the_playhead() {
     assert_eq!(h.entered, Some((nested, ClipId(1), 299)));
 }
 
-/// The rects painted with `matches` on top of what the last frame drew.
 fn painted_rects(
     h: &Harness,
     matches: impl Fn(&egui::epaint::RectShape) -> bool,

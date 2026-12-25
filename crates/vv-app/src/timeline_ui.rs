@@ -4102,7 +4102,6 @@ fn paint_clip_box(
     }
 }
 
-/// While media are highlighted: an outline on their clips, the others dimmed.
 fn paint_highlight(painter: &egui::Painter, clip_rect: egui::Rect, hit: bool) {
     let corner = clip_corner_radius(clip_rect);
     if hit {
