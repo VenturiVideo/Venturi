@@ -1,5 +1,44 @@
 use super::*;
 
+#[test]
+fn h264_input_prefers_the_highest_profile_supported_for_nv12() {
+    use vk::native::*;
+    let high = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH;
+    let main = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
+    let baseline = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE;
+    assert_eq!(h264_profile(|_| true), Some(high));
+    assert_eq!(h264_profile(|&idc| idc != high), Some(main));
+    assert_eq!(h264_profile(|&idc| idc == baseline), Some(baseline));
+    assert_eq!(h264_profile(|_| false), None);
+}
+
+#[test]
+fn h264_pool_keeps_ffmpeg_defaults_unless_only_alias_is_unsupported() {
+    use vk::{ImageCreateFlags as Flags, ImageUsageFlags as Usage};
+    let usage = Usage::VIDEO_ENCODE_SRC_KHR | Usage::TRANSFER_DST;
+    let flags = Flags::MUTABLE_FORMAT | Flags::EXTENDED_USAGE;
+    let nv12 = vk::VideoFormatPropertiesKHR::default()
+        .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_tiling(vk::ImageTiling::OPTIMAL)
+        .image_usage_flags(usage | Usage::SAMPLED)
+        .image_create_flags(flags);
+    let alias = nv12.image_create_flags(flags | Flags::ALIAS);
+    assert!(needs_alias_free_pool(&[nv12], usage));
+    assert!(!needs_alias_free_pool(&[alias], usage));
+    assert!(!needs_alias_free_pool(&[nv12, alias], usage));
+    assert!(!needs_alias_free_pool(&[], usage));
+    for other in [
+        nv12.image_type(vk::ImageType::TYPE_3D),
+        nv12.image_tiling(vk::ImageTiling::LINEAR),
+        nv12.format(vk::Format::R8_UNORM),
+        nv12.image_usage_flags(Usage::VIDEO_ENCODE_SRC_KHR),
+        nv12.image_create_flags(Flags::MUTABLE_FORMAT),
+    ] {
+        assert!(!needs_alias_free_pool(&[other], usage));
+    }
+}
+
 // Checks the produced file by re-reading it with the decoding functions
 // already existing/tested in this same crate (`probe`/`Decoder`/
 // `decode_audio_track`), instead of introducing a dependency on

@@ -4998,6 +4998,7 @@ dependencies = [
 name = "vv-media"
 version = "0.8.9"
 dependencies = [
+ "ash",
  "ffmpeg-next",
  "thiserror 2.0.20",
  "vv-core",

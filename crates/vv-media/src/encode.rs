@@ -2,6 +2,7 @@
 //! composited I420 frames (BT.709 limited) and already mixed PCM; it only
 //! converts the audio into the AAC encoder's native format.
 
+use ash::vk;
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::sample::{Sample, Type as SampleType};
 use ffmpeg::format::{self, Pixel};
@@ -605,6 +606,19 @@ impl Encoder {
         self.octx.write_trailer()?;
         Ok(())
     }
+
+    /// Releases the pending video packets after a failed export.
+    pub fn discard_video_tail(mut self) -> Result<(), crate::MediaError> {
+        self.video.encoder.send_eof()?;
+        let mut packet = ffmpeg::Packet::empty();
+        loop {
+            match self.video.encoder.receive_packet(&mut packet) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
 }
 
 fn write_audio_chunk(
@@ -769,6 +783,32 @@ fn vulkan_frames(
             .into());
         }
         let frames_ctx = &mut *((*frames).data as *mut ffi::AVHWFramesContext);
+        let vulkan = &mut *frames_ctx.hwctx.cast::<ffi::AVVulkanFramesContext>();
+        let device = &*(*frames_ctx.device_ctx)
+            .hwctx
+            .cast::<ffi::AVVulkanDeviceContext>();
+        if device.nb_enabled_dev_extensions > 0
+            && !device.enabled_dev_extensions.is_null()
+            && std::slice::from_raw_parts(
+                device.enabled_dev_extensions,
+                device.nb_enabled_dev_extensions as usize,
+            )
+            .iter()
+            .any(|name| std::ffi::CStr::from_ptr(*name) == ash::khr::video_maintenance1::NAME)
+        {
+            let usage =
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR;
+            vulkan.usage = usage.as_raw() as _;
+            // FFmpeg adds ALIAS for sampleable images. Some H.264 profiles exclude it.
+            if let Some(formats) = h264_input_formats(device, usage)
+                && needs_alias_free_pool(&formats, usage)
+            {
+                vulkan.img_flags = (vk::ImageCreateFlags::MUTABLE_FORMAT
+                    | vk::ImageCreateFlags::EXTENDED_USAGE
+                    | vk::ImageCreateFlags::VIDEO_PROFILE_INDEPENDENT_KHR)
+                    .as_raw();
+            }
+        }
         frames_ctx.format = ffi::AVPixelFormat::AV_PIX_FMT_VULKAN;
         frames_ctx.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
         frames_ctx.width = width;
@@ -874,6 +914,110 @@ pub(crate) fn fill_plane(
     }
     for (y, row) in src.chunks_exact(row_width.max(1)).enumerate() {
         data[y * stride..y * stride + row.len()].copy_from_slice(row);
+    }
+}
+
+fn needs_alias_free_pool(
+    formats: &[vk::VideoFormatPropertiesKHR<'_>],
+    usage: vk::ImageUsageFlags,
+) -> bool {
+    let required = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+    let mut supported = false;
+    for format in formats {
+        if format.format == vk::Format::G8_B8R8_2PLANE_420_UNORM
+            && format.image_type == vk::ImageType::TYPE_2D
+            && format.image_tiling == vk::ImageTiling::OPTIMAL
+            && format.image_usage_flags.contains(usage)
+            && format.image_create_flags.contains(required)
+        {
+            if format
+                .image_create_flags
+                .contains(vk::ImageCreateFlags::ALIAS)
+            {
+                return false;
+            }
+            supported = true;
+        }
+    }
+    supported
+}
+
+// FFmpeg keeps the last supported profile from Baseline, Main, High for NV12.
+fn h264_profile(
+    supports: impl FnMut(&vk::native::StdVideoH264ProfileIdc) -> bool,
+) -> Option<vk::native::StdVideoH264ProfileIdc> {
+    use vk::native::*;
+    [
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH,
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+    ]
+    .into_iter()
+    .find(supports)
+}
+
+/// # Safety
+/// The FFmpeg Vulkan device and its instance must be live.
+unsafe fn h264_input_formats(
+    device: &ffmpeg::ffi::AVVulkanDeviceContext,
+    usage: vk::ImageUsageFlags,
+) -> Option<Vec<vk::VideoFormatPropertiesKHR<'static>>> {
+    use vk::Handle;
+    let name = c"vkGetPhysicalDeviceVideoFormatPropertiesKHR";
+    // SAFETY: resolve the named Vulkan entry point on the owning instance.
+    let get = unsafe { device.get_proc_addr?(device.inst, name.as_ptr())? };
+    let query = unsafe {
+        std::mem::transmute::<
+            unsafe extern "C" fn(),
+            vk::PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR,
+        >(get)
+    };
+    let physical = vk::PhysicalDevice::from_raw(device.phys_dev as u64);
+    let name = c"vkGetPhysicalDeviceVideoCapabilitiesKHR";
+    // SAFETY: the name and signature refer to the same entry point on this instance.
+    let capabilities = unsafe {
+        std::mem::transmute::<unsafe extern "C" fn(), vk::PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
+            device.get_proc_addr?(device.inst, name.as_ptr())?,
+        )
+    };
+    let profile = vk::VideoProfileInfoKHR::default()
+        .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H264)
+        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
+        .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
+        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
+    let idc = h264_profile(|&idc| {
+        let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(idc);
+        let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
+        let mut codec = vk::VideoEncodeH264CapabilitiesKHR::default();
+        let mut caps = vk::VideoCapabilitiesKHR::default()
+            .push_next(&mut codec)
+            .push_next(&mut encode);
+        // SAFETY: both chains are live for the duration of the query.
+        unsafe {
+            capabilities(physical, &profile.push_next(&mut h264), &mut caps) == vk::Result::SUCCESS
+        }
+    })?;
+    let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(idc);
+    let profiles = [profile.push_next(&mut h264)];
+    let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+    let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
+        .image_usage(usage)
+        .push_next(&mut list);
+    let mut count = 0;
+    // SAFETY: the profile chain and the output storage live through both calls.
+    unsafe {
+        query(physical, &info, &mut count, std::ptr::null_mut())
+            .result()
+            .ok()?;
+        if count == 0 {
+            return None;
+        }
+        let mut formats = vec![vk::VideoFormatPropertiesKHR::default(); count as usize];
+        query(physical, &info, &mut count, formats.as_mut_ptr())
+            .result()
+            .ok()?;
+        formats.truncate(count as usize);
+        Some(formats)
     }
 }
 
