@@ -46,6 +46,8 @@ pub struct ExportDialog {
     /// unless an encoder was picked meanwhile (`ExportSettings::preferred`
     /// without blocking the UI).
     encoder_pending: bool,
+    /// The settings to restore if the encoder's menu closes without a choice.
+    video_before_preview: Option<VideoSettings>,
     /// File dialog opened on a separate thread (on the GNOME/Wayland event
     /// loop thread it marks the app as unresponsive).
     browsing: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
@@ -66,6 +68,7 @@ impl ExportDialog {
             remembered_custom_size: settings.custom_size,
             settings,
             encoder_pending: false,
+            video_before_preview: None,
             whole_timeline: false,
             browsing: None,
         }
@@ -259,7 +262,7 @@ impl ExportDialog {
                 ui.end_row();
 
                 ui.label(t!("export.encoder"));
-                let before = video.codec;
+                let before = video.clone();
                 let items: Vec<_> = VideoCodec::choices()
                     .iter()
                     .map(|codec| match codec.availability() {
@@ -282,9 +285,17 @@ impl ExportDialog {
                     None,
                     Some(&t!("export.unavailable_on_system")),
                 );
-                if video.codec != before {
-                    *video = VideoSettings::for_codec(video.codec);
+                if video.codec != before.codec {
+                    let original = self.video_before_preview.get_or_insert(before);
+                    *video = if video.codec == original.codec {
+                        original.clone()
+                    } else {
+                        VideoSettings::for_codec(video.codec)
+                    };
                     self.encoder_pending = false;
+                }
+                if !preview_combo_open(ui.ctx()) {
+                    self.video_before_preview = None;
                 }
                 // An open menu only previews the encoder under the pointer.
                 if self.settings.default_codec != Some(video.codec) && !preview_combo_open(ui.ctx())

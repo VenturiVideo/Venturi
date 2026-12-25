@@ -328,6 +328,8 @@ fn an_encoder_is_the_default_one_until_another_is_picked_not_just_previewed() {
     let gpu = VideoCodec::choices()[1];
     let mut settings = ExportSettings::new(PathBuf::from("out.mp4"));
     settings.video = VideoSettings::for_codec(gpu);
+    settings.video.quality = 12;
+    let original = settings.video.clone();
     settings.default_codec = Some(gpu);
     let mut dialog = ExportDialog::new(settings, Vec::new());
     let ctx = egui::Context::default();
@@ -349,13 +351,16 @@ fn an_encoder_is_the_default_one_until_another_is_picked_not_just_previewed() {
     };
     video_frame(&ctx, &mut dialog, &info, vec![escape]);
     video_frame(&ctx, &mut dialog, &info, vec![]);
-    assert_eq!(dialog.settings.video.codec, gpu);
+    assert_eq!(dialog.settings.video, original);
     assert_eq!(dialog.settings.default_codec, Some(gpu));
 
     video_click(&ctx, &mut dialog, &info, point);
     video_frame(&ctx, &mut dialog, &info, vec![]);
     video_click(&ctx, &mut dialog, &info, x264);
-    assert_eq!(dialog.settings.video.codec, VideoCodec::X264);
+    assert_eq!(
+        dialog.settings.video,
+        VideoSettings::for_codec(VideoCodec::X264)
+    );
     assert_eq!(dialog.settings.default_codec, None);
 }
 

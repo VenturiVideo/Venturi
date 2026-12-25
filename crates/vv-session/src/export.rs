@@ -716,11 +716,13 @@ pub fn export_timeline(
         {
             eprintln!("export: {e}, using x264");
             let video = settings.x264_fallback();
-            (open_encoder(&video), video.codec)
+            let opened = open_encoder(&video)
+                .map_err(|fallback| ExportError::failed(format!("{e}; then {fallback}")));
+            (opened, video.codec)
         }
-        opened => (opened, settings.video.codec),
+        opened => (opened.map_err(ExportError::failed), settings.video.codec),
     };
-    let mut encoder = encoder.map_err(ExportError::failed)?;
+    let mut encoder = encoder?;
 
     // Decode, GPU composition and encode on three threads: in series each one
     // waited for the others and none saturated the machine.

@@ -1918,17 +1918,17 @@ fn x264_replaces_an_encoder_that_does_not_open_only_if_nobody_picked_it() {
     track.clips.push(clip);
     let mut timeline = timeline_with(vec![track]);
     timeline.resolution = (64, 64);
-    let (project, id) = project_with(timeline);
+    let (mut project, id) = project_with(timeline);
     let mut settings = ExportSettings::new(dir.join("out.mp4"));
     settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::VideoToolbox);
-    let export = |settings: &ExportSettings| {
+    let export = |project: &Project, settings: &ExportSettings| {
         let progress = Mutex::new(ExportProgress::default());
         let cancel = AtomicBool::new(false);
-        let result = export_timeline(&project, id, settings, 0..3, &progress, &cancel);
+        let result = export_timeline(project, id, settings, 0..3, &progress, &cancel);
         (result, progress.into_inner().unwrap().encoder)
     };
 
-    let (result, _) = export(&settings);
+    let (result, _) = export(&project, &settings);
     let error = result.unwrap_err().to_string();
     assert!(
         error.contains("h264_videotoolbox cannot encode 64×64"),
@@ -1936,10 +1936,16 @@ fn x264_replaces_an_encoder_that_does_not_open_only_if_nobody_picked_it() {
     );
 
     settings.default_codec = Some(settings.video.codec);
-    let (result, encoder) = export(&settings);
+    let (result, encoder) = export(&project, &settings);
     result.unwrap();
     assert_eq!(encoder, Some(vv_media::VideoCodec::X264));
     assert!(vv_media::decode::Decoder::open(&settings.output_path).is_ok());
+
+    // No encoder opens without a frame rate.
+    project.timelines[id].fps = vv_core::Rational::new(0, 1);
+    let error = export(&project, &settings).0.unwrap_err().to_string();
+    assert!(error.contains("h264_videotoolbox cannot"), "{error}");
+    assert!(error.contains("libx264 cannot"), "{error}");
 }
 
 #[test]
