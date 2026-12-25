@@ -19,7 +19,9 @@ pub use audio::{
     decode_audio_streams_tracked, decode_audio_track,
 };
 pub use cache::{CachedFrame, GpuFrame, Served, SharedFrameCache, WantedRange};
-pub use decode::{Chroma, ColorMatrix, DecodedFrame, Decoder, FrameYuv420, yuv420_frame_bytes};
+pub use decode::{
+    Chroma, ColorMatrix, DecodedFrame, Decoder, FrameYuv420, Transfer, yuv420_frame_bytes,
+};
 pub use encode::{AudioCodec, AudioSettings, Encoder, EncoderFrames, VideoCodec, VideoSettings};
 pub use hw::{
     ExternalVulkanDevice, HwDevice, HwFrame, HwPriority, SharedVulkanDevice, VulkanImageLock,
@@ -104,6 +106,27 @@ pub mod test_support {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Grey BT.2020 clip in `dir`, tagged with the transfer `trc`.
+    pub fn bt2020_clip(dir: &Path, trc: &str) -> PathBuf {
+        let path = dir.join(format!("{trc}.mp4"));
+        ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:size=64x48:rate=25:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-x264-params",
+                &format!("colorprim=bt2020:transfer={trc}:colormatrix=bt2020nc"),
+            ],
+            &path,
+        );
+        path
     }
 
     pub fn ffmpeg(args: &[&str], output: &std::path::Path) {

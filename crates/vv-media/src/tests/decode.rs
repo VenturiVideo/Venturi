@@ -965,6 +965,7 @@ fn uniform_frame(y: u8, u: u8, v: u8, full_range: bool) -> FrameYuv420 {
         chroma_height: 1,
         matrix: ColorMatrix::Bt709,
         full_range,
+        transfer: Transfer::Sdr,
         alpha: None,
     }
 }
@@ -993,4 +994,38 @@ fn rgb_at_converts_with_the_frame_matrix_and_range() {
 fn rgb_at_clamps_points_past_the_edges() {
     let frame = uniform_frame(173, 42, 26, false);
     assert_eq!(frame.rgb_at(100, 100), frame.rgb_at(3, 1));
+}
+
+#[test]
+fn the_transfer_comes_from_the_stream() {
+    let dir = crate::test_support::TempDir::new("vv-media-transfer-test");
+    for (trc, expected) in [
+        ("arib-std-b67", Transfer::Hlg),
+        ("smpte2084", Transfer::Pq),
+        ("bt709", Transfer::Sdr),
+    ] {
+        let path = crate::test_support::bt2020_clip(&dir, trc);
+        let (_, frame) = Decoder::open(&path).unwrap().next_frame().unwrap().unwrap();
+        assert_eq!(frame.transfer, expected, "{trc}");
+        assert_eq!(frame.matrix, ColorMatrix::Bt2020);
+    }
+}
+
+/// The eyedropper must read the color the viewer shows.
+#[test]
+fn rgb_at_converts_hdr_to_sdr() {
+    let grey = |transfer| {
+        FrameYuv420 {
+            transfer,
+            ..uniform_frame(191, 128, 128, true)
+        }
+        .rgb_at(0, 0)
+    };
+    for (transfer, expected) in [(Transfer::Sdr, 191), (Transfer::Hlg, 226)] {
+        let got = grey(transfer);
+        assert!(
+            got.iter().all(|c| c.abs_diff(expected) <= 1),
+            "{transfer:?}: {got:?}"
+        );
+    }
 }

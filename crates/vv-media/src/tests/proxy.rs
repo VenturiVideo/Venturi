@@ -160,3 +160,81 @@ fn generate_proxy_keeps_the_colors_of_an_nv12_source() {
         "proxy U/V {u}/{v}, source {source_u}/{source_v}"
     );
 }
+
+/// Without the tag the proxy of an HDR clip would show other colors than the
+/// original.
+#[test]
+fn the_proxy_of_an_hdr_source_is_still_hdr() {
+    let dir = crate::test_support::TempDir::new("vv-media-proxy-test");
+    for (trc, expected, content_hash) in [
+        ("arib-std-b67", Transfer::Hlg, 0x4844_5201),
+        ("smpte2084", Transfer::Pq, 0x4844_5202),
+    ] {
+        let path = crate::test_support::bt2020_clip(&dir, trc);
+        let _ = std::fs::remove_file(proxy_path_for(content_hash, ProxyQuality::Medium));
+        let proxy_path = generate_proxy(&path, content_hash, ProxyQuality::Medium, &[], |_| true)
+            .expect("proxy generation failed");
+        let (_, frame) = Decoder::open(&proxy_path)
+            .unwrap()
+            .next_frame()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.transfer, expected);
+        assert_eq!(frame.matrix, ColorMatrix::Bt2020);
+    }
+}
+
+/// The first second of the file is HLG, the next one PQ.
+#[test]
+fn a_source_changing_transfer_gets_no_proxy() {
+    let dir = crate::test_support::TempDir::new("vv-media-proxy-test");
+    let mut joined = Vec::new();
+    for (trc, start) in [("arib-std-b67", "0"), ("smpte2084", "1")] {
+        let clip = crate::test_support::bt2020_clip(&dir, trc);
+        let part = dir.join(format!("{trc}.ts"));
+        crate::test_support::ffmpeg(
+            &[
+                "-i",
+                clip.to_str().unwrap(),
+                "-c",
+                "copy",
+                "-output_ts_offset",
+                start,
+            ],
+            &part,
+        );
+        joined.extend(std::fs::read(part).unwrap());
+    }
+    let path = dir.join("mixed.ts");
+    std::fs::write(&path, joined).unwrap();
+
+    let content_hash = 0x4844_5203;
+    let proxy_path = proxy_path_for(content_hash, ProxyQuality::Medium);
+    let _ = std::fs::remove_file(&proxy_path);
+    let error = generate_proxy(&path, content_hash, ProxyQuality::Medium, &[], |_| true)
+        .expect_err("a proxy with one tag for two transfers");
+    assert!(error.to_string().contains("transfer function changes"));
+    assert!(!proxy_path.exists());
+}
+
+#[test]
+fn only_an_untagged_proxy_of_an_hdr_source_is_outdated() {
+    let dir = crate::test_support::TempDir::new("vv-media-proxy-test");
+    let hdr = crate::test_support::bt2020_clip(&dir, "arib-std-b67");
+    let (_sdr_dir, sdr) = make_test_clip("sdr.mp4", "64x48", 1);
+    let content_hash = 0x4844_5204;
+    let quality = ProxyQuality::Medium;
+    let proxy_path = proxy_path_for(content_hash, quality);
+    let _ = std::fs::remove_file(&proxy_path);
+    assert!(!remove_outdated_proxy(&hdr, content_hash, quality));
+
+    generate_proxy(&sdr, content_hash, quality, &[], |_| true).unwrap();
+    assert!(!remove_outdated_proxy(&sdr, content_hash, quality));
+    // An SDR proxy is what the versions without the tag made of an HDR source.
+    assert!(remove_outdated_proxy(&hdr, content_hash, quality));
+    assert!(!proxy_path.exists());
+
+    generate_proxy(&hdr, content_hash, quality, &[], |_| true).unwrap();
+    assert!(!remove_outdated_proxy(&hdr, content_hash, quality));
+    assert!(proxy_path.exists());
+}

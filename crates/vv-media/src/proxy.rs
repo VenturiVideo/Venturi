@@ -6,7 +6,7 @@
 //! Global cache keyed by `content_hash`, not next to the project: it serves
 //! every project using the same file, even before saving.
 
-use crate::decode::{Chroma, ColorMatrix, Decoder};
+use crate::decode::{Chroma, ColorMatrix, Decoder, Transfer};
 use ffmpeg::Dictionary;
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::{self, Pixel};
@@ -131,6 +131,7 @@ pub fn generate_proxy(
             decoder.fps(),
             first_frame.matrix,
             first_frame.full_range,
+            first_frame.transfer,
         )?;
         enc.write_frame(&first_frame)?;
         let mut frames = 1u64;
@@ -138,6 +139,13 @@ pub fn generate_proxy(
             return Err(crate::MediaError::Cancelled);
         }
         while let Some((_, frame)) = decoder.next_frame()? {
+            // The proxy stream carries a single tag.
+            if frame.transfer != first_frame.transfer {
+                return Err(crate::MediaError::NoStream(format!(
+                    "the transfer function changes within {}",
+                    source_path.display()
+                )));
+            }
             enc.write_frame(&frame)?;
             frames += 1;
             if !on_frame(frames) {
@@ -153,6 +161,24 @@ pub fn generate_proxy(
 
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(final_path)
+}
+
+/// Deletes the proxy of an HDR source made before proxies carried the HDR tag:
+/// the preview would show other colors than the export. `true` if deleted.
+/// Opens the files: not for the UI thread.
+pub fn remove_outdated_proxy(source_path: &Path, content_hash: u64, quality: ProxyQuality) -> bool {
+    let proxy_path = proxy_path_for(content_hash, quality);
+    proxy_path.is_file()
+        && first_transfer(&proxy_path) == Some(Transfer::Sdr)
+        && first_transfer(source_path).is_some_and(|t| t != Transfer::Sdr)
+        && std::fs::remove_file(&proxy_path).is_ok()
+}
+
+/// From the first frame, like the tag `generate_proxy` writes: a new proxy is
+/// never outdated.
+fn first_transfer(path: &Path) -> Option<Transfer> {
+    let (_, frame) = Decoder::open(path).ok()?.next_frame().ok()??;
+    Some(frame.transfer)
 }
 
 /// Dimensions scaled preserving the aspect ratio, width at most `max_w`,
@@ -187,6 +213,15 @@ fn to_ffmpeg_range(full_range: bool) -> color::Range {
     }
 }
 
+fn hdr_characteristic(transfer: Transfer) -> Option<ffmpeg::ffi::AVColorTransferCharacteristic> {
+    use ffmpeg::ffi::AVColorTransferCharacteristic::*;
+    match transfer {
+        Transfer::Sdr => None,
+        Transfer::Hlg => Some(AVCOL_TRC_ARIB_STD_B67),
+        Transfer::Pq => Some(AVCOL_TRC_SMPTE2084),
+    }
+}
+
 /// Proxy encoder: video only (preview audio comes from the originals),
 /// tuned for speed and not quality. Opposite goals to the export `Encoder`,
 /// hence not shared.
@@ -213,6 +248,7 @@ impl ProxyEncoder {
         fps: vv_core::Rational,
         matrix: ColorMatrix,
         full_range: bool,
+        transfer: Transfer,
     ) -> Result<Self, crate::MediaError> {
         let mut octx = format::output(path)?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -233,6 +269,14 @@ impl ProxyEncoder {
         ctx.set_frame_rate(Some(ffmpeg::Rational::new(fps.num, fps.den)));
         ctx.set_colorspace(to_ffmpeg_space(matrix));
         ctx.set_color_range(to_ffmpeg_range(full_range));
+        if let Some(trc) = hdr_characteristic(transfer) {
+            // ffmpeg-next has no setter for primaries/trc.
+            unsafe {
+                let raw = ctx.as_mut_ptr();
+                (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
+                (*raw).color_trc = trc;
+            }
+        }
         if global_header {
             ctx.set_flags(codec::Flags::GLOBAL_HEADER);
         }

@@ -128,6 +128,7 @@ pub fn as_render_yuv_frame(frame: &FrameYuv420) -> vv_render::YuvFrame<'_> {
         chroma_height: frame.chroma_height,
         matrix: frame.matrix,
         full_range: frame.full_range,
+        transfer: frame.transfer,
         alpha: frame.alpha.as_deref().unwrap_or(&[255]),
     }
 }

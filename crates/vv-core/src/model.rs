@@ -197,6 +197,68 @@ pub enum ColorMatrix {
     Bt2020,
 }
 
+/// How a decoded frame encodes light: the HDR ones are converted to SDR
+/// for display.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transfer {
+    #[default]
+    Sdr,
+    Hlg,
+    Pq,
+}
+
+impl Transfer {
+    /// BT.2020 `rgb` (0-1, still encoded) as SDR BT.709. Must stay aligned
+    /// with `hdr_to_sdr` in `transform.wgsl`.
+    pub fn to_sdr(self, rgb: [f32; 3]) -> [f32; 3] {
+        // Nits of diffuse white (BT.2408) and of the brightest highlight.
+        const WHITE: f32 = 203.0;
+        const PEAK: f32 = 1000.0;
+        // Fraction of the SDR range above which highlights are compressed.
+        const KNEE: f32 = 0.5;
+
+        let nits = match self {
+            Transfer::Sdr => return rgb,
+            Transfer::Hlg => {
+                let [r, g, b] = rgb.map(|e| {
+                    if e <= 0.5 {
+                        e * e / 3.0
+                    } else {
+                        (((e - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
+                    }
+                });
+                let luma = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+                let gain = PEAK * luma.max(1e-6).powf(0.2);
+                [r, g, b].map(|c| c * gain)
+            }
+            Transfer::Pq => rgb.map(|e| {
+                let p = e.max(0.0).powf(1.0 / 78.84375);
+                let ratio = (p - 0.8359375).max(0.0) / (18.851_563 - 18.6875 * p);
+                10000.0 * ratio.powf(1.0 / 0.159_301_76)
+            }),
+        };
+        let [r, g, b] = nits.map(|c| c / WHITE);
+        let linear = [
+            1.660491 * r - 0.587641 * g - 0.07285 * b,
+            -0.12455 * r + 1.1329 * g - 0.008349 * b,
+            -0.018151 * r - 0.100579 * g + 1.11873 * b,
+        ]
+        .map(|c| c.max(0.0));
+
+        // One gain for the three channels, from the brightest, keeps the hue.
+        let brightest = linear.into_iter().fold(0.0, f32::max);
+        let gain = if brightest > KNEE {
+            let over = (brightest - KNEE) / (1.0 - KNEE);
+            let top = (PEAK / WHITE - KNEE) / (1.0 - KNEE);
+            let compressed = over * (1.0 + over / (top * top)) / (1.0 + over);
+            (KNEE + (1.0 - KNEE) * compressed).min(1.0) / brightest
+        } else {
+            1.0
+        };
+        linear.map(|c| (c * gain).clamp(0.0, 1.0).powf(1.0 / 2.4))
+    }
+}
+
 /// Frame index, always relative to the context it is used in: source
 /// frame of a media (native fps) or Timeline frame (fps of the
 /// Timeline containing it). The two spaces must never be confused.
@@ -3540,3 +3602,7 @@ mod audio_effect_tests;
 #[cfg(test)]
 #[path = "tests/model_rgba.rs"]
 mod rgba_tests;
+
+#[cfg(test)]
+#[path = "tests/model_transfer.rs"]
+mod transfer_tests;

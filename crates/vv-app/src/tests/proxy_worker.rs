@@ -55,3 +55,38 @@ fn pause_holds_the_queue_and_resume_completes_it() {
     assert_eq!((progress.finished, progress.total), (1, 1));
     assert_eq!(progress.fraction, 1.0);
 }
+
+/// The outdated proxy goes away while the queue is still paused: the preview
+/// is back on the original without waiting for the new one.
+#[test]
+fn an_outdated_hdr_proxy_is_removed_and_made_again() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-proxy-worker-test");
+    let hdr = vv_media::test_support::bt2020_clip(&dir, "arib-std-b67");
+    let sdr = vv_media::test_support::bt2020_clip(&dir, "bt709");
+    let content_hash = 0x5EED_0002;
+    let quality = ProxyQuality::Low;
+    let proxy_path = vv_media::proxy::proxy_path_for(content_hash, quality);
+    let _ = std::fs::remove_file(&proxy_path);
+    vv_media::proxy::generate_proxy(&sdr, content_hash, quality, &[], |_| true).unwrap();
+
+    let worker = ProxyWorker::spawn(quality);
+    worker.set_paused(true);
+    worker.enqueue(hdr.clone(), content_hash, 25);
+    wait_until(
+        || worker.state(content_hash) == Some(ProxyState::Queued),
+        "outdated proxy never queued again",
+    );
+    assert!(!proxy_path.exists());
+
+    worker.set_paused(false);
+    wait_until(
+        || worker.state(content_hash) == Some(ProxyState::Ready),
+        "proxy never made again",
+    );
+    assert!(proxy_path.exists());
+    assert!(!vv_media::proxy::remove_outdated_proxy(
+        &hdr,
+        content_hash,
+        quality
+    ));
+}
