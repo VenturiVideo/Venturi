@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn h264_pool_keeps_ffmpeg_defaults_unless_only_alias_is_unsupported() {
+    use vk::{ImageCreateFlags as Flags, ImageUsageFlags as Usage};
+    let usage = Usage::VIDEO_ENCODE_SRC_KHR | Usage::TRANSFER_DST;
+    let flags = Flags::MUTABLE_FORMAT | Flags::EXTENDED_USAGE;
+    let nv12 = vk::VideoFormatPropertiesKHR::default()
+        .format(vk::Format::G8_B8R8_2PLANE_420_UNORM)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_tiling(vk::ImageTiling::OPTIMAL)
+        .image_usage_flags(usage | Usage::SAMPLED)
+        .image_create_flags(flags);
+    let alias = nv12.image_create_flags(flags | Flags::ALIAS);
+    assert!(needs_alias_free_pool(&[nv12], usage));
+    assert!(!needs_alias_free_pool(&[alias], usage));
+    assert!(!needs_alias_free_pool(&[nv12, alias], usage));
+    assert!(!needs_alias_free_pool(&[], usage));
+    for other in [
+        nv12.image_type(vk::ImageType::TYPE_3D),
+        nv12.image_tiling(vk::ImageTiling::LINEAR),
+        nv12.format(vk::Format::R8_UNORM),
+        nv12.image_usage_flags(Usage::VIDEO_ENCODE_SRC_KHR),
+        nv12.image_create_flags(Flags::MUTABLE_FORMAT),
+    ] {
+        assert!(!needs_alias_free_pool(&[other], usage));
+    }
+}
+
 // Checks the produced file by re-reading it with the decoding functions
 // already existing/tested in this same crate (`probe`/`Decoder`/
 // `decode_audio_track`), instead of introducing a dependency on
