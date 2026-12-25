@@ -467,6 +467,11 @@ pub fn import_now(
     importer: &FrameImporter,
     frame: &Arc<vv_media::HwFrame>,
 ) -> Result<vv_render::GpuYuvFrame, ExportError> {
+    if frame.ten_bit {
+        return Err(ExportError::failed(
+            "10-bit frames cannot be scaled on the GPU",
+        ));
+    }
     let mut lock = frame
         .lock_vulkan()
         .ok_or_else(|| ExportError::failed("decoded frame is not a single Vulkan image"))?;

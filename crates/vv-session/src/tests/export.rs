@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame_provider::OwnedContent;
 use vv_core::ClipSource;
 use vv_core::{Clip, Keyframed, Rgba, Track, TrackKind};
 use vv_media::test_support::TempDir;
@@ -29,7 +30,7 @@ fn custom_export_stretches_high_precision_color_without_an_extra_quantization() 
     settings.aspect = AspectMode::Stretch;
     for value in [0.1234, 0.2003, 0.5011] {
         let layers = vec![OwnedLayer {
-            content: crate::frame_provider::OwnedContent::Solid(Rgba::gray(value)),
+            content: OwnedContent::Solid(Rgba::gray(value)),
             transform: Default::default(),
             opacity: 1.0,
             filters: Vec::new(),
@@ -113,7 +114,7 @@ fn custom_export_checks_output_and_required_intermediates_against_device_limits(
 
 fn custom_export_layers() -> Vec<OwnedLayer> {
     let solid = |color, transform| OwnedLayer {
-        content: crate::frame_provider::OwnedContent::Solid(color),
+        content: OwnedContent::Solid(color),
         transform,
         opacity: 1.0,
         filters: Vec::new(),
@@ -1689,10 +1690,17 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     assert_zero_copy_matches_the_download(&bench_clips()[..1], false);
 }
 
-/// The 10-bit sibling of the test above. Skipped as it is, and without
-/// 16-bit textures.
+/// Skipped as the test above, and without 16-bit textures or libx265.
 #[test]
 fn zero_copy_decode_of_ten_bits_composes_the_same_pixels_as_the_download() {
+    let encoders = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .expect("ffmpeg CLI not found");
+    if !String::from_utf8_lossy(&encoders.stdout).contains("libx265") {
+        eprintln!("no libx265 in the ffmpeg CLI: skipped");
+        return;
+    }
     let dir = TempDir::new("vv-zero-copy-ten-bit");
     let path = dir.join("ten-bit.mkv");
     vv_media::test_support::ffmpeg(
@@ -1729,6 +1737,7 @@ fn assert_zero_copy_matches_the_download(clips: &[std::path::PathBuf], ten_bit: 
     }
     let output = vv_render::OutputFrame::exact(1920, 1080);
     let render = |provider: &mut StreamingFrameProvider| -> Vec<Vec<u8>> {
+        let on_gpu = provider.importer.is_some();
         (0..12)
             .map(|frame| {
                 let layers = decode_video_frame(
@@ -1740,6 +1749,16 @@ fn assert_zero_copy_matches_the_download(clips: &[std::path::PathBuf], ten_bit: 
                     (1920, 1080),
                 )
                 .unwrap();
+                // A fallback to software would give the same pixels.
+                let kept = layers.iter().any(|layer| match &layer.content {
+                    OwnedContent::Video { frame, .. } => !on_gpu && frame.ten_bit == ten_bit,
+                    OwnedContent::GpuVideo { frame, .. } => {
+                        let deep = frame.y().format() == vv_render::wgpu::TextureFormat::R16Unorm;
+                        on_gpu && deep == ten_bit
+                    }
+                    _ => false,
+                });
+                assert!(kept, "frame {frame}: not decoded as asked");
                 compose_video_frame(&compositor, &layers, output)
             })
             .collect()

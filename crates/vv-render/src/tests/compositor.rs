@@ -3502,7 +3502,6 @@ fn bench_adjustment_variants() {
     }
 }
 
-/// Uniform P010 frame of these 10-bit codes, rendered to one RGBA pixel.
 fn render_ten_bit(compositor: &Compositor, [y, u, v]: [u16; 3], full_range: bool) -> [u8; 4] {
     let words =
         |codes: &[u16]| -> Vec<u8> { codes.iter().flat_map(|c| (c << 6).to_le_bytes()).collect() };

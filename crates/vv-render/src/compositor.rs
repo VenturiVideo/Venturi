@@ -60,7 +60,6 @@ const UV_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 const TEN_BIT_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Unorm;
 const TEN_BIT_UV_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Unorm;
 
-/// The formats of the Y and interleaved U/V planes of a frame.
 pub(crate) fn plane_formats(ten_bit: bool) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
     if ten_bit {
         (TEN_BIT_PLANE_FORMAT, TEN_BIT_UV_PLANE_FORMAT)

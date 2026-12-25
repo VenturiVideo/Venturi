@@ -67,8 +67,6 @@ pub struct FrameYuv420 {
 }
 
 impl FrameYuv420 {
-    /// The 8-bit value of the sample at `byte` of `plane`: the byte itself,
-    /// or the high byte of a P010 word when `ten_bit`.
     fn sample(&self, plane: &[u8], byte: usize) -> u8 {
         if self.ten_bit {
             plane[2 * byte + 1]
@@ -878,7 +876,6 @@ fn format_flags(format: Pixel) -> u64 {
     }
 }
 
-/// The component depth of `format`, 0 when ffmpeg-next has no descriptor.
 fn format_depth(format: Pixel) -> i32 {
     match format.descriptor() {
         Some(descriptor) => unsafe { (*descriptor.as_ptr()).comp[0].depth },
@@ -942,8 +939,6 @@ pub(crate) fn fitted_size((width, height): (u32, u32), max: Option<(u32, u32)>) 
     (even(width), even(height))
 }
 
-/// The scaler converting `frame` to `target` and `size`, rebuilt when either
-/// side changes.
 fn scaler_for<'a>(
     scaler: &'a mut Option<Scaler>,
     frame: &ffmpeg::frame::Video,
