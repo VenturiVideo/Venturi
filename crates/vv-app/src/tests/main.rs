@@ -5936,3 +5936,138 @@ fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
     let tl = &app.session.project.timelines[timeline_id];
     assert_eq!(tl.tracks[3].kind, TrackKind::Video);
 }
+
+#[test]
+fn the_playback_bar_shows_the_usage_of_the_previewed_media_only_when_enabled() {
+    let fps = vv_core::Rational::new(25, 1);
+    let (mut app, media_id) = app_with_media_at(fps, fps, 100);
+    let timeline_id = app.timeline_id.unwrap();
+    let clip_id = app.session.project.alloc_clip_id();
+    app.session.project.timelines[timeline_id].tracks[0]
+        .clips
+        .push(vv_core::Clip::from_source_range(
+            clip_id,
+            vv_core::ClipSource::Media(media_id),
+            20,
+            40,
+            0,
+            vv_core::Rational::one(),
+        ));
+
+    app.browsing = Some(Browsed::Media(media_id));
+    app.settings.show_media_usage = false;
+    assert!(app.browse_used_ranges().is_empty());
+
+    app.settings.show_media_usage = true;
+    assert_eq!(app.browse_used_ranges(), vec![(20, 40)]);
+
+    app.stop_browsing();
+    assert!(app.browse_used_ranges().is_empty());
+}
+
+#[test]
+fn relinking_the_previewed_media_refreshes_the_preview() {
+    let (dir, mut app, media_id) = browse_fixture("relinked.mp4");
+    let old_path = app.session.project.media_pool[media_id].path.clone();
+    let shorter = dir.join("shorter.mp4");
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
+        &shorter,
+    );
+    let old_total = app.browse_total_frames();
+    app.seek_browse(10);
+    app.browse_marks.set_in(5, old_total);
+    let marks = app.browse_marks;
+
+    app.apply_relinks(vec![(media_id, shorter.clone(), None)]);
+    app.wait_for_relink();
+
+    let previewed_path = |app: &VenturiApp| app.preview_file.as_ref().unwrap().0.clone();
+    assert_eq!(app.browse_total_frames(), 25);
+    assert_eq!(previewed_path(&app), shorter);
+    assert_eq!(app.browse_audio_streams, 0);
+    assert!(app.browsing_render_ahead.is_some());
+    assert_eq!((app.browse_playhead, app.browse_marks), (10, marks));
+
+    app.undo();
+    assert_eq!(app.browse_total_frames(), old_total);
+    assert_eq!(previewed_path(&app), old_path);
+
+    app.redo();
+    assert_eq!(app.browse_total_frames(), 25);
+}
+
+#[test]
+fn a_relinked_preview_cannot_be_marked_until_its_new_frame_arrives() {
+    let (dir, mut app, media_id) = browse_fixture("before.mp4");
+    let replacement = dir.join("after.mp4");
+    std::fs::copy(&app.session.project.media_pool[media_id].path, &replacement).unwrap();
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+    app.seek_browse(10);
+
+    app.apply_relinks(vec![(media_id, replacement, None)]);
+    app.wait_for_relink();
+    assert!(
+        app.last_viewer_frame_kind.is_none(),
+        "the old picture is gone"
+    );
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.browsing_video_frame().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no frame decoded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
+fn a_preview_that_does_not_decode_shows_its_error_instead_of_the_old_frame() {
+    let (dir, mut app, media_id) = browse_fixture("decodes.mp4");
+    let broken = dir.join("broken.mp4");
+    std::fs::write(&broken, b"not a video").unwrap();
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+
+    app.apply_relinks(vec![(
+        media_id,
+        broken,
+        Some(app.session.project.media_pool[media_id].meta.clone()),
+    )]);
+    app.wait_for_relink();
+    assert!(app.preview_error.is_some());
+    assert!(app.last_viewer_frame_kind.is_none());
+
+    app.undo();
+    assert!(app.preview_error.is_none());
+    assert!(app.browsing_render_ahead.is_some());
+}
+
+#[test]
+fn importing_while_browsing_moves_the_preview_to_the_new_media() {
+    let (dir, mut app, first) = browse_fixture("first.mp4");
+    let second_path = dir.join("second.mp4");
+    std::fs::copy(&app.session.project.media_pool[first].path, &second_path).unwrap();
+
+    app.import_media(second_path.clone());
+    let second = app.session.media_with_path(&second_path).unwrap();
+    assert_eq!(app.browsing, Some(Browsed::Media(second)));
+    app.seek_browse(10);
+    app.refresh_stale_preview();
+    assert_eq!(app.preview_file.as_ref().unwrap().0, second_path);
+    assert_eq!(app.browse_playhead, 10);
+
+    app.stop_browsing();
+    app.preview_media(first);
+    assert_eq!(app.browsing, None, "the timeline keeps the viewer");
+}

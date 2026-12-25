@@ -79,7 +79,12 @@ fn names(items: &[(&str, f64)]) -> Vec<(String, f64)> {
 
 fn sorted(items: &[(&str, f64)], sort: Sort) -> Vec<String> {
     let mut rows = names(items);
-    sort_items(&mut rows, sort, |r| r.0.as_str(), |r| r.1);
+    // The audio uses follow the duration, the video uses go the other way.
+    let uses = |r: &(String, f64)| vv_core::MediaUses {
+        audio: r.1 as usize,
+        video: 100 - r.1 as usize,
+    };
+    sort_items(&mut rows, sort, |r| r.0.as_str(), |r| r.1, uses);
     rows.into_iter().map(|r| r.0).collect()
 }
 
@@ -110,7 +115,7 @@ fn sorts_by_name_and_duration_in_both_directions() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: true
             }
         ),
@@ -120,7 +125,7 @@ fn sorts_by_name_and_duration_in_both_directions() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: false
             }
         ),
@@ -135,12 +140,43 @@ fn equal_durations_keep_the_name_order() {
         sorted(
             &items,
             Sort {
-                key: SortKey::Duration,
+                key: SortKey::Column(PoolColumn::Duration),
                 ascending: true
             }
         ),
         ["a.mp4", "b.mp4"]
     );
+}
+
+#[test]
+fn sorting_by_audio_or_video_uses_keeps_equal_ones_by_name() {
+    let items = [("c.mp4", 2.0), ("b.mp4", 0.0), ("a.mp4", 0.0)];
+    let by = |column| Sort {
+        key: SortKey::Column(column),
+        ascending: true,
+    };
+    assert_eq!(
+        sorted(&items, by(PoolColumn::AudioUses)),
+        ["a.mp4", "b.mp4", "c.mp4"]
+    );
+    assert_eq!(
+        sorted(&items, by(PoolColumn::VideoUses)),
+        ["c.mp4", "a.mp4", "b.mp4"]
+    );
+}
+
+#[test]
+fn a_sorted_column_no_longer_shown_goes_back_to_the_name() {
+    let mut state = MediaPoolState::default();
+    let mut columns = PoolColumns::default();
+    columns.get_mut(PoolColumn::AudioUses).shown = true;
+    state.toggle_sort(SortKey::Column(PoolColumn::AudioUses));
+    state.sort_by_shown_only(|c| columns.shown(c));
+    assert_eq!(state.sort.key, SortKey::Column(PoolColumn::AudioUses));
+
+    columns.get_mut(PoolColumn::AudioUses).shown = false;
+    state.sort_by_shown_only(|c| columns.shown(c));
+    assert_eq!(state.sort, Sort::default());
 }
 
 #[test]
@@ -161,19 +197,19 @@ fn clicking_the_same_column_inverts_the_order() {
             ascending: false
         }
     );
-    state.toggle_sort(SortKey::Duration);
+    state.toggle_sort(SortKey::Column(PoolColumn::Duration));
     assert_eq!(
         state.sort,
         Sort {
-            key: SortKey::Duration,
+            key: SortKey::Column(PoolColumn::Duration),
             ascending: true
         }
     );
-    state.toggle_sort(SortKey::Duration);
+    state.toggle_sort(SortKey::Column(PoolColumn::Duration));
     assert_eq!(
         state.sort,
         Sort {
-            key: SortKey::Duration,
+            key: SortKey::Column(PoolColumn::Duration),
             ascending: false
         }
     );
@@ -370,4 +406,39 @@ fn grid_rows_show_one_level_folders_first() {
         ["[sub]", "in a"]
     );
     assert_eq!(folder_path(&folders, &"sub"), ["a", "sub"]);
+}
+
+fn meta(duration_frames: vv_core::FrameIdx, has_audio: bool) -> vv_core::MediaMeta {
+    vv_core::MediaMeta {
+        duration_frames,
+        fps: vv_core::Rational::new(25, 1),
+        width: 0,
+        height: 0,
+        has_video: true,
+        has_audio,
+        sample_rate: 0,
+        channels: 0,
+        audio_streams: 0,
+        file: Default::default(),
+    }
+}
+
+#[test]
+fn displayed_usage_clamps_to_the_media_length() {
+    let video = meta(100, true);
+    assert_eq!(
+        displayed_usage(&video, &[(10, 20), (90, 120), (150, 160)]),
+        vec![(10, 20), (90, 100)]
+    );
+    assert!(displayed_usage(&video, &[]).is_empty());
+}
+
+#[test]
+fn an_image_is_used_whole_or_not_at_all() {
+    let image = meta(vv_core::IMAGE_DURATION_FRAMES, false);
+    assert_eq!(
+        displayed_usage(&image, &[(3, 4)]),
+        vec![(0, vv_core::IMAGE_DURATION_FRAMES)]
+    );
+    assert!(displayed_usage(&image, &[]).is_empty());
 }

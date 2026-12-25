@@ -640,6 +640,16 @@ impl VenturiApp {
                         );
                         ui.checkbox(&mut self.audiometer_enabled, t!("menu.audiometer"))
                             .on_hover_text(t!("menu.audiometer_hint"));
+                        if ui
+                            .checkbox(
+                                &mut self.settings.show_media_usage,
+                                t!("menu.show_media_usage"),
+                            )
+                            .on_hover_text(t!("menu.show_media_usage_hint"))
+                            .changed()
+                        {
+                            self.persist_settings();
+                        }
                         ui.separator();
                         if ui
                             .button(keymap.menu_label(

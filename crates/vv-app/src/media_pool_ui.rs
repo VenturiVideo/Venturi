@@ -1,7 +1,7 @@
 //! Media pool and effects panels.
 
 use super::*;
-use media_pool::RenameTarget;
+use media_pool::{PoolColumn, PoolLayout, RenameTarget};
 use pool_view::{
     HEADER_HEIGHT, MenuChoice, PoolEntry, PoolEvent, PoolFolder, PoolMenus, PoolView, Thumb,
 };
@@ -566,6 +566,15 @@ impl VenturiApp {
                 }
             }
         }
+        let usage = self
+            .settings
+            .show_media_usage
+            .then(|| vv_core::used_source_ranges_by_media(&self.session.project));
+        let panels = &self.settings.panels;
+        let uses_shown = panels.media_pool_layout == PoolLayout::List
+            && (panels.media_pool_columns.shown(PoolColumn::AudioUses)
+                || panels.media_pool_columns.shown(PoolColumn::VideoUses));
+        let uses = uses_shown.then(|| vv_core::media_uses(&self.session.project));
         let entries = self
             .session
             .project
@@ -592,6 +601,13 @@ impl VenturiApp {
                         .proxy_worker
                         .as_ref()
                         .and_then(|w| w.state(item.content_hash)),
+                    usage: usage.as_ref().map(|by_media| {
+                        let used = by_media.get(&id).map_or(&[][..], Vec::as_slice);
+                        media_pool::displayed_usage(&item.meta, used)
+                    }),
+                    uses: uses
+                        .as_ref()
+                        .map(|by_media| by_media.get(&id).copied().unwrap_or_default()),
                     renamable: item.compound.is_some(),
                 }
             })
@@ -618,6 +634,12 @@ impl VenturiApp {
                 },
                 kinetic_scroll: self.settings.kinetic_scroll_media_pool,
                 layout: &mut self.settings.panels.media_pool_layout,
+                available_columns: &[
+                    PoolColumn::AudioUses,
+                    PoolColumn::VideoUses,
+                    PoolColumn::Duration,
+                ],
+                columns: &mut self.settings.panels.media_pool_columns,
                 item_hint: t!("pool.item_hint"),
                 empty_hint: None,
             },

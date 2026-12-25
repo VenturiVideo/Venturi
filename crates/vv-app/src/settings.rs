@@ -600,6 +600,8 @@ pub struct PanelLayout {
     pub timeline_height: f32,
     pub media_pool_layout: crate::media_pool::PoolLayout,
     pub library_layout: crate::media_pool::PoolLayout,
+    pub media_pool_columns: crate::media_pool::PoolColumns,
+    pub library_columns: crate::media_pool::PoolColumns,
 }
 
 impl Default for PanelLayout {
@@ -623,6 +625,8 @@ impl Default for PanelLayout {
             timeline_height: 240.0,
             media_pool_layout: Default::default(),
             library_layout: Default::default(),
+            media_pool_columns: Default::default(),
+            library_columns: Default::default(),
         }
     }
 }
@@ -684,6 +688,8 @@ pub struct Settings {
     pub recording_dir: Option<PathBuf>,
     /// Serve MCP on a local socket for `vv-app mcp --attach`.
     pub mcp_enabled: bool,
+    /// Usage bars on the pool items and on the preview's playback bar.
+    pub show_media_usage: bool,
     /// Caches moved out of their default folder, by `vv_media::disk_cache` name.
     pub cache_dirs: BTreeMap<String, PathBuf>,
 }
@@ -766,6 +772,7 @@ impl Default for Settings {
             recording_format: None,
             recording_dir: None,
             mcp_enabled: false,
+            show_media_usage: false,
             cache_dirs: BTreeMap::new(),
         }
     }
@@ -870,6 +877,8 @@ struct SettingsFile {
     recording_dir: Option<PathBuf>,
     #[serde(default)]
     mcp_enabled: Option<bool>,
+    #[serde(default)]
+    show_media_usage: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cache_dirs: BTreeMap<String, PathBuf>,
 }
@@ -908,6 +917,10 @@ struct PanelLayoutFile {
     media_pool_layout: Option<crate::media_pool::PoolLayout>,
     #[serde(default)]
     library_layout: Option<crate::media_pool::PoolLayout>,
+    #[serde(default)]
+    media_pool_columns: Option<crate::media_pool::PoolColumns>,
+    #[serde(default)]
+    library_columns: Option<crate::media_pool::PoolColumns>,
 }
 
 /// A bundle that crashed a scan, with its modification time (seconds since the
@@ -1074,6 +1087,7 @@ impl Settings {
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
         settings.vst3_blocklist = readable_entries(file.vst3_blocklist);
         settings.mcp_enabled = file.mcp_enabled.unwrap_or(false);
+        settings.show_media_usage = file.show_media_usage.unwrap_or(false);
         settings.cache_dirs = file.cache_dirs;
         let defaults = PanelLayout::default();
         settings.panels = PanelLayout {
@@ -1119,6 +1133,8 @@ impl Settings {
                 .unwrap_or(defaults.timeline_height),
             media_pool_layout: file.panels.media_pool_layout.unwrap_or_default(),
             library_layout: file.panels.library_layout.unwrap_or_default(),
+            media_pool_columns: file.panels.media_pool_columns.unwrap_or_default(),
+            library_columns: file.panels.library_columns.unwrap_or_default(),
         };
         let saved_bindings: BTreeMap<_, _> = file
             .shortcuts
@@ -1195,6 +1211,8 @@ impl Settings {
                 timeline_height: Some(self.panels.timeline_height),
                 media_pool_layout: Some(self.panels.media_pool_layout),
                 library_layout: Some(self.panels.library_layout),
+                media_pool_columns: Some(self.panels.media_pool_columns),
+                library_columns: Some(self.panels.library_columns),
             },
             compressor_presets: entry_values(&self.compressor_presets),
             eq_presets: entry_values(&self.eq_presets),
@@ -1207,6 +1225,7 @@ impl Settings {
             recording_format: self.recording_format.map(|f| f.id().to_owned()),
             recording_dir: self.recording_dir.clone(),
             mcp_enabled: Some(self.mcp_enabled),
+            show_media_usage: Some(self.show_media_usage),
             cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;

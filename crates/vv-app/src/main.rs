@@ -299,7 +299,12 @@ struct VenturiApp {
     import_warnings: Vec<String>,
 
     preview_meta: Option<vv_core::MediaMeta>,
+    /// Path and content hash of the file the preview was opened on.
+    preview_file: Option<(PathBuf, u64)>,
     preview_error: Option<String>,
+    /// Reopened on another file, with no frame of it yet: marking would go by
+    /// the old picture.
+    preview_awaiting_frame: bool,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
     /// `None` without a shared device (tests).
@@ -541,7 +546,9 @@ impl Default for VenturiApp {
             take: None,
             import_warnings: Vec::new(),
             preview_meta: None,
+            preview_file: None,
             preview_error: None,
+            preview_awaiting_frame: false,
             video_texture_id: None,
             video_display_size: None,
             viewer_content: None,
@@ -711,7 +718,30 @@ impl VenturiApp {
     }
 
     fn preview_media(&mut self, media_id: MediaId) {
-        self.preview(&Browsed::Media(media_id));
+        let browsed = Browsed::Media(media_id);
+        self.preview(&browsed);
+        // An import does not take the viewer away from the timeline.
+        if self.browsing.is_some() {
+            self.browsing = Some(browsed);
+        }
+    }
+
+    /// Parts of the previewed pool media the timelines use, for the
+    /// playback bar.
+    fn browse_used_ranges(&self) -> Vec<(FrameIdx, FrameIdx)> {
+        if !self.settings.show_media_usage {
+            return Vec::new();
+        }
+        let Some(Browsed::Media(id)) = self.browsing else {
+            return Vec::new();
+        };
+        let Some(item) = self.session.project.media_pool.get(id) else {
+            return Vec::new();
+        };
+        media_pool::displayed_usage(
+            &item.meta,
+            &vv_core::used_source_ranges(&self.session.project, id),
+        )
     }
 
     /// The pool item or the library asset's media.
@@ -741,7 +771,9 @@ impl VenturiApp {
         self.browse_audio_streams = meta.audio_stream_count();
         let has_video = meta.has_video;
         self.preview_meta = Some(meta);
+        self.preview_file = Some((path.clone(), item.content_hash));
         self.preview_error = None;
+        self.preview_awaiting_frame = false;
         self.browse_playhead = 0;
         self.browse_marks = transport::MarkRange::default();
         if !has_video {
@@ -763,9 +795,41 @@ impl VenturiApp {
         // open: the error must be seen here.
         if let Err(e) = vv_media::Decoder::open(&path) {
             self.preview_error = Some(e.to_string());
+            // Or the viewer would keep the old picture instead of the error.
+            self.last_viewer_frame_kind = None;
             return;
         }
         self.browsing_render_ahead = Some(self.spawn_browsing_render_ahead(item));
+    }
+
+    /// Reopens the preview on the media's current file, keeping the playhead
+    /// and the marks.
+    fn refresh_preview(&mut self) {
+        let Some(browsed) = self.browsing.clone() else {
+            return;
+        };
+        let (playhead, marks) = (self.browse_playhead, self.browse_marks);
+        self.preview(&browsed);
+        self.browse_marks = marks;
+        self.seek_browse(playhead);
+        self.last_viewer_frame_kind = None;
+        self.preview_awaiting_frame = self.browsing_render_ahead.is_some();
+    }
+
+    /// An undone or redone relink changes the file under the preview.
+    fn refresh_stale_preview(&mut self) {
+        if !matches!(self.browsing, Some(Browsed::Media(_))) {
+            return;
+        }
+        let stale = self
+            .browsing_item()
+            .zip(self.preview_file.as_ref())
+            .is_some_and(|(item, (path, hash))| {
+                item.compound.is_none() && (&item.path, item.content_hash) != (path, *hash)
+            });
+        if stale {
+            self.refresh_preview();
+        }
     }
 
     /// A timeline at the media fps with only it on top: the timeline frames
@@ -962,6 +1026,8 @@ impl VenturiApp {
         self.browsing = None;
         self.browsing_render_ahead = None;
         self.preview_meta = None;
+        self.preview_file = None;
+        self.preview_error = None;
         // The clock stayed at the preview position: force the seek to the
         // timeline playhead.
         self.last_synced_playhead = FrameIdx::MIN;
@@ -1046,7 +1112,7 @@ impl VenturiApp {
 
     fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
         if self.browsing.is_some() {
-            if self.preview_error.is_some() {
+            if self.preview_error.is_some() || self.preview_awaiting_frame {
                 None
             } else {
                 let total = self.browse_total_frames();
@@ -2327,7 +2393,11 @@ impl VenturiApp {
     fn browsing_video_frame(&mut self) -> Option<std::sync::Arc<vv_media::FrameYuv420>> {
         let (render_ahead, media_id) = self.browsing_render_ahead.as_ref()?;
         render_ahead.set_target(self.browse_playhead);
-        render_ahead.get_frame(*media_id, self.browse_playhead)
+        let frame = render_ahead.get_frame(*media_id, self.browse_playhead);
+        if frame.is_some() {
+            self.preview_awaiting_frame = false;
+        }
+        frame
     }
 
     /// Appends the media to the video track (and the audio clips alongside).
@@ -2833,7 +2903,14 @@ impl VenturiApp {
                         .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(170));
                     let inner = bar.shrink2(egui::vec2(24.0, 24.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        action = transport::show_transport(ui, total, playhead, marks, playing);
+                        action = transport::show_transport(
+                            ui,
+                            total,
+                            playhead,
+                            marks,
+                            &self.browse_used_ranges(),
+                            playing,
+                        );
                     });
                 }
             });
@@ -3239,6 +3316,7 @@ impl VenturiApp {
         if self.browsing.is_some() && self.browsing_item().is_none() {
             self.stop_browsing();
         }
+        self.refresh_stale_preview();
         self.leave_removed_timelines();
         self.media_pool_state.forget_removed(&self.session.project);
     }
@@ -5075,11 +5153,12 @@ impl VenturiApp {
                     });
                 });
             let (total, playhead, marks, playing) = self.transport_state();
+            let used = self.browse_used_ranges();
             egui::Panel::bottom("transport")
                 .resizable(false)
                 .show(ui, |ui| {
                     transport_action =
-                        transport::show_transport(ui, total, playhead, marks, playing);
+                        transport::show_transport(ui, total, playhead, marks, &used, playing);
                 });
             egui::Panel::top("viewer_zoom_bar")
                 .resizable(false)

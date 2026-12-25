@@ -32,6 +32,14 @@ menu.project_settings:
   en: "Project settings..."
   it: "Impostazioni progetto..."
 
+menu.show_media_usage:
+  en: "Show media usage"
+  it: "Mostra utilizzo dei media"
+
+menu.show_media_usage_hint:
+  en: "Highlights on every pool item, and on the playback bar of its preview, the parts used in the timelines"
+  it: "Evidenzia su ogni elemento del pool, e sulla barra di riproduzione della sua anteprima, le parti usate nelle timeline"
+
 menu.import_media:
   en: "Import media..."
   it: "Importa media..."

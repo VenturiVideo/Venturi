@@ -430,3 +430,231 @@ fn rename_folder_undo_restores_the_name() {
 
     assert_eq!(project.folders[folder].name, "old");
 }
+
+fn media_clip(media: MediaId, source_in: FrameIdx, source_out: FrameIdx, id: u64) -> Clip {
+    Clip::from_source_range(
+        ClipId(id),
+        ClipSource::Media(media),
+        source_in,
+        source_out,
+        0,
+        Rational::one(),
+    )
+}
+
+#[test]
+fn used_source_ranges_merges_the_clips_of_every_timeline() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let other = project.media_pool.insert(media_item("/b.mp4"));
+    let first = project.media_pool[timeline_item].compound.unwrap();
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![
+        media_clip(media, 50, 60, 100),
+        media_clip(media, 0, 10, 101),
+        media_clip(other, 10, 40, 102),
+    ];
+    project.timelines[first].tracks.push(track);
+    let mut second = project.timelines[first].clone();
+    let mut overlapping = Track::new(TrackKind::Audio);
+    overlapping.clips = vec![
+        media_clip(media, 5, 20, 103),
+        media_clip(media, 20, 25, 104),
+    ];
+    second.tracks = vec![overlapping];
+    project.timelines.insert(second);
+
+    assert_eq!(used_source_ranges(&project, media), vec![(0, 25), (50, 60)]);
+    assert_eq!(used_source_ranges(&project, other), vec![(10, 40)]);
+}
+
+#[test]
+fn used_source_ranges_follow_speed_and_freeze() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let fast = Clip::new(
+        ClipId(100),
+        ClipSource::Media(media),
+        10,
+        0,
+        10,
+        Rational::one(),
+        Rational::new(2, 1),
+    );
+    let mut frozen = media_clip(media, 100, 200, 101);
+    frozen.freeze = Some(150);
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![fast, frozen];
+    project.timelines[timeline].tracks = vec![track];
+
+    assert_eq!(
+        used_source_ranges(&project, media),
+        vec![(20, 39), (150, 151)]
+    );
+}
+
+/// Two adjacent clips of 20 frames at 2x, with a crossing of 8 on the cut:
+/// left shows `20..59` of its media, right `100..139`.
+fn project_with_crossing(
+    kind: TransitionKind,
+    duration_frames: FrameIdx,
+) -> (Project, [MediaId; 2]) {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let media = ["/a.mp4", "/b.mp4"].map(|path| {
+        let mut item = media_item(path);
+        item.meta.duration_frames = duration_frames;
+        project.media_pool.insert(item)
+    });
+    let clip = |id, media, source_offset, timeline_start| {
+        Clip::new(
+            ClipId(id),
+            ClipSource::Media(media),
+            source_offset,
+            timeline_start,
+            20,
+            Rational::one(),
+            Rational::new(2, 1),
+        )
+    };
+    let track = &mut project.timelines[timeline].tracks[0];
+    track.clips = vec![clip(100, media[0], 10, 0), clip(101, media[1], 50, 20)];
+    track.crossings[0].left_clip = ClipId(100);
+    track.crossings[0].right_clip = ClipId(101);
+    track.crossings[0].transition.kind = kind;
+    track.crossings[0].transition.duration = 8;
+    (project, media)
+}
+
+fn first_track(project: &mut Project) -> &mut Track {
+    &mut project.timelines.values_mut().next().unwrap().tracks[0]
+}
+
+#[test]
+fn used_source_ranges_include_what_a_crossing_shows_past_the_trims() {
+    let (project, [left, right]) = project_with_crossing(TransitionKind::CrossDissolve, 200);
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 67)]);
+    assert_eq!(used_source_ranges(&project, right), vec![(92, 139)]);
+    assert_eq!(used_source_ranges_by_media(&project)[&left], vec![(20, 67)]);
+}
+
+#[test]
+fn crossing_ranges_stay_within_the_media_and_the_pair() {
+    let (project, [left, _]) = project_with_crossing(TransitionKind::Push, 62);
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 62)]);
+
+    let (mut project, [left, right]) = project_with_crossing(TransitionKind::Push, 200);
+    let track = first_track(&mut project);
+    track.crossings[0].transition.duration = 100;
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 99)]);
+    assert_eq!(used_source_ranges(&project, right), vec![(60, 139)]);
+}
+
+#[test]
+fn overlapping_crossings_count_only_the_one_on_screen() {
+    let (mut project, [left, middle]) = project_with_crossing(TransitionKind::Push, 400);
+    let mut item = media_item("/c.mp4");
+    item.meta.duration_frames = 400;
+    let last = project.media_pool.insert(item);
+    let track = first_track(&mut project);
+    // The middle clip is shorter than half of both windows together.
+    track.clips[1].timeline_len = 4;
+    let mut clip = track.clips[1].clone();
+    clip.id = ClipId(102);
+    clip.source = ClipSource::Media(last);
+    (clip.source_offset, clip.timeline_start, clip.timeline_len) = (100, 24, 20);
+    track.clips.push(clip);
+    let mut second = track.crossings[0].clone();
+    (second.left_clip, second.right_clip) = (ClipId(101), ClipId(102));
+    track.crossings.push(second);
+
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 67)]);
+    assert_eq!(used_source_ranges(&project, middle), vec![(92, 115)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(200, 239)]);
+
+    // Hidden in part.
+    first_track(&mut project).crossings[0].transition.duration = 4;
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 63)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(196, 239)]);
+
+    let track = first_track(&mut project);
+    track.crossings[0].transition.duration = 8;
+    track.crossings.reverse();
+    assert_eq!(used_source_ranges(&project, left), vec![(20, 59)]);
+    assert_eq!(used_source_ranges(&project, last), vec![(192, 239)]);
+    assert_eq!(
+        used_source_ranges_by_media(&project)[&last],
+        vec![(192, 239)]
+    );
+}
+
+#[test]
+fn crossings_that_show_nothing_past_the_trims_add_no_range() {
+    let trimmed = |project: &Project, [left, right]: [MediaId; 2]| {
+        assert_eq!(used_source_ranges(project, left), vec![(20, 59)]);
+        assert_eq!(used_source_ranges(project, right), vec![(100, 139)]);
+    };
+    let (project, media) = project_with_crossing(TransitionKind::SmoothCut, 200);
+    trimmed(&project, media);
+
+    let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).clips[1].timeline_start += 1;
+    trimmed(&project, media);
+
+    let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).kind = TrackKind::Audio;
+    trimmed(&project, media);
+
+    let (mut project, [left, _]) = project_with_crossing(TransitionKind::Push, 200);
+    first_track(&mut project).clips[0].freeze = Some(30);
+    assert_eq!(used_source_ranges(&project, left), vec![(30, 31)]);
+}
+
+#[test]
+fn used_source_ranges_by_media_matches_the_single_media_query() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let other = project.media_pool.insert(media_item("/b.mp4"));
+    let unused = project.media_pool.insert(media_item("/c.mp4"));
+    let timeline = project.media_pool[timeline_item].compound.unwrap();
+    let mut track = Track::new(TrackKind::Video);
+    track.clips = vec![
+        media_clip(media, 30, 40, 100),
+        media_clip(media, 0, 35, 101),
+        media_clip(other, 5, 6, 102),
+    ];
+    project.timelines[timeline].tracks = vec![track];
+
+    let by_media = used_source_ranges_by_media(&project);
+
+    assert_eq!(by_media[&media], used_source_ranges(&project, media));
+    assert_eq!(by_media[&media], vec![(0, 40)]);
+    assert_eq!(by_media[&other], vec![(5, 6)]);
+    assert!(!by_media.contains_key(&unused));
+}
+
+#[test]
+fn media_uses_count_the_audio_and_video_clips_of_every_timeline() {
+    let (mut project, timeline_item) = project_with_timeline_item();
+    let media = project.media_pool.insert(media_item("/a.mp4"));
+    let unused = project.media_pool.insert(media_item("/b.mp4"));
+    let first = project.media_pool[timeline_item].compound.unwrap();
+    let mut video = Track::new(TrackKind::Video);
+    video.clips = vec![
+        media_clip(media, 0, 10, 100),
+        media_clip(media, 20, 30, 101),
+    ];
+    let mut audio = Track::new(TrackKind::Audio);
+    audio.clips = vec![media_clip(media, 0, 10, 102)];
+    project.timelines[first].tracks = vec![video, audio];
+    let mut second = project.timelines[first].clone();
+    second.tracks.truncate(1);
+    second.tracks[0].clips.truncate(1);
+    project.timelines.insert(second);
+
+    let uses = media_uses(&project);
+
+    assert_eq!(uses[&media], MediaUses { audio: 1, video: 3 });
+    assert!(!uses.contains_key(&unused));
+}

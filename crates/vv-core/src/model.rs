@@ -2850,19 +2850,22 @@ impl Track {
     /// `frame`, with the two clips involved.
     pub fn crossing_at(&self, frame: FrameIdx) -> Option<(&Clip, &Clip, &CrossTransition)> {
         self.crossings.iter().find_map(|c| {
-            let left = self.clip(c.left_clip)?;
-            let right = self.clip(c.right_clip)?;
-            // An adjustment half would adjust a stack already holding the other half.
-            if left.timeline_end() != right.timeline_start
-                || left.is_adjustment()
-                || right.is_adjustment()
-            {
-                return None;
-            }
+            let (left, right) = self.crossing_clips(c)?;
             c.window(left, right)
                 .contains(&frame)
                 .then_some((left, right, c))
         })
+    }
+
+    /// The left and right clips of `crossing`, if the pair is still valid.
+    pub fn crossing_clips(&self, crossing: &CrossTransition) -> Option<(&Clip, &Clip)> {
+        let left = self.clip(crossing.left_clip)?;
+        let right = self.clip(crossing.right_clip)?;
+        // An adjustment half would adjust a stack already holding the other half.
+        let valid = left.timeline_end() == right.timeline_start
+            && !left.is_adjustment()
+            && !right.is_adjustment();
+        valid.then_some((left, right))
     }
 
     /// The crossing transition (valid or not) whose `left_clip` is `id`.
