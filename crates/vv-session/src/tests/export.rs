@@ -40,20 +40,17 @@ fn cancelling_vulkan_export_drains_pending_packets() {
     settings.audio = None;
     let progress = Mutex::new(ExportProgress::default());
     let cancel = AtomicBool::new(false);
-    let finished = AtomicBool::new(false);
     let outcome = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !finished.load(Ordering::Acquire) {
-                if progress.lock().unwrap().current_frame >= 3 {
-                    cancel.store(true, Ordering::Relaxed);
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(1));
+        let export =
+            scope.spawn(|| export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel));
+        while !export.is_finished() {
+            if progress.lock().unwrap().current_frame >= 3 {
+                cancel.store(true, Ordering::Relaxed);
+                break;
             }
-        });
-        let result = export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel);
-        finished.store(true, Ordering::Release);
-        result
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        export.join().unwrap()
     });
     assert_eq!(outcome, Err(ExportError::Cancelled));
     let progress = progress.into_inner().unwrap();
