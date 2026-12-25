@@ -147,6 +147,10 @@ impl std::fmt::Display for ExportError {
 
 #[derive(Default)]
 pub struct ExportProgress {
+    #[cfg(test)]
+    cancel_after: Option<FrameIdx>,
+    #[cfg(test)]
+    drained: Option<bool>,
     pub current_frame: FrameIdx,
     pub total_frames: FrameIdx,
     pub done: bool,
@@ -520,6 +524,10 @@ pub fn export_timeline(
             let mut p = progress.lock().unwrap();
             p.encode.add(t.elapsed());
             p.current_frame = frame - range.start + 1;
+            #[cfg(test)]
+            if p.cancel_after == Some(p.current_frame) {
+                cancel.store(true, Ordering::Relaxed);
+            }
             p.elapsed = started.elapsed();
             if p.startup.is_none() {
                 p.startup = Some(p.elapsed);
@@ -536,10 +544,15 @@ pub fn export_timeline(
     });
 
     if let Err(error) = export_result {
-        if settings.video.codec == vv_media::VideoCodec::Vulkan
-            && let Err(drain) = encoder.discard_video_tail()
-        {
-            eprintln!("vv-session: could not drain discarded Vulkan export: {drain}");
+        if settings.video.codec == vv_media::VideoCodec::Vulkan {
+            let drained = encoder.discard_video_tail();
+            #[cfg(test)]
+            {
+                progress.lock().unwrap().drained = Some(drained.is_ok());
+            }
+            if let Err(drain) = drained {
+                eprintln!("vv-session: could not drain discarded Vulkan export: {drain}");
+            }
         }
         return Err(error);
     }

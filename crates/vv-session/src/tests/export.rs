@@ -23,8 +23,6 @@ fn export_sizes_above_the_old_fixed_caps_are_limited_by_the_device() {
 #[test]
 #[ignore = "requires H.264 Vulkan encoding and Vulkan validation"]
 fn cancelling_vulkan_export_drains_pending_packets() {
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
     use vv_media::{VideoCodec, VideoSettings};
 
     const FRAMES: FrameIdx = 90;
@@ -38,23 +36,16 @@ fn cancelling_vulkan_export_drains_pending_packets() {
     let mut settings = ExportSettings::new(dir.join("cancelled.mp4"));
     settings.video = VideoSettings::for_codec(VideoCodec::Vulkan);
     settings.audio = None;
-    let progress = Mutex::new(ExportProgress::default());
-    let cancel = AtomicBool::new(false);
-    let outcome = std::thread::scope(|scope| {
-        let export =
-            scope.spawn(|| export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel));
-        while !export.is_finished() {
-            if progress.lock().unwrap().current_frame >= 3 {
-                cancel.store(true, Ordering::Relaxed);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        export.join().unwrap()
+    let progress = Mutex::new(ExportProgress {
+        cancel_after: Some(3),
+        ..Default::default()
     });
+    let cancel = AtomicBool::new(false);
+    let outcome = export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel);
     assert_eq!(outcome, Err(ExportError::Cancelled));
     let progress = progress.into_inner().unwrap();
-    assert!((3..FRAMES).contains(&progress.current_frame));
+    assert_eq!(progress.current_frame, 3);
+    assert_eq!(progress.drained, Some(true));
     assert!(!progress.done);
 }
 
