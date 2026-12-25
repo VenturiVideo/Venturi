@@ -5004,6 +5004,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vv-ofx"
+version = "0.8.9"
+dependencies = [
+ "libc",
+ "libloading 0.8.9",
+ "serde_json",
+]
+
+[[package]]
+name = "vv-ofx-fixture"
+version = "0.8.9"
+
+[[package]]
 name = "vv-plugin"
 version = "0.8.9"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "vv-ofx-fixture"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
