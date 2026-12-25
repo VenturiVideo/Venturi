@@ -109,6 +109,7 @@ fn encodes_with_every_available_codec_and_preset_choice() {
                 codec,
                 preset: codec.presets().first().copied().unwrap_or_default().into(),
                 quality: codec.default_quality(),
+                bitrate_kbps: None,
             };
             let mut encoder =
                 Encoder::new(&path, 256, 256, fps, &video, Some((48000, 2, audio))).unwrap();
@@ -131,6 +132,61 @@ fn encodes_with_every_available_codec_and_preset_choice() {
 fn x264_passes_the_color_check() {
     assert_eq!(VideoCodec::X264.check_colors().unwrap(), None);
     assert!(VideoCodec::X264.is_available());
+}
+
+#[test]
+fn a_bitrate_target_replaces_constant_quality() {
+    let dir = crate::test_support::TempDir::new("vv-media-encode-bitrate");
+    let fps = vv_core::Rational::new(25, 1);
+    // Noise: incompressible, so the size follows the target, not the picture.
+    let mut seed = 1u32;
+    let frames: Vec<Vec<u8>> = (0..25)
+        .map(|_| {
+            (0..64 * 64 * 3 / 2)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect()
+        })
+        .collect();
+    let size_at = |kbps: u32| {
+        let path = dir.join(format!("{kbps}.mp4"));
+        let video = VideoSettings {
+            bitrate_kbps: Some(kbps),
+            ..VideoSettings::default()
+        };
+        let mut encoder = Encoder::new(&path, 64, 64, fps, &video, None).unwrap();
+        for frame in &frames {
+            encoder.write_video_frame(frame).unwrap();
+        }
+        encoder.finish().unwrap();
+        std::fs::metadata(&path).unwrap().len()
+    };
+
+    let low = size_at(100);
+    let high = size_at(1000);
+
+    assert!(high > 3 * low, "low={low} high={high}");
+}
+
+#[test]
+fn switching_codec_keeps_the_bitrate_target_and_resets_the_quality_scale() {
+    let mut video = VideoSettings {
+        quality: 30,
+        bitrate_kbps: Some(5000),
+        ..VideoSettings::default()
+    };
+
+    video.switch_codec(VideoCodec::VideoToolbox);
+
+    assert_eq!(
+        video,
+        VideoSettings {
+            bitrate_kbps: Some(5000),
+            ..VideoSettings::for_codec(VideoCodec::VideoToolbox)
+        }
+    );
 }
 
 /// A picture written right after an upload does not reach the frame
