@@ -59,6 +59,58 @@ fn slivers_left_by_rounding_are_not_missing() {
 }
 
 #[test]
+fn overlapping_ranges_are_missing_once() {
+    let spans = [(10.0, 20.0)];
+    assert_eq!(
+        missing_in(&spans, &[0.0..15.0, 5.0..12.0, 18.0..30.0, 40.0..50.0]),
+        [(0.0, 10.0), (20.0, 30.0), (40.0, 50.0)]
+    );
+}
+
+#[test]
+fn long_gaps_are_cut_into_windows() {
+    let windows = windows_of(&[(0.0, 250.0), (300.0, 310.0)]);
+    let bounds: Vec<(f64, f64, f64)> = windows.iter().map(|w| (w.start, w.end, w.from)).collect();
+    assert_eq!(
+        bounds,
+        [
+            (0.0, 120.0, 0.0),
+            (120.0, 240.0, 119.0),
+            (240.0, 250.0, 239.0),
+            (300.0, 310.0, 299.0)
+        ]
+    );
+}
+
+#[test]
+fn a_stream_needed_twice_is_planned_once() {
+    // A hash of its own per run, so no cache file holds it.
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        ^ (u64::from(std::process::id()) << 32);
+    let key = (unique, 0);
+    let need = |ranges: Vec<Range<f64>>| Need {
+        key,
+        path: PathBuf::from("speech.wav"),
+        ranges,
+    };
+    let other = Need {
+        key: (key.0, 1),
+        ..need(vec![0.0..5.0])
+    };
+    let needs = [need(vec![0.0..10.0]), other, need(vec![5.0..20.0])];
+    let todos = plan(&needs, Engine::Ctc, language("it")).unwrap();
+    let spans: Vec<Vec<(f64, f64)>> = todos
+        .iter()
+        .map(|t| t.windows.iter().map(|w| (w.start, w.end)).collect())
+        .collect();
+    assert_eq!(spans, [vec![(0.0, 20.0)], vec![(0.0, 5.0)]]);
+    assert_eq!(missing_secs(&needs, Engine::Ctc, language("it")), 25.0);
+}
+
+#[test]
 fn spans_merge_when_they_touch_or_overlap() {
     let mut spans = vec![(0.0, 2.0), (6.0, 8.0)];
     add_span(&mut spans, (2.0, 3.0));

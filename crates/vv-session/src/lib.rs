@@ -14,6 +14,7 @@ pub mod repeats;
 mod session;
 pub mod silence;
 pub mod transcript;
+pub mod transcript_models;
 #[cfg(any(test, feature = "parakeet-webgpu"))]
 mod word_bounds;
 pub mod word_cuts;

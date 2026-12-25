@@ -684,24 +684,29 @@ pub struct Settings {
     pub recording_dir: Option<PathBuf>,
     /// Serve MCP on a local socket for `vv-app mcp --attach`.
     pub mcp_enabled: bool,
+    /// Caches moved out of their default folder, by `vv_media::disk_cache` name.
+    pub cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 /// Largest size the editor composes at, as a fraction of the timeline's
 /// resolution. Export always composes at full resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PreviewResolution {
+    /// As many pixels as the viewer shows, at most the timeline's.
     #[default]
+    Auto,
     Full,
     Half,
     Quarter,
 }
 
 impl PreviewResolution {
-    pub const ALL: [PreviewResolution; 3] = [Self::Full, Self::Half, Self::Quarter];
+    pub const ALL: [PreviewResolution; 4] = [Self::Auto, Self::Full, Self::Half, Self::Quarter];
 
     /// Key in the settings file: must never be changed.
     pub fn id(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Full => "full",
             Self::Half => "half",
             Self::Quarter => "quarter",
@@ -712,9 +717,12 @@ impl PreviewResolution {
         Self::ALL.into_iter().find(|r| r.id() == id)
     }
 
-    pub fn divisor(self) -> u32 {
+    /// `viewer_scale`: screen pixels per timeline pixel in the viewer.
+    pub fn divisor(self, viewer_scale: f64) -> u32 {
         match self {
-            Self::Full => 1,
+            // Rounded down: never fewer pixels than the screen shows.
+            Self::Auto if viewer_scale > 0.0 => ((1.0 / viewer_scale).floor() as u32).clamp(1, 4),
+            Self::Auto | Self::Full => 1,
             Self::Half => 2,
             Self::Quarter => 4,
         }
@@ -758,6 +766,7 @@ impl Default for Settings {
             recording_format: None,
             recording_dir: None,
             mcp_enabled: false,
+            cache_dirs: BTreeMap::new(),
         }
     }
 }
@@ -771,6 +780,23 @@ impl Settings {
     pub fn hw_decode_budget_bytes(&self) -> usize {
         self.hw_decode_budget_bytes
             .unwrap_or_else(crate::hw_decode::default_budget_bytes)
+    }
+
+    /// Points `vv_media::disk_cache` at the folders chosen. One gone since
+    /// is claimed again; one that can no longer be claimed falls back to the
+    /// default, with the reason returned.
+    pub fn apply_cache_dirs(&self) -> Vec<String> {
+        use vv_media::disk_cache;
+        let mut errors = Vec::new();
+        for name in disk_cache::NAMES {
+            let dir = self.cache_dirs.get(name).filter(|dir| {
+                disk_cache::adopt(name, dir)
+                    .map_err(|e| errors.push(crate::disk_caches::adopt_error_text(name, dir, &e)))
+                    .is_ok()
+            });
+            disk_cache::set_dir(name, dir.cloned());
+        }
+        errors
     }
 
     pub fn add_recent_project(&mut self, path: PathBuf) {
@@ -844,6 +870,8 @@ struct SettingsFile {
     recording_dir: Option<PathBuf>,
     #[serde(default)]
     mcp_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cache_dirs: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1046,6 +1074,7 @@ impl Settings {
         settings.vst3_plugins = (scanned || !plugins.is_empty()).then_some(plugins);
         settings.vst3_blocklist = readable_entries(file.vst3_blocklist);
         settings.mcp_enabled = file.mcp_enabled.unwrap_or(false);
+        settings.cache_dirs = file.cache_dirs;
         let defaults = PanelLayout::default();
         settings.panels = PanelLayout {
             media_pool_open: file
@@ -1178,6 +1207,7 @@ impl Settings {
             recording_format: self.recording_format.map(|f| f.id().to_owned()),
             recording_dir: self.recording_dir.clone(),
             mcp_enabled: Some(self.mcp_enabled),
+            cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
         if let Some(dir) = path.parent() {

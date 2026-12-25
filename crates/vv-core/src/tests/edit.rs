@@ -847,6 +847,34 @@ fn moved_clips_landing_on_each_other_never_overlap() {
 }
 
 #[test]
+fn markers_and_the_overlaps_of_moved_clips_share_one_undo_step() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
+    let mut history = History::default();
+    let low = put(&mut project, &mut history, tl, 0, 0, 100);
+    let high = put(&mut project, &mut history, tl, 1, 0, 100);
+    let id = MarkerId(1);
+    project.timelines[tl].markers.push(crate::Marker {
+        id,
+        start: 5,
+        duration: 0,
+        note: String::new(),
+        color: crate::Marker::default_color(),
+    });
+    let before = snapshot(&project, tl);
+    let position = history.position();
+
+    let moves = vec![(high, 1, 0, 10), (low, 0, 0, 10)];
+    move_clips_and_markers(&mut project, &mut history, tl, moves, &[id], 10);
+
+    assert_eq!(spans(&project, tl, 0), [(10, 110, 0)]);
+    assert_eq!(project.timelines[tl].marker(id).unwrap().start, 15);
+    assert_eq!(history.position(), position + 1);
+    history.undo(&mut project);
+    assert_eq!(snapshot(&project, tl), before);
+    assert_eq!(project.timelines[tl].marker(id).unwrap().start, 5);
+}
+
+#[test]
 fn a_moved_clip_partly_covered_by_another_is_cut_where_the_later_starts() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Video]);
     let mut history = History::default();

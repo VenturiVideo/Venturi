@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use vv_session::{Session, Waker};
 
-use crate::{Dispatch, Pending, ToolCall, ToolError, ToolResult, dispatch};
+use crate::{Dispatch, Pending, Progress, ToolCall, ToolError, ToolResult, dispatch};
 
 /// Where the result of a call goes.
 pub type Reply = oneshot::Sender<ToolResult>;
@@ -15,6 +15,7 @@ pub type Reply = oneshot::Sender<ToolResult>;
 pub struct McpRequest {
     pub call: ToolCall,
     pub reply: oneshot::Sender<ToolResult>,
+    pub progress: Progress,
 }
 
 enum Message {
@@ -37,9 +38,22 @@ impl McpHandle {
 
     /// The receiver yields the result, or an error if the host is gone.
     pub fn submit(&self, call: ToolCall) -> oneshot::Receiver<ToolResult> {
+        self.submit_reporting(call, Progress::default())
+    }
+
+    /// `submit`, the long calls reporting to `progress`.
+    pub fn submit_reporting(
+        &self,
+        call: ToolCall,
+        progress: Progress,
+    ) -> oneshot::Receiver<ToolResult> {
         let (reply, result) = oneshot::channel();
         if let Err(mpsc::SendError(Message::Request(request))) =
-            self.tx.send(Message::Request(McpRequest { call, reply }))
+            self.tx.send(Message::Request(McpRequest {
+                call,
+                reply,
+                progress,
+            }))
         {
             let _ = request
                 .reply
@@ -154,7 +168,7 @@ pub fn run_headless(mut session: Session, inbox: McpInbox) -> Session {
     let mut pending = PendingCalls::default();
     loop {
         match inbox.recv_timeout(Duration::from_millis(50)) {
-            Ok(Some(request)) => match dispatch(&mut session, request.call) {
+            Ok(Some(request)) => match dispatch(&mut session, request.call, request.progress) {
                 Dispatch::Handled(result) => {
                     let _ = request.reply.send(result);
                 }

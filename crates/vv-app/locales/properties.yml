@@ -393,6 +393,10 @@ props.filters:
   en: "Filters"
   it: "Filtri"
 
+props.filter_remove:
+  en: "Remove"
+  it: "Rimuovi"
+
 props.transition:
   en: "Transition"
   it: "Transizione"
