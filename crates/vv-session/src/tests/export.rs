@@ -1690,15 +1690,16 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     assert_zero_copy_matches_the_download(&bench_clips()[..1], false);
 }
 
-/// Skipped as the test above, and without 16-bit textures or libx265.
+/// Skipped as the test above, and without 16-bit textures or a 10-bit libx265.
 #[test]
 fn zero_copy_decode_of_ten_bits_composes_the_same_pixels_as_the_download() {
-    let encoders = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
+    // An 8-bit build of libx265 is listed too, and would encode in 8 bits.
+    let encoder = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-h", "encoder=libx265"])
         .output()
         .expect("ffmpeg CLI not found");
-    if !String::from_utf8_lossy(&encoders.stdout).contains("libx265") {
-        eprintln!("no libx265 in the ffmpeg CLI: skipped");
+    if !String::from_utf8_lossy(&encoder.stdout).contains("yuv420p10le") {
+        eprintln!("no 10-bit libx265 in the ffmpeg CLI: skipped");
         return;
     }
     let dir = TempDir::new("vv-zero-copy-ten-bit");
