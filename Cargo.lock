@@ -1025,9 +1025,8 @@ checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "dpi"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+version = "0.1.1"
+source = "git+https://github.com/VenturiVideo/winit?rev=171194b8560c69cd2e6d0798be26bc9184f0427f#171194b8560c69cd2e6d0798be26bc9184f0427f"
 
 [[package]]
 name = "dunce"
@@ -4929,7 +4928,7 @@ dependencies = [
 
 [[package]]
 name = "vv-app"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "arboard",
  "eframe",
@@ -4958,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "vv-audio"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -4967,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "vv-core"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "ron",
@@ -4978,7 +4977,7 @@ dependencies = [
 
 [[package]]
 name = "vv-mcp"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -4997,7 +4996,7 @@ dependencies = [
 
 [[package]]
 name = "vv-media"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "ffmpeg-next",
  "thiserror 2.0.20",
@@ -5006,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "vv-plugin"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -5024,14 +5023,14 @@ dependencies = [
 
 [[package]]
 name = "vv-plugin-fixture"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "vst3",
 ]
 
 [[package]]
 name = "vv-render"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "ash",
  "bytemuck",
@@ -5044,7 +5043,7 @@ dependencies = [
 
 [[package]]
 name = "vv-session"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -5059,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "vv-transcribe"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "ash",
  "ndarray",
@@ -5074,7 +5073,7 @@ dependencies = [
 
 [[package]]
 name = "vv-vad"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "tract-onnx",
 ]
@@ -5815,8 +5814,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
+source = "git+https://github.com/VenturiVideo/winit?rev=171194b8560c69cd2e6d0798be26bc9184f0427f#171194b8560c69cd2e6d0798be26bc9184f0427f"
 dependencies = [
  "ahash",
  "android-activity",

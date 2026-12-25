@@ -2914,12 +2914,10 @@ impl Command for SetMediaPath {
         let crop_scale = (old_meta.width > 0
             && old_meta.height > 0
             && (meta.width, meta.height) != (old_meta.width, old_meta.height))
-            .then(|| {
-                (
-                    meta.width as f32 / old_meta.width as f32,
-                    meta.height as f32 / old_meta.height as f32,
-                )
-            });
+            .then_some((
+                meta.width as f32 / old_meta.width as f32,
+                meta.height as f32 / old_meta.height as f32,
+            ));
         if !fps_changed && crop_scale.is_none() {
             return;
         }
