@@ -19,7 +19,8 @@ preview and in the export.
   format. A plugin that cannot work without one of these is refused with a
   reason.
 - Overlays and other interacts are not drawn, and the host says so. A plugin
-  that offers one still loads: its parameters do the same job.
+  that offers one still loads. Whether its parameters replace the overlay
+  depends on the plugin.
 
 ## 2. Design as built (`vv-ofx`)
 

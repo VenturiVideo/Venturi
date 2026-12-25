@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,8 +52,6 @@ pub struct Instance {
     height: usize,
     /// Set when a parameter that the clip preferences depend on changes.
     preferences_dirty: Arc<AtomicBool>,
-    /// Parameters whose last change the plugin failed to take in.
-    unnotified: HashSet<String>,
     /// Bottom row first; a pixel is four words of float bits, or one of bytes.
     source: Vec<u32>,
     output: Vec<u32>,
@@ -137,7 +135,6 @@ impl Plugin {
             width: info.width as usize,
             height: info.height as usize,
             preferences_dirty: Arc::default(),
-            unnotified: HashSet::new(),
             source: vec![0; words],
             output: vec![0; words],
         };
@@ -387,24 +384,15 @@ impl Instance {
     }
 
     pub fn set_param(&mut self, name: &str, value: ParamValue) -> Result<(), OfxError> {
-        if !self.effect.params.set(name, value)? && !self.unnotified.contains(name) {
+        let param = self.effect.params.named(name)?;
+        if !param.set(value)? {
             return Ok(());
         }
-        let param = CString::new(name).unwrap_or_default();
-        if is_slave(&self.effect, &param) {
+        if is_slave(&self.effect, &param.name) {
             self.preferences_dirty.store(true, Ordering::Relaxed);
         }
-        let notified = self
-            .plugin
-            .0
-            .plugin
-            .notify(&self.effect, &param, c"OfxChangeUserEdited");
-        if notified.is_ok() {
-            self.unnotified.remove(name);
-        } else {
-            self.unnotified.insert(name.to_owned());
-        }
-        notified
+        let plugin = self.plugin.0.plugin;
+        param.record(plugin.notify(&self.effect, &param.name, c"OfxChangeUserEdited"))
     }
 
     /// Passes on to the plugin the changes that it makes itself.
@@ -418,8 +406,7 @@ impl Instance {
             if is_slave(effect, param) {
                 dirty.store(true, Ordering::Relaxed);
             }
-            // The setter that got here did store the value, so it has not failed.
-            let _ = plugin.notify(effect, param, c"OfxChangePluginEdited");
+            plugin.notify(effect, param, c"OfxChangePluginEdited")
         })));
     }
 

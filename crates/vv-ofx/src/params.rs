@@ -1,4 +1,5 @@
 use std::ffi::{CStr, CString, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::props::{PropertySet, Values};
@@ -63,7 +64,7 @@ pub struct ParamInfo {
 }
 
 /// Told the name of a parameter that the plugin itself changed.
-type Listener = Arc<dyn Fn(&CStr) + Send + Sync>;
+type Listener = Arc<dyn Fn(&CStr) -> Result<(), OfxError> + Send + Sync>;
 type ListenerSlot = Arc<Mutex<Option<Listener>>>;
 
 pub(crate) struct Param {
@@ -71,6 +72,8 @@ pub(crate) struct Param {
     pub(crate) kind: ParamKind,
     pub(crate) props: PropertySet,
     value: Mutex<Option<Stored>>,
+    /// The plugin failed to take in the last change.
+    untold: AtomicBool,
     listener: ListenerSlot,
 }
 
@@ -129,15 +132,25 @@ impl Param {
         std::ptr::from_ref(self).cast_mut().cast()
     }
 
-    /// Whether the value changed.
-    fn set(&self, value: ParamValue) -> Result<bool, OfxError> {
+    /// Whether to tell the plugin: the value changed, or it missed the last change.
+    pub(crate) fn set(&self, value: ParamValue) -> Result<bool, OfxError> {
         let stored = self.stored(value)?;
         let mut slot = lock(&self.value);
         let changed = !slot.as_ref().is_some_and(|old| old.same(&stored));
         if changed {
             *slot = Some(stored);
         }
-        Ok(changed)
+        // Cleared before telling: a plugin that sets it again when told would never stop.
+        let untold = self.untold.swap(false, Ordering::Relaxed);
+        Ok(changed || untold)
+    }
+
+    /// Keeps a failed notification for the next set.
+    pub(crate) fn record(&self, told: Result<(), OfxError>) -> Result<(), OfxError> {
+        if told.is_err() {
+            self.untold.store(true, Ordering::Relaxed);
+        }
+        told
     }
 
     pub(crate) fn set_by_plugin(&self, value: ParamValue) -> Result<(), OfxError> {
@@ -145,7 +158,8 @@ impl Param {
             // Out of its lock: the plugin may change other parameters when told.
             let listener = lock(&self.listener).clone();
             if let Some(told) = listener {
-                told(&self.name);
+                // The value is stored, so the plugin's call has not failed.
+                let _ = self.record(told(&self.name));
             }
         }
         Ok(())
@@ -249,6 +263,7 @@ impl ParamSet {
             kind,
             props: PropertySet::new(),
             value: Mutex::new(None),
+            untold: AtomicBool::new(false),
             listener: self.listener.clone(),
         });
         define_props(&boxed.props, kind, name);
@@ -271,16 +286,15 @@ impl ParamSet {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<ParamValue> {
-        let param = self.find(&CString::new(name).ok()?)?;
+        let param = self.named(name).ok()?;
         param.value().as_ref().map(ParamValue::from)
     }
 
-    /// Whether the value changed.
-    pub(crate) fn set(&self, name: &str, value: ParamValue) -> Result<bool, OfxError> {
-        let param = self
-            .find(&CString::new(name).map_err(|_| OfxError::UnknownParam(name.to_owned()))?)
-            .ok_or_else(|| OfxError::UnknownParam(name.to_owned()))?;
-        param.set(value)
+    pub(crate) fn named(&self, name: &str) -> Result<&Param, OfxError> {
+        CString::new(name)
+            .ok()
+            .and_then(|name| self.find(&name))
+            .ok_or_else(|| OfxError::UnknownParam(name.to_owned()))
     }
 
     pub(crate) fn handle(&self) -> ParamSetHandle {
@@ -310,6 +324,7 @@ impl ParamSet {
                 kind: p.kind,
                 props,
                 value: Mutex::new(value),
+                untold: AtomicBool::new(false),
                 listener: out.listener.clone(),
             }));
         }

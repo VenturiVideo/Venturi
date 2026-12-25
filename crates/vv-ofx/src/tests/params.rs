@@ -100,11 +100,17 @@ fn a_value_is_kept_inside_its_range() {
     let instance = set.instantiate((1.0, 1.0));
     for (value, kept) in [(9.0, 4.0), (-1.0, 0.0), (2.0, 2.0)] {
         instance
-            .set("gain", ParamValue::Doubles(vec![value]))
+            .named("gain")
+            .unwrap()
+            .set(ParamValue::Doubles(vec![value]))
             .unwrap();
         assert_eq!(instance.get("gain"), Some(ParamValue::Doubles(vec![kept])));
     }
-    instance.set("mode", ParamValue::Ints(vec![7])).unwrap();
+    instance
+        .named("mode")
+        .unwrap()
+        .set(ParamValue::Ints(vec![7]))
+        .unwrap();
     assert_eq!(instance.get("mode"), Some(ParamValue::Ints(vec![1])));
 }
 
@@ -115,12 +121,12 @@ fn a_wrong_type_size_or_name_is_refused() {
     let instance = set.instantiate((1.0, 1.0));
     for value in [ParamValue::Ints(vec![1]), ParamValue::Doubles(vec![1.0; 2])] {
         assert_eq!(
-            instance.set("gain", value),
+            instance.named("gain").unwrap().set(value),
             Err(OfxError::WrongParamType("gain".into()))
         );
     }
     assert_eq!(
-        instance.set("other", ParamValue::Ints(vec![1])),
+        instance.named("other").map(|_| ()),
         Err(OfxError::UnknownParam("other".into()))
     );
 }

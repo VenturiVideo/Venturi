@@ -211,6 +211,34 @@ fn a_failed_notification_is_closed_and_sent_again() {
 }
 
 #[test]
+fn a_change_of_its_own_that_a_plugin_failed_to_take_in_is_sent_again() {
+    let mut reactive = instance("reactive");
+    let told = |origin: &str| ["begin".into(), format!("flaky {origin}"), "end".into()];
+    let set_by_plugin = |instance: &Instance, value| {
+        let flaky = instance.effect.params.named("flaky").unwrap();
+        flaky.set_by_plugin(ParamValue::Ints(vec![value])).unwrap();
+    };
+    let missed = |instance: &Instance, value| {
+        trace(instance);
+        set_by_plugin(instance, value);
+        assert_eq!(trace(instance), told("OfxChangePluginEdited"));
+        let label = &instance.effect.props;
+        label.define_str(c"OfxPropLabel", &[c"flaky\n"]);
+    };
+    missed(&reactive, 1);
+    set_by_plugin(&reactive, 1);
+    assert_eq!(trace(&reactive)[1..], told("OfxChangePluginEdited"));
+    set_by_plugin(&reactive, 1);
+    assert!(trace(&reactive).is_empty());
+
+    missed(&reactive, 0);
+    reactive
+        .set_param("flaky", ParamValue::Ints(vec![0]))
+        .unwrap();
+    assert_eq!(trace(&reactive)[1..], told("OfxChangeUserEdited"));
+}
+
+#[test]
 fn a_param_that_changes_the_output_format_is_checked_before_rendering() {
     let mut reactive = instance("reactive");
     let mut rgba = picture();
