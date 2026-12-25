@@ -286,7 +286,7 @@ fn the_chosen_gpu_decoder_goes_first_and_is_remembered() {
 }
 
 fn wait_for_encoder_checks(dialog: &mut ExportDialog) {
-    while dialog.poll_encoder_checks() {
+    while dialog.poll_encoder_checks(&egui::Context::default()) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
@@ -378,6 +378,60 @@ fn previewing_an_encoder_keeps_the_default_until_a_choice_is_confirmed() {
     assert_eq!(dialog.settings.video.quality, 12);
     assert_eq!(dialog.settings.default_codec, None);
     assert!(!dialog.encoder_pending);
+}
+
+#[test]
+fn cancelling_the_encoder_menu_keeps_the_default_of_a_check_still_running_when_it_opened() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: false,
+        waits_for_scan: false,
+    };
+    for codec in VideoCodec::choices() {
+        codec.is_available();
+    }
+    let default = VideoCodec::preferred()
+        .iter()
+        .copied()
+        .find(|codec| codec.is_available());
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    for hovered in [None, default] {
+        let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
+        let ctx = egui::Context::default();
+        video_frame(&ctx, &mut dialog, &info, vec![]);
+        let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+        let button = label_center(&output, video_codec_label(VideoCodec::X264));
+        video_click(&ctx, &mut dialog, &info, button);
+        let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+        if let Some(codec) = hovered {
+            let row = label_center(&output, video_codec_label(codec));
+            let hover = vec![egui::Event::PointerMoved(row)];
+            video_frame(&ctx, &mut dialog, &info, hover);
+            assert_eq!(dialog.settings.video.codec, codec, "previewed");
+        }
+        dialog.poll_encoder_checks(&ctx);
+        video_frame(&ctx, &mut dialog, &info, vec![escape.clone()]);
+        video_frame(&ctx, &mut dialog, &info, vec![]);
+        dialog.poll_encoder_checks(&ctx);
+        assert_eq!(
+            dialog.settings.video.codec,
+            default.unwrap_or(VideoCodec::X264),
+            "hovered: {hovered:?}"
+        );
+        assert_eq!(
+            dialog.settings.default_codec, default,
+            "hovered: {hovered:?}"
+        );
+    }
 }
 
 #[test]

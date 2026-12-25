@@ -1432,7 +1432,8 @@ where
     preview_combo_action(ui, id_salt, value, items, width, height, disabled_hint).0
 }
 
-/// A click can confirm the current item without changing the value.
+/// Returns whether the value changed and whether an item was picked: a click
+/// can pick the current one, and a preview changes the value without a pick.
 pub(crate) fn preview_combo_action<T>(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -1449,7 +1450,7 @@ where
     let original_id = button_id.with("preview_original");
     let was_open = egui::ComboBox::is_open(ui.ctx(), button_id);
     let before = value.clone();
-    let mut confirmed = false;
+    let mut picked = false;
 
     let selected_text = items
         .iter()
@@ -1478,7 +1479,7 @@ where
                 }
                 if response.clicked() {
                     *value = item.clone();
-                    confirmed = true;
+                    picked = true;
                 } else if response.hovered() && item != value {
                     *value = item.clone();
                 }
@@ -1508,6 +1509,7 @@ where
             while i >= 0 && i < items.len() as isize {
                 if items[i as usize].2 {
                     *value = items[i as usize].0.clone();
+                    picked = true;
                     break;
                 }
                 i += step;
@@ -1532,13 +1534,13 @@ where
             original
         });
         if let Some(original) = original
-            && !confirmed
+            && !picked
         {
             *value = original;
         }
     }
 
-    (*value != before, confirmed)
+    (*value != before, picked)
 }
 
 /// The lock holding the two zoom axes together.

@@ -90,8 +90,9 @@ impl ExportDialog {
     }
 
     /// Starts the encoders' checks; `true` while some is still running.
-    fn poll_encoder_checks(&mut self) -> bool {
-        if self.encoder_pending {
+    fn poll_encoder_checks(&mut self, ctx: &egui::Context) -> bool {
+        // An open menu puts back the encoder it opened on if cancelled.
+        if self.encoder_pending && !preview_combo_open(ctx) {
             // Stops at the first check still running: a later encoder must
             // not win over an earlier one that is about to pass.
             let checked = VideoCodec::preferred()
@@ -113,11 +114,11 @@ impl ExportDialog {
             .iter()
             .filter(|codec| codec.availability().is_none())
             .count();
-        pending > 0
+        pending > 0 || self.encoder_pending
     }
 
     pub fn show(&mut self, ctx: &egui::Context, info: &TimelineInfo) -> ExportDialogAction {
-        if self.poll_encoder_checks() {
+        if self.poll_encoder_checks(ctx) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let mut action = ExportDialogAction::None;
@@ -276,7 +277,7 @@ impl ExportDialog {
                         ),
                     })
                     .collect();
-                let (_, confirmed) = preview_combo_action(
+                let (_, picked) = preview_combo_action(
                     ui,
                     "export_video_codec",
                     &mut video.codec,
@@ -285,8 +286,7 @@ impl ExportDialog {
                     None,
                     Some(&t!("export.unavailable_on_system")),
                 );
-                let changed = video.codec != before.codec;
-                if changed {
+                if video.codec != before.codec {
                     let original = self.video_before_preview.get_or_insert(before);
                     *video = if video.codec == original.codec {
                         original.clone()
@@ -294,14 +294,12 @@ impl ExportDialog {
                         VideoSettings::for_codec(video.codec)
                     };
                 }
-                if confirmed || changed {
+                if picked {
                     self.encoder_pending = false;
+                    self.settings.default_codec = None;
                 }
                 if !preview_combo_open(ui.ctx()) {
                     self.video_before_preview = None;
-                    if confirmed || self.settings.default_codec != Some(video.codec) {
-                        self.settings.default_codec = None;
-                    }
                 }
                 ui.end_row();
 
