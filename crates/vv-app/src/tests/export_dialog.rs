@@ -301,11 +301,62 @@ fn preferred_dialog_switches_to_a_gpu_encoder_only_once_it_passed_its_check() {
         .find(|codec| codec.is_available())
         .unwrap_or(VideoCodec::X264);
     assert_eq!(dialog.settings.video.codec, expected);
+    assert_eq!(
+        dialog.settings.default_codec,
+        Some(expected).filter(|codec| *codec != VideoCodec::X264)
+    );
 
     let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
     dialog.encoder_pending = false;
     wait_for_encoder_checks(&mut dialog);
     assert_eq!(dialog.settings.video.codec, VideoCodec::X264);
+}
+
+#[test]
+fn an_encoder_is_the_default_one_until_another_is_picked_not_just_previewed() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: false,
+        waits_for_scan: false,
+    };
+    for codec in VideoCodec::choices() {
+        codec.is_available();
+    }
+    let gpu = VideoCodec::choices()[1];
+    let mut settings = ExportSettings::new(PathBuf::from("out.mp4"));
+    settings.video = VideoSettings::for_codec(gpu);
+    settings.default_codec = Some(gpu);
+    let mut dialog = ExportDialog::new(settings, Vec::new());
+    let ctx = egui::Context::default();
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let point = label_center(&output, video_codec_label(gpu));
+    video_click(&ctx, &mut dialog, &info, point);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let x264 = label_center(&output, video_codec_label(VideoCodec::X264));
+    let hover = vec![egui::Event::PointerMoved(x264)];
+    video_frame(&ctx, &mut dialog, &info, hover);
+    assert_eq!(dialog.settings.video.codec, VideoCodec::X264, "previewed");
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    video_frame(&ctx, &mut dialog, &info, vec![escape]);
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    assert_eq!(dialog.settings.video.codec, gpu);
+    assert_eq!(dialog.settings.default_codec, Some(gpu));
+
+    video_click(&ctx, &mut dialog, &info, point);
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    video_click(&ctx, &mut dialog, &info, x264);
+    assert_eq!(dialog.settings.video.codec, VideoCodec::X264);
+    assert_eq!(dialog.settings.default_codec, None);
 }
 
 #[test]

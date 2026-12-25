@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::properties_panel::preview_combo;
+use crate::properties_panel::{preview_combo, preview_combo_open};
 use vv_core::{FrameIdx, Rational};
 use vv_media::{AudioCodec, HwDevice, VideoCodec, VideoSettings};
 
@@ -100,6 +100,7 @@ impl ExportDialog {
                 Some((&codec, _)) => {
                     self.encoder_pending = false;
                     self.settings.video = VideoSettings::for_codec(codec);
+                    self.settings.default_codec = Some(codec);
                 }
                 None => self.encoder_pending = false,
             }
@@ -284,6 +285,11 @@ impl ExportDialog {
                 if video.codec != before {
                     *video = VideoSettings::for_codec(video.codec);
                     self.encoder_pending = false;
+                }
+                // An open menu only previews the encoder under the pointer.
+                if self.settings.default_codec != Some(video.codec) && !preview_combo_open(ui.ctx())
+                {
+                    self.settings.default_codec = None;
                 }
                 ui.end_row();
 

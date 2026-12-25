@@ -42,6 +42,13 @@ pub enum MediaError {
     Ffmpeg(#[from] ffmpeg_next::Error),
     #[error("no video/audio stream found in {0}")]
     NoStream(String),
+    #[error("{encoder} cannot encode {width}×{height} video here ({reason})")]
+    VideoEncoder {
+        encoder: &'static str,
+        width: u32,
+        height: u32,
+        reason: String,
+    },
     #[error("operation cancelled")]
     Cancelled,
     #[error("I/O error: {0}")]
