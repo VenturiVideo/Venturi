@@ -1,7 +1,7 @@
 //! Proxy generation on a dedicated thread, one at a time: kept separate from
 //! `render_ahead`'s worker so it does not slow down playback decoding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -70,13 +70,34 @@ impl ProxyWorker {
         let worker_shared = Arc::clone(&shared);
         let worker = Worker::spawn(move |rx: mpsc::Receiver<Job>| {
             let shared = worker_shared;
-            while let Ok(job) = rx.recv() {
-                if !shared.wait_while_paused() {
+            let mut to_generate = VecDeque::new();
+            loop {
+                // Every waiting media is checked before the next generation,
+                // which can take minutes: an outdated proxy would be shown
+                // until then.
+                let received = if to_generate.is_empty() {
+                    rx.recv().ok()
+                } else {
+                    rx.try_recv().ok()
+                };
+                if shared.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                if vv_media::proxy::proxy_exists(job.content_hash, quality) {
-                    shared.set_state(job.content_hash, ProxyState::Ready);
+                if let Some(job) = received {
+                    vv_media::proxy::remove_outdated_proxy(&job.path, job.content_hash, quality);
+                    if vv_media::proxy::proxy_exists(job.content_hash, quality) {
+                        shared.set_state(job.content_hash, ProxyState::Ready);
+                    } else {
+                        shared.set_state(job.content_hash, ProxyState::Queued);
+                        to_generate.push_back(job);
+                    }
                     continue;
+                }
+                let Some(job) = to_generate.pop_front() else {
+                    return;
+                };
+                if !shared.wait_while_paused() {
+                    return;
                 }
                 shared.set_state(job.content_hash, ProxyState::Generating(0.0));
                 let total = job.duration_frames.max(1) as f32;
@@ -128,15 +149,13 @@ impl ProxyWorker {
             ) {
                 return;
             }
+            // Only the worker can tell whether an existing proxy is outdated.
             let state = if vv_media::proxy::proxy_exists(content_hash, self.quality) {
                 ProxyState::Ready
             } else {
                 ProxyState::Queued
             };
             states.insert(content_hash, state);
-            if state == ProxyState::Ready {
-                return;
-            }
         }
         self.worker.send(Job {
             path,

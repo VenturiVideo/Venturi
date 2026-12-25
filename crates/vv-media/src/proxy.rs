@@ -139,6 +139,13 @@ pub fn generate_proxy(
             return Err(crate::MediaError::Cancelled);
         }
         while let Some((_, frame)) = decoder.next_frame()? {
+            // The proxy stream carries a single tag.
+            if frame.transfer != first_frame.transfer {
+                return Err(crate::MediaError::NoStream(format!(
+                    "the transfer function changes within {}",
+                    source_path.display()
+                )));
+            }
             enc.write_frame(&frame)?;
             frames += 1;
             if !on_frame(frames) {
@@ -154,6 +161,24 @@ pub fn generate_proxy(
 
     std::fs::rename(&tmp_path, &final_path)?;
     Ok(final_path)
+}
+
+/// Deletes the proxy of an HDR source made before proxies carried the HDR tag:
+/// the preview would show other colors than the export. `true` if deleted.
+/// Opens the files: not for the UI thread.
+pub fn remove_outdated_proxy(source_path: &Path, content_hash: u64, quality: ProxyQuality) -> bool {
+    let proxy_path = proxy_path_for(content_hash, quality);
+    proxy_path.is_file()
+        && first_transfer(&proxy_path) == Some(Transfer::Sdr)
+        && first_transfer(source_path).is_some_and(|t| t != Transfer::Sdr)
+        && std::fs::remove_file(&proxy_path).is_ok()
+}
+
+/// From the first frame, like the tag `generate_proxy` writes: a new proxy is
+/// never outdated.
+fn first_transfer(path: &Path) -> Option<Transfer> {
+    let (_, frame) = Decoder::open(path).ok()?.next_frame().ok()??;
+    Some(frame.transfer)
 }
 
 /// Dimensions scaled preserving the aspect ratio, width at most `max_w`,
