@@ -101,12 +101,18 @@ impl ExportSettings {
     }
 
     fn x264_fallback(&self) -> vv_media::VideoSettings {
-        let mut video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::X264);
-        // The encoders of `VideoCodec::preferred` share x264's scale.
-        if self.video.quality != self.video.codec.default_quality() {
-            video.quality = self.video.quality;
+        let codec = vv_media::VideoCodec::X264;
+        // No `for_codec`: a new setting must not compile until it is handled here.
+        vv_media::VideoSettings {
+            codec,
+            preset: codec.default_preset().into(),
+            // The encoders of `VideoCodec::preferred` share x264's scale.
+            quality: if self.video.quality == self.video.codec.default_quality() {
+                codec.default_quality()
+            } else {
+                self.video.quality
+            },
         }
-        video
     }
 
     /// Reduced to even dimensions (required by the encoders' 4:2:0);
