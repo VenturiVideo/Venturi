@@ -797,6 +797,20 @@ fn needs_alias_free_pool(
     supported
 }
 
+// FFmpeg keeps the last supported profile from Baseline, Main, High for NV12.
+fn h264_profile(
+    supports: impl FnMut(&vk::native::StdVideoH264ProfileIdc) -> bool,
+) -> Option<vk::native::StdVideoH264ProfileIdc> {
+    use vk::native::*;
+    [
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH,
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN,
+        StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE,
+    ]
+    .into_iter()
+    .find(supports)
+}
+
 /// # Safety
 /// The FFmpeg Vulkan device and its instance must be live.
 unsafe fn h264_input_formats(
@@ -813,19 +827,37 @@ unsafe fn h264_input_formats(
             vk::PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR,
         >(get)
     };
-    let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default()
-        .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH);
-    let profiles = [vk::VideoProfileInfoKHR::default()
+    let physical = vk::PhysicalDevice::from_raw(device.phys_dev as u64);
+    let name = c"vkGetPhysicalDeviceVideoCapabilitiesKHR";
+    // SAFETY: the name and signature refer to the same entry point on this instance.
+    let capabilities = unsafe {
+        std::mem::transmute::<unsafe extern "C" fn(), vk::PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
+            device.get_proc_addr?(device.inst, name.as_ptr())?,
+        )
+    };
+    let profile = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(vk::VideoCodecOperationFlagsKHR::ENCODE_H264)
         .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
         .luma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8)
-        .push_next(&mut h264)];
+        .chroma_bit_depth(vk::VideoComponentBitDepthFlagsKHR::TYPE_8);
+    let idc = h264_profile(|&idc| {
+        let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(idc);
+        let mut encode = vk::VideoEncodeCapabilitiesKHR::default();
+        let mut codec = vk::VideoEncodeH264CapabilitiesKHR::default();
+        let mut caps = vk::VideoCapabilitiesKHR::default()
+            .push_next(&mut codec)
+            .push_next(&mut encode);
+        // SAFETY: both chains are live for the duration of the query.
+        unsafe {
+            capabilities(physical, &profile.push_next(&mut h264), &mut caps) == vk::Result::SUCCESS
+        }
+    })?;
+    let mut h264 = vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(idc);
+    let profiles = [profile.push_next(&mut h264)];
     let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
     let info = vk::PhysicalDeviceVideoFormatInfoKHR::default()
         .image_usage(usage)
         .push_next(&mut list);
-    let physical = vk::PhysicalDevice::from_raw(device.phys_dev as u64);
     let mut count = 0;
     // SAFETY: the profile chain and the output storage live through both calls.
     unsafe {

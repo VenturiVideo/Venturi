@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn h264_input_prefers_the_highest_profile_supported_for_nv12() {
+    use vk::native::*;
+    let high = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH;
+    let main = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_MAIN;
+    let baseline = StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_BASELINE;
+    assert_eq!(h264_profile(|_| true), Some(high));
+    assert_eq!(h264_profile(|&idc| idc != high), Some(main));
+    assert_eq!(h264_profile(|&idc| idc == baseline), Some(baseline));
+    assert_eq!(h264_profile(|_| false), None);
+}
+
+#[test]
 fn h264_pool_keeps_ffmpeg_defaults_unless_only_alias_is_unsupported() {
     use vk::{ImageCreateFlags as Flags, ImageUsageFlags as Usage};
     let usage = Usage::VIDEO_ENCODE_SRC_KHR | Usage::TRANSFER_DST;
