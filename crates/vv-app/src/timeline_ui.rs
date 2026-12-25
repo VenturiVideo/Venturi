@@ -153,6 +153,8 @@ pub struct TimelineState {
     /// Media shown in the timeline from the pool: their clips, and the
     /// compound clips containing them, stand out until cleared.
     pub highlight: Vec<vv_core::MediaId>,
+    /// A widget had the keyboard focus in the last frame.
+    had_focus: bool,
     marker_drag: Option<markers::MarkerDrag>,
     /// Markers moving with the clip selection, which is kept alongside:
     /// they count only as long as it stays the same.
@@ -461,6 +463,7 @@ impl Default for TimelineState {
             silence_preview: Vec::new(),
             reveal_in_pool_requested: None,
             highlight: Vec::new(),
+            had_focus: false,
             marker_drag: None,
             marker_selection: None,
             marker_editor: None,
@@ -2001,9 +2004,14 @@ pub fn show_timeline(
     // as a timeline of its own (see `VenturiApp::enter_compound_timeline`),
     // at the frame of it under the playhead.
     let mut enter_compound = None;
+    // egui drops the focus on Escape before the UI runs: only the focus of
+    // the last frame tells whether a text field took the key.
+    let has_focus = ui.memory(|m| m.focused().is_some());
+    let had_focus = std::mem::replace(&mut state.had_focus, has_focus);
     if !state.highlight.is_empty()
         && ui.input(|i| i.key_pressed(egui::Key::Escape))
-        && ui.memory(|m| m.focused().is_none())
+        && !had_focus
+        && !has_focus
     {
         state.highlight.clear();
     }
