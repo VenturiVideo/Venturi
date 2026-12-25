@@ -599,6 +599,7 @@ fn gray_frame() -> Arc<FrameYuv420> {
         chroma_height: 1,
         matrix: vv_core::ColorMatrix::Bt709,
         full_range: false,
+        transfer: vv_core::Transfer::Sdr,
         alpha: None,
     })
 }

@@ -295,6 +295,7 @@ impl EncoderFrames {
             size,
             vv_core::ColorMatrix::Bt709,
             false,
+            vv_core::Transfer::Sdr,
         ))
     }
 }

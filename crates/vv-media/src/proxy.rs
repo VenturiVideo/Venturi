@@ -6,7 +6,7 @@
 //! Global cache keyed by `content_hash`, not next to the project: it serves
 //! every project using the same file, even before saving.
 
-use crate::decode::{Chroma, ColorMatrix, Decoder};
+use crate::decode::{Chroma, ColorMatrix, Decoder, Transfer};
 use ffmpeg::Dictionary;
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::{self, Pixel};
@@ -131,6 +131,7 @@ pub fn generate_proxy(
             decoder.fps(),
             first_frame.matrix,
             first_frame.full_range,
+            first_frame.transfer,
         )?;
         enc.write_frame(&first_frame)?;
         let mut frames = 1u64;
@@ -187,6 +188,15 @@ fn to_ffmpeg_range(full_range: bool) -> color::Range {
     }
 }
 
+fn hdr_characteristic(transfer: Transfer) -> Option<ffmpeg::ffi::AVColorTransferCharacteristic> {
+    use ffmpeg::ffi::AVColorTransferCharacteristic::*;
+    match transfer {
+        Transfer::Sdr => None,
+        Transfer::Hlg => Some(AVCOL_TRC_ARIB_STD_B67),
+        Transfer::Pq => Some(AVCOL_TRC_SMPTE2084),
+    }
+}
+
 /// Proxy encoder: video only (preview audio comes from the originals),
 /// tuned for speed and not quality. Opposite goals to the export `Encoder`,
 /// hence not shared.
@@ -213,6 +223,7 @@ impl ProxyEncoder {
         fps: vv_core::Rational,
         matrix: ColorMatrix,
         full_range: bool,
+        transfer: Transfer,
     ) -> Result<Self, crate::MediaError> {
         let mut octx = format::output(path)?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -233,6 +244,14 @@ impl ProxyEncoder {
         ctx.set_frame_rate(Some(ffmpeg::Rational::new(fps.num, fps.den)));
         ctx.set_colorspace(to_ffmpeg_space(matrix));
         ctx.set_color_range(to_ffmpeg_range(full_range));
+        if let Some(trc) = hdr_characteristic(transfer) {
+            // ffmpeg-next has no setter for primaries/trc.
+            unsafe {
+                let raw = ctx.as_mut_ptr();
+                (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
+                (*raw).color_trc = trc;
+            }
+        }
         if global_header {
             ctx.set_flags(codec::Flags::GLOBAL_HEADER);
         }

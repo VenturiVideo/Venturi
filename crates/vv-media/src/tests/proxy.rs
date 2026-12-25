@@ -160,3 +160,26 @@ fn generate_proxy_keeps_the_colors_of_an_nv12_source() {
         "proxy U/V {u}/{v}, source {source_u}/{source_v}"
     );
 }
+
+/// Without the tag the proxy of an HDR clip would show other colors than the
+/// original.
+#[test]
+fn the_proxy_of_an_hdr_source_is_still_hdr() {
+    let dir = crate::test_support::TempDir::new("vv-media-proxy-test");
+    for (trc, expected, content_hash) in [
+        ("arib-std-b67", Transfer::Hlg, 0x4844_5201),
+        ("smpte2084", Transfer::Pq, 0x4844_5202),
+    ] {
+        let path = crate::test_support::bt2020_clip(&dir, trc);
+        let _ = std::fs::remove_file(proxy_path_for(content_hash, ProxyQuality::Medium));
+        let proxy_path = generate_proxy(&path, content_hash, ProxyQuality::Medium, &[], |_| true)
+            .expect("proxy generation failed");
+        let (_, frame) = Decoder::open(&proxy_path)
+            .unwrap()
+            .next_frame()
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.transfer, expected);
+        assert_eq!(frame.matrix, ColorMatrix::Bt2020);
+    }
+}

@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use vv_core::{BlendMode, ColorMatrix, ProcessingPrecision, Transform};
+use vv_core::{BlendMode, ColorMatrix, ProcessingPrecision, Transfer, Transform};
 use wgpu::util::DeviceExt;
 
 /// What leaves the compositor (preview, readback): the work textures are
@@ -43,6 +43,7 @@ const SOLID_PLACEHOLDER: YuvFrame<'static> = YuvFrame {
     chroma_height: 1,
     matrix: ColorMatrix::Bt601,
     full_range: true,
+    transfer: Transfer::Sdr,
     alpha: OPAQUE,
 };
 /// Placeholder for `YuvFrame::alpha` when the layer carries no real
@@ -65,6 +66,16 @@ fn shader_matrix_id(matrix: ColorMatrix) -> f32 {
     }
 }
 
+/// Transfer selector for the shader: must stay aligned with `hdr_to_sdr`
+/// in `transform.wgsl`.
+fn shader_transfer_id(transfer: Transfer) -> f32 {
+    match transfer {
+        Transfer::Sdr => 0.0,
+        Transfer::Hlg => 1.0,
+        Transfer::Pq => 2.0,
+    }
+}
+
 /// 8-bit YUV420 frame with the color metadata. Dense planes, no padding.
 #[derive(Clone, Copy)]
 pub struct YuvFrame<'a> {
@@ -80,6 +91,8 @@ pub struct YuvFrame<'a> {
     pub matrix: ColorMatrix,
     /// `true` = JPEG/full range (0-255), `false` = MPEG/limited range.
     pub full_range: bool,
+    /// An HDR one is converted to SDR where the YUV becomes RGB.
+    pub transfer: Transfer,
     /// Per-pixel coverage, not subsampled: a single byte (`&[255]`,
     /// see `SOLID_PLACEHOLDER`) for "opaque everywhere" (a decoded file
     /// has no alpha channel), otherwise `width`x`height` bytes like Y — see
@@ -2890,6 +2903,7 @@ impl Compositor {
             matches!(frame.chroma, YuvChroma::Interleaved(_)),
             frame.matrix,
             frame.full_range,
+            frame.transfer,
             transform,
             output,
             source_size,
@@ -2928,6 +2942,7 @@ impl Compositor {
             true,
             frame.matrix,
             frame.full_range,
+            frame.transfer,
             transform,
             output,
             source_size,
@@ -2949,6 +2964,7 @@ impl Compositor {
         interleaved: bool,
         matrix: ColorMatrix,
         full_range: bool,
+        transfer: Transfer,
         transform: &Transform,
         output: OutputFrame,
         source_size: (u32, u32),
@@ -2980,6 +2996,7 @@ impl Compositor {
         if interleaved {
             uniform.planes[0] = 1.0;
         }
+        uniform.planes[2] = shader_transfer_id(transfer);
         self.bind_group_for(
             [&y_view, &u_view, &v_view, &a_view, backdrop],
             &uniform,

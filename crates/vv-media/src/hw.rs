@@ -518,6 +518,7 @@ pub struct HwFrame {
     pub target: (u32, u32),
     pub matrix: vv_core::ColorMatrix,
     pub full_range: bool,
+    pub transfer: vv_core::Transfer,
 }
 
 // SAFETY: a refcounted AVFrame never written again; the Vulkan image's
@@ -531,6 +532,7 @@ impl HwFrame {
         target: (u32, u32),
         matrix: vv_core::ColorMatrix,
         full_range: bool,
+        transfer: vv_core::Transfer,
     ) -> Self {
         Self {
             width: frame.width(),
@@ -539,6 +541,7 @@ impl HwFrame {
             frame: reference(frame),
             matrix,
             full_range,
+            transfer,
         }
     }
 
