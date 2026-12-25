@@ -7,9 +7,9 @@ edition.workspace = true
 workspace = true
 
 [features]
-# The prebuilt ONNX Runtime comes in one build per GPU backend: at most one.
-parakeet-webgpu = ["dep:ort", "dep:ndarray", "dep:prost", "dep:ash", "ort/webgpu"]
-parakeet-cuda = ["dep:ort", "dep:ndarray", "dep:prost", "dep:ash", "ort/cuda"]
+# ONNX Runtime is loaded at run time for WebGPU and linked for CUDA: at most one.
+parakeet-webgpu = ["dep:ort", "dep:ndarray", "dep:prost", "dep:ash", "ort/load-dynamic"]
+parakeet-cuda = ["dep:ort", "dep:ndarray", "dep:prost", "dep:ash", "ort/cuda", "ort/download-binaries", "ort/copy-dylibs", "ort/tls-rustls"]
 
 [dependencies]
 # Same version as wgpu: reads the free video memory.
@@ -17,7 +17,7 @@ ash = { version = "0.38", optional = true }
 ndarray = { version = "0.17.2", optional = true }
 # default-features = false drops ort's default tls-native (openssl-sys),
 # which CI's Fedora container cannot build; the project uses rustls.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "api-31", "tls-rustls"], optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "api-31"], optional = true }
 # Same version as tract-onnx: encodes its graph for ONNX Runtime.
 prost = { version = "0.14", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
