@@ -43,6 +43,7 @@ const SOLID_PLACEHOLDER: YuvFrame<'static> = YuvFrame {
     chroma_height: 1,
     matrix: ColorMatrix::Bt601,
     full_range: true,
+    ten_bit: false,
     alpha: OPAQUE,
 };
 /// Placeholder for `YuvFrame::alpha` when the layer carries no real
@@ -54,6 +55,18 @@ const OPAQUE: &[u8] = &[255];
 const PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 /// Interleaved U/V plane (NV12), read as `.rg` in the shader.
 const UV_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
+/// Same, for the P010 planes of a `YuvFrame::ten_bit` frame: the 10-bit code
+/// in the top bits of a 16-bit word.
+const TEN_BIT_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Unorm;
+const TEN_BIT_UV_PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Unorm;
+
+pub(crate) fn plane_formats(ten_bit: bool) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
+    if ten_bit {
+        (TEN_BIT_PLANE_FORMAT, TEN_BIT_UV_PLANE_FORMAT)
+    } else {
+        (PLANE_FORMAT, UV_PLANE_FORMAT)
+    }
+}
 
 /// Matrix selector for the shader: must stay aligned with
 /// `kr_kb` in `transform.wgsl`.
@@ -65,7 +78,8 @@ fn shader_matrix_id(matrix: ColorMatrix) -> f32 {
     }
 }
 
-/// 8-bit YUV420 frame with the color metadata. Dense planes, no padding.
+/// YUV420 frame with the color metadata. Dense planes, no padding: 8-bit
+/// planes, or P010 ones when `ten_bit`.
 #[derive(Clone, Copy)]
 pub struct YuvFrame<'a> {
     pub y: &'a [u8],
@@ -80,6 +94,10 @@ pub struct YuvFrame<'a> {
     pub matrix: ColorMatrix,
     /// `true` = JPEG/full range (0-255), `false` = MPEG/limited range.
     pub full_range: bool,
+    /// `true` when Y and chroma are P010 (little-endian 16-bit words, the
+    /// value in the top 10 bits, chroma always interleaved) instead of
+    /// bytes; `alpha` is then never present.
+    pub ten_bit: bool,
     /// Per-pixel coverage, not subsampled: a single byte (`&[255]`,
     /// see `SOLID_PLACEHOLDER`) for "opaque everywhere" (a decoded file
     /// has no alpha channel), otherwise `width`x`height` bytes like Y — see
@@ -573,7 +591,9 @@ struct TransformUniform {
     /// (`blend_shader_id`). z: opacity of an adjustment layer, w: 1 if it is one,
     /// 2 if its source is already drawn through its transform.
     extra: [f32; 4],
-    /// x: 1 if U/V are interleaved in the U texture (NV12).
+    /// x: 1 if U/V are interleaved in the U texture (NV12). y: factor from
+    /// the sampled plane value to the `code / 255` scale of 8-bit planes
+    /// (1.0 for 8-bit, more for P010 — see `planes_bind_group`).
     planes: [f32; 4],
     /// Shader ids of the active filters, in order of application (see
     /// `filter_shader_id`); 0 = empty slot. `MAX_LAYER_FILTERS` in two vec4s
@@ -659,7 +679,7 @@ impl TransformUniform {
                 ]
             }),
             extra: [opacity.clamp(0.0, 1.0), blend_shader_id(blend), 0.0, 0.0],
-            planes: [0.0; 4],
+            planes: [0.0, 1.0, 0.0, 0.0],
             filters: pack_filter_slots(filters, |f| filter_shader_id(f.kind)),
             filter_params: pack_filter_slots(filters, |f| f.amount),
             filter_extra: filter_extra(filters),
@@ -1224,6 +1244,12 @@ pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     .or_worse_values_from(&adapter.limits())
 }
 
+/// What a device needs for `YuvFrame::ten_bit` (P010 planes): the 16-bit
+/// norm formats the adapter offers.
+pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+}
+
 impl Compositor {
     /// `adapter`: the one `device` comes from, asked which work format it
     /// supports.
@@ -1472,6 +1498,7 @@ impl Compositor {
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("vv-render headless device"),
                     required_limits: device_limits(&adapter),
+                    required_features: optional_features(&adapter),
                     ..Default::default()
                 })
                 .await
@@ -1479,6 +1506,14 @@ impl Compositor {
             (adapter, device)
         });
         Self::new(&adapter, Arc::new(device), Arc::new(queue), precision)
+    }
+
+    /// `true` when the device can sample the P010 planes of a
+    /// `YuvFrame::ten_bit` frame.
+    pub fn takes_ten_bit(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
     }
 
     /// Like `render_layers`, but dense I420 BT.709 limited: doing the conversion on
@@ -2865,14 +2900,15 @@ impl Compositor {
         backdrop: &wgpu::TextureView,
         masks: &[vv_core::MaskValue],
     ) -> wgpu::BindGroup {
-        let y_texture = self.plane_texture(frame.y, frame.width, frame.height);
+        let (y_format, uv_format) = plane_formats(frame.ten_bit);
+        let y_texture = self.texture_with(frame.y, frame.width, frame.height, y_format);
         let (u_texture, v_texture) = match frame.chroma {
             YuvChroma::Planar { u, v } => (
                 self.plane_texture(u, frame.chroma_width, frame.chroma_height),
                 self.plane_texture(v, frame.chroma_width, frame.chroma_height),
             ),
             YuvChroma::Interleaved(uv) => (
-                self.texture_with(uv, frame.chroma_width, frame.chroma_height, UV_PLANE_FORMAT),
+                self.texture_with(uv, frame.chroma_width, frame.chroma_height, uv_format),
                 self.plane_texture(&[128], 1, 1),
             ),
         };
@@ -2979,6 +3015,15 @@ impl Compositor {
         );
         if interleaved {
             uniform.planes[0] = 1.0;
+        }
+        if y.format() == TEN_BIT_PLANE_FORMAT {
+            // The P010 word holds the 10-bit code in its top bits: bring the
+            // sample back to the `code / 255` scale of 8-bit planes.
+            uniform.planes[1] = if full_range {
+                65535.0 / 65472.0
+            } else {
+                65535.0 / 65280.0
+            };
         }
         self.bind_group_for(
             [&y_view, &u_view, &v_view, &a_view, backdrop],

@@ -9,7 +9,7 @@ pub mod video_interop;
 
 pub use compositor::{
     Compositor, Layer, LayerContent, OutputFrame, PooledTexture, YuvChroma, YuvFrame,
-    device_limits, fit_output_size, take_copy_time,
+    device_limits, fit_output_size, optional_features, take_copy_time,
 };
 pub use scopes::{ScopeKind, Scopes};
 pub use video_interop::GpuYuvFrame;

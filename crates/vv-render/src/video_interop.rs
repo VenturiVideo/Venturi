@@ -273,11 +273,13 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         enabled = args.extensions.clone();
     });
     let limits = crate::device_limits(&adapter);
+    let features = (adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12)
+        | crate::optional_features(&adapter);
     // SAFETY: the callback only adds extensions, queues and features the
     // adapter reported.
     let open = unsafe {
         hal_adapter.open_with_callback(
-            adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
+            features,
             &limits,
             &wgpu::MemoryHints::Performance,
             Some(callback),
@@ -297,7 +299,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
             open,
             &wgpu::DeviceDescriptor {
                 label: Some("vv-render video device"),
-                required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
+                required_features: features,
                 required_limits: limits,
                 ..Default::default()
             },
@@ -347,8 +349,8 @@ fn video_caps(instance: &ash::Instance, physical: vk::PhysicalDevice, count: usi
         .collect()
 }
 
-/// The 8-bit NV12 planes of a decoded frame, on the GPU: Y in `R8Unorm`,
-/// interleaved chroma in `Rg8Unorm`. The textures go back to their
+/// The planes of a decoded frame, on the GPU: Y and interleaved chroma, in
+/// the formats of `compositor::plane_formats`. The textures go back to their
 /// importer's pool on drop.
 pub struct GpuYuvFrame {
     planes: Option<(wgpu::Texture, wgpu::Texture)>,
@@ -612,7 +614,7 @@ impl FrameImporter {
         let scaler = self.scaler.get_or_init(|| Scaler::new(&self.device));
         let (width, height) = size;
         let (tw, th) = (target.0.clamp(1, width), target.1.clamp(1, height));
-        let (y, uv) = self.planes(tw, th);
+        let (y, uv) = self.planes(tw, th, false);
         let wrapped_size = wgpu::Extent3d {
             width,
             height,
@@ -793,15 +795,19 @@ impl FrameImporter {
         }
     }
 
-    fn planes(&self, width: u32, height: u32) -> (wgpu::Texture, wgpu::Texture) {
+    fn planes(&self, width: u32, height: u32, ten_bit: bool) -> (wgpu::Texture, wgpu::Texture) {
+        let (y_format, uv_format) = crate::compositor::plane_formats(ten_bit);
         let mut pool = self.pool.lock().unwrap();
         if let Some(i) = pool
             .iter()
-            .position(|(y, _)| y.width() == width && y.height() == height)
+            .position(|(y, _)| y.width() == width && y.height() == height && y.format() == y_format)
         {
             return pool.swap_remove(i);
         }
         drop(pool);
+        let copied = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
+        // `import_now` draws into the 8-bit ones; wgpu refuses it on 16-bit
+        // norm formats.
         let plane = |width, height, format| {
             self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("vv-render imported plane"),
@@ -814,23 +820,22 @@ impl FrameImporter {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: if ten_bit {
+                    copied
+                } else {
+                    copied | wgpu::TextureUsages::RENDER_ATTACHMENT
+                },
                 view_formats: &[],
             })
         };
         let planes = (
-            plane(width, height, wgpu::TextureFormat::R8Unorm),
-            plane(
-                width.div_ceil(2),
-                height.div_ceil(2),
-                wgpu::TextureFormat::Rg8Unorm,
-            ),
+            plane(width, height, y_format),
+            plane(width.div_ceil(2), height.div_ceil(2), uv_format),
         );
         // Written once by wgpu: else it sees them uninitialized and clears
         // them on first use, over the copy it does not know about.
-        for (texture, bytes_per_texel) in [(&planes.0, 1), (&planes.1, 2)] {
+        for texture in [&planes.0, &planes.1] {
+            let bytes_per_texel = texture.format().block_copy_size(None).unwrap();
             let size = texture.size();
             self.queue.write_texture(
                 texture.as_image_copy(),
@@ -846,9 +851,10 @@ impl FrameImporter {
         planes
     }
 
-    /// `image`: an 8-bit NV12 image of one memory plane, at least
-    /// `width` x `height`. Returns at once: the copy runs on the queue,
-    /// before whatever is submitted after it.
+    /// `image`: an NV12 image of one memory plane, P010 if `ten_bit` (only
+    /// with `optional_features` on the device), at least `width` x `height`.
+    /// Returns at once: the copy runs on the queue, before whatever is
+    /// submitted after it.
     ///
     /// # Safety
     /// `image` must be such an image of this device, shared by its queue
@@ -862,8 +868,9 @@ impl FrameImporter {
         height: u32,
         matrix: vv_core::ColorMatrix,
         full_range: bool,
+        ten_bit: bool,
     ) -> GpuYuvFrame {
-        let (y, uv) = self.planes(width, height);
+        let (y, uv) = self.planes(width, height, ten_bit);
         let mut transition = self.device.create_command_encoder(&Default::default());
         transition.transition_resources(
             std::iter::empty(),
@@ -1133,6 +1140,7 @@ impl FrameImporter {
         _height: u32,
         _matrix: vv_core::ColorMatrix,
         _full_range: bool,
+        _ten_bit: bool,
     ) -> GpuYuvFrame {
         unreachable!("no FrameImporter on macOS")
     }

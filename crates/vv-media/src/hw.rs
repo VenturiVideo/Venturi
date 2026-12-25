@@ -194,12 +194,14 @@ pub(crate) struct HwState {
 /// Sets up `ctx` for the first of `devices` that the codec supports and
 /// that opens. FFmpeg's default `get_format` picks the HW format of the
 /// device in `hw_device_ctx`, and a software one if the hwaccel refuses.
+/// `ten_bit`: whether the decoder can leave P010 frames on a shared device.
 ///
 /// # Safety
 /// `ctx` must be a valid decoder context not opened yet.
 pub(crate) unsafe fn attach(
     ctx: *mut ffi::AVCodecContext,
     devices: &[HwDevice],
+    ten_bit: bool,
 ) -> Option<HwState> {
     let codec = unsafe { ffi::avcodec_find_decoder((*ctx).codec_id) };
     if codec.is_null() {
@@ -210,14 +212,16 @@ pub(crate) unsafe fn attach(
     for device in devices {
         // Anything else would be downloaded, on the queue the sharer submits
         // to without FFmpeg's lock (the UI's).
-        if matches!(device, HwDevice::VulkanShared(_))
-            && !matches!(
-                stream_format,
-                ffi::AVPixelFormat::AV_PIX_FMT_YUV420P
-                    | ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
-                    | ffi::AVPixelFormat::AV_PIX_FMT_NV12
-            )
-        {
+        let stays_on_gpu = match stream_format {
+            ffi::AVPixelFormat::AV_PIX_FMT_YUV420P
+            | ffi::AVPixelFormat::AV_PIX_FMT_YUVJ420P
+            | ffi::AVPixelFormat::AV_PIX_FMT_NV12 => true,
+            ffi::AVPixelFormat::AV_PIX_FMT_YUV420P10LE | ffi::AVPixelFormat::AV_PIX_FMT_P010LE => {
+                ten_bit
+            }
+            _ => false,
+        };
+        if matches!(device, HwDevice::VulkanShared(_)) && !stays_on_gpu {
             continue;
         }
         let Some(pix_fmt) = hw_pix_fmt(codec, device.device_type()) else {
@@ -259,18 +263,18 @@ fn hw_pix_fmt(
     None
 }
 
-/// A Vulkan frame of 8-bit NV12 in a single image, what
-/// `HwFrame::lock_vulkan` hands out.
-pub(crate) fn is_single_nv12_vulkan(frame: &ffmpeg::frame::Video) -> bool {
+/// The software format of a Vulkan frame in a single image, what
+/// `HwFrame::lock_vulkan` hands out; `None` for any other frame.
+pub(crate) fn single_vulkan_format(frame: &ffmpeg::frame::Video) -> Option<ffi::AVPixelFormat> {
     // SAFETY: plain field reads of a valid frame and of its frames context.
     unsafe {
         let raw = frame.as_ptr();
         if (*raw).format != ffi::AVPixelFormat::AV_PIX_FMT_VULKAN as i32 {
-            return false;
+            return None;
         }
         let frames = &*((*(*raw).hw_frames_ctx).data as *const ffi::AVHWFramesContext);
         let vkf = (*raw).data[0] as *const ffi::AVVkFrame;
-        frames.sw_format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 && (*vkf).img[1] == 0
+        ((*vkf).img[1] == 0).then_some(frames.sw_format)
     }
 }
 
@@ -518,6 +522,8 @@ pub struct HwFrame {
     pub target: (u32, u32),
     pub matrix: vv_core::ColorMatrix,
     pub full_range: bool,
+    /// P010 instead of NV12.
+    pub ten_bit: bool,
 }
 
 // SAFETY: a refcounted AVFrame never written again; the Vulkan image's
@@ -531,6 +537,7 @@ impl HwFrame {
         target: (u32, u32),
         matrix: vv_core::ColorMatrix,
         full_range: bool,
+        ten_bit: bool,
     ) -> Self {
         Self {
             width: frame.width(),
@@ -539,6 +546,7 @@ impl HwFrame {
             frame: reference(frame),
             matrix,
             full_range,
+            ten_bit,
         }
     }
 

@@ -248,10 +248,13 @@ impl ActiveClipDecoder {
         is_image: bool,
         hw: &[vv_media::HwDevice],
         importer: Option<&FrameImporter>,
+        ten_bit: bool,
     ) -> Result<Self, ExportError> {
         // `Decoder::open` on an image would hit EOF after the first frame.
         let mut decoder = if is_image {
             vv_media::Decoder::open_image(path)
+        } else if ten_bit {
+            vv_media::Decoder::open_ten_bit(path, hw, vv_media::HwPriority::Normal)
         } else {
             vv_media::Decoder::open_with(path, hw, vv_media::HwPriority::Normal)
         }
@@ -342,7 +345,7 @@ fn import(
         semaphore: state.semaphore,
         semaphore_value: state.semaphore_value,
     };
-    // SAFETY: an 8-bit NV12 image of the importer's device (the decoder was
+    // SAFETY: an NV12 or P010 image of the importer's device (the decoder was
     // opened on it), locked with its state; FFmpeg reuses it only after
     // the semaphore value the copy signals.
     Ok(unsafe {
@@ -352,6 +355,7 @@ fn import(
             frame.height,
             frame.matrix,
             frame.full_range,
+            frame.ten_bit,
         )
     })
 }
@@ -463,6 +467,11 @@ pub fn import_now(
     importer: &FrameImporter,
     frame: &Arc<vv_media::HwFrame>,
 ) -> Result<vv_render::GpuYuvFrame, ExportError> {
+    if frame.ten_bit {
+        return Err(ExportError::failed(
+            "10-bit frames cannot be scaled on the GPU",
+        ));
+    }
     let mut lock = frame
         .lock_vulkan()
         .ok_or_else(|| ExportError::failed("decoded frame is not a single Vulkan image"))?;
@@ -505,6 +514,8 @@ struct StreamingFrameProvider {
     /// HW frames downloaded since the last `take_transfer_time`.
     transfer_time: std::time::Duration,
     importer: Option<FrameImporter>,
+    /// Whether the compositor takes `YuvFrame::ten_bit` (P010 planes).
+    ten_bit: bool,
 }
 
 impl StreamingFrameProvider {
@@ -573,6 +584,7 @@ impl FrameProvider for StreamingFrameProvider {
                 is_image,
                 &self.hw,
                 self.importer.as_ref(),
+                self.ten_bit,
             )?),
         };
         let frame = decoder.advance_to(source_frame, self.importer.as_ref())?;
@@ -744,6 +756,7 @@ pub fn export_timeline(
             let mut provider = StreamingFrameProvider {
                 hw,
                 importer,
+                ten_bit: compositor.takes_ten_bit(),
                 ..Default::default()
             };
             for frame in decode_range {

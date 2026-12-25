@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame_provider::OwnedContent;
 use vv_core::ClipSource;
 use vv_core::{Clip, Keyframed, Rgba, Track, TrackKind};
 use vv_media::test_support::TempDir;
@@ -29,7 +30,7 @@ fn custom_export_stretches_high_precision_color_without_an_extra_quantization() 
     settings.aspect = AspectMode::Stretch;
     for value in [0.1234, 0.2003, 0.5011] {
         let layers = vec![OwnedLayer {
-            content: crate::frame_provider::OwnedContent::Solid(Rgba::gray(value)),
+            content: OwnedContent::Solid(Rgba::gray(value)),
             transform: Default::default(),
             opacity: 1.0,
             filters: Vec::new(),
@@ -113,7 +114,7 @@ fn custom_export_checks_output_and_required_intermediates_against_device_limits(
 
 fn custom_export_layers() -> Vec<OwnedLayer> {
     let solid = |color, transform| OwnedLayer {
-        content: crate::frame_provider::OwnedContent::Solid(color),
+        content: OwnedContent::Solid(color),
         transform,
         opacity: 1.0,
         filters: Vec::new(),
@@ -1686,8 +1687,44 @@ fn bench_export_copies() {
 /// (no Vulkan video decode; on Intel it needs `ANV_DEBUG=video-decode`).
 #[test]
 fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
-    let (project, timeline_id) =
-        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 12);
+    assert_zero_copy_matches_the_download(&bench_clips()[..1], false);
+}
+
+/// Skipped as the test above, and without 16-bit textures, a 10-bit libx265 or
+/// H.265 decoding on the GPU.
+#[test]
+fn zero_copy_decode_of_ten_bits_composes_the_same_pixels_as_the_download() {
+    // An 8-bit build of libx265 is listed too, and would encode in 8 bits.
+    let encoder = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-h", "encoder=libx265"])
+        .output()
+        .expect("ffmpeg CLI not found");
+    if !String::from_utf8_lossy(&encoder.stdout).contains("yuv420p10le") {
+        eprintln!("no 10-bit libx265 in the ffmpeg CLI: skipped");
+        return;
+    }
+    let dir = TempDir::new("vv-zero-copy-ten-bit");
+    let path = dir.join("ten-bit.mkv");
+    vv_media::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=30:duration=1",
+            "-c:v",
+            "libx265",
+            "-x265-params",
+            "log-level=error",
+            "-pix_fmt",
+            "yuv420p10le",
+        ],
+        &path,
+    );
+    assert_zero_copy_matches_the_download(&[path], true);
+}
+
+fn assert_zero_copy_matches_the_download(clips: &[std::path::PathBuf], ten_bit: bool) {
+    let (project, timeline_id) = precision_bench_project("plain", clips, (1920, 1080), 12);
     let timeline = &project.timelines[timeline_id];
     let vulkan = [vv_media::HwDevice::Vulkan(None)];
     let Some((compositor, importer, hw)) =
@@ -1696,8 +1733,13 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
         eprintln!("no zero-copy decode here: skipped");
         return;
     };
+    if ten_bit && !compositor.takes_ten_bit() {
+        eprintln!("no 16-bit textures here: skipped");
+        return;
+    }
     let output = vv_render::OutputFrame::exact(1920, 1080);
     let render = |provider: &mut StreamingFrameProvider| -> Vec<Vec<u8>> {
+        let on_gpu = provider.importer.is_some();
         (0..12)
             .map(|frame| {
                 let layers = decode_video_frame(
@@ -1709,21 +1751,38 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
                     (1920, 1080),
                 )
                 .unwrap();
+                // A fallback to software would give the same pixels.
+                let kept = layers.iter().any(|layer| match &layer.content {
+                    OwnedContent::Video { frame, .. } => !on_gpu && frame.ten_bit == ten_bit,
+                    OwnedContent::GpuVideo { frame, .. } => {
+                        let deep = frame.y().format() == vv_render::wgpu::TextureFormat::R16Unorm;
+                        on_gpu && deep == ten_bit
+                    }
+                    _ => false,
+                });
+                assert!(kept, "frame {frame}: not decoded as asked");
                 compose_video_frame(&compositor, &layers, output)
             })
             .collect()
     };
     let mut downloaded = StreamingFrameProvider {
         hw: hw.clone(),
+        ten_bit,
         ..Default::default()
     };
     let mut zero_copy = StreamingFrameProvider {
         hw,
         importer: Some(importer),
+        ten_bit,
         ..Default::default()
     };
     let expected = render(&mut downloaded);
-    assert!(downloaded.take_transfer_time() > std::time::Duration::ZERO);
+    let on_gpu = downloaded.take_transfer_time() > std::time::Duration::ZERO;
+    if ten_bit && !on_gpu {
+        eprintln!("no 10-bit H.265 decode on this GPU: skipped");
+        return;
+    }
+    assert!(on_gpu);
     let got = render(&mut zero_copy);
     assert_eq!(zero_copy.take_transfer_time(), std::time::Duration::ZERO);
     for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {

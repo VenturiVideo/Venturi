@@ -5405,6 +5405,7 @@ fn main() -> eframe::Result<()> {
             device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
                 label: Some("egui wgpu device"),
                 required_limits: vv_render::device_limits(adapter),
+                required_features: vv_render::optional_features(adapter),
                 ..Default::default()
             }),
             ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()

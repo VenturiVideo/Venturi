@@ -37,7 +37,8 @@ pub enum DecodedFrame {
     Gpu(Arc<crate::hw::HwFrame>),
 }
 
-/// 8-bit YUV 4:2:0 frame, dense planes (no row padding).
+/// YUV 4:2:0 frame, dense planes (no row padding): 8-bit planes, or P010
+/// ones when `ten_bit`.
 #[derive(Clone)]
 pub struct FrameYuv420 {
     pub width: u32,
@@ -52,6 +53,10 @@ pub struct FrameYuv420 {
     pub matrix: ColorMatrix,
     /// `true` = full range (0-255), `false` = limited (16-235/240), the norm.
     pub full_range: bool,
+    /// `true` when Y and chroma are P010 (little-endian 16-bit words, the
+    /// value in the top 10 bits, chroma always interleaved) instead of
+    /// bytes; `alpha` is then never present.
+    pub ten_bit: bool,
     /// Per-pixel coverage (`width`x`height`, not subsampled, *straight*
     /// non-premultiplied alpha): `Some` when the source format has an alpha
     /// channel (`format_has_alpha`), `None` when it is opaque. A PNG with
@@ -62,6 +67,14 @@ pub struct FrameYuv420 {
 }
 
 impl FrameYuv420 {
+    fn sample(&self, plane: &[u8], byte: usize) -> u8 {
+        if self.ten_bit {
+            plane[2 * byte + 1]
+        } else {
+            plane[byte]
+        }
+    }
+
     /// Bytes used by the planes.
     pub fn byte_len(&self) -> usize {
         let chroma = match &self.chroma {
@@ -75,8 +88,8 @@ impl FrameYuv420 {
     pub fn chroma_at(&self, x: usize, y: usize) -> (u8, u8) {
         let i = y * self.chroma_width as usize + x;
         match &self.chroma {
-            Chroma::Planar { u, v } => (u[i], v[i]),
-            Chroma::Interleaved(uv) => (uv[2 * i], uv[2 * i + 1]),
+            Chroma::Planar { u, v } => (self.sample(u, i), self.sample(v, i)),
+            Chroma::Interleaved(uv) => (self.sample(uv, 2 * i), self.sample(uv, 2 * i + 1)),
         }
     }
 
@@ -94,7 +107,7 @@ impl FrameYuv420 {
             ColorMatrix::Bt2020 => (0.2627, 0.0593),
         };
         let kg = 1.0 - kr - kb;
-        let luma = self.y[y * self.width as usize + x] as f32;
+        let luma = self.sample(&self.y, y * self.width as usize + x) as f32;
         let (u, v) = self.chroma_at(cx, cy);
         let (u, v) = (u as f32 - 128.0, v as f32 - 128.0);
         let (luma, u, v) = if self.full_range {
@@ -177,6 +190,8 @@ pub struct Decoder {
     held: Option<DecodedFrame>,
     hw: Option<crate::hw::HwState>,
     keep_on_gpu: bool,
+    /// See `open_ten_bit`.
+    keep_ten_bits: bool,
     _hw_lease: Option<crate::hw::Lease>,
     transfer_time: Duration,
     /// Keyframe last read with no seek since: the next one measures a GOP.
@@ -201,7 +216,18 @@ impl Decoder {
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
     ) -> Result<Self, crate::MediaError> {
-        Self::open_with_threads(path, hw, priority, 0)
+        Self::open_with_threads(path, hw, priority, 0, false)
+    }
+
+    /// Like `open_with`, but the frames of sources deeper than 8 bits come
+    /// out as `FrameYuv420::ten_bit` (or `HwFrame::ten_bit`), except those
+    /// with an alpha channel and the RGB ones.
+    pub fn open_ten_bit(
+        path: &Path,
+        hw: &[crate::hw::HwDevice],
+        priority: crate::hw::HwPriority,
+    ) -> Result<Self, crate::MediaError> {
+        Self::open_with_threads(path, hw, priority, 0, true)
     }
 
     /// `software_threads`: 0 = one per core. Tests pin it so that what
@@ -211,6 +237,7 @@ impl Decoder {
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
         software_threads: usize,
+        keep_ten_bits: bool,
     ) -> Result<Self, crate::MediaError> {
         crate::probe::ensure_init();
 
@@ -236,7 +263,9 @@ impl Decoder {
         let hw = lease
             .as_ref()
             // SAFETY: the context is not opened yet.
-            .and_then(|_| unsafe { crate::hw::attach(decoder_ctx.as_mut_ptr(), hw) });
+            .and_then(|_| unsafe {
+                crate::hw::attach(decoder_ctx.as_mut_ptr(), hw, keep_ten_bits)
+            });
         let lease = lease.filter(|_| hw.is_some());
         // Multithreaded decode: a seek decodes from the last keyframe up to
         // the target, in parallel it is much faster.
@@ -265,6 +294,7 @@ impl Decoder {
             held: None,
             hw,
             keep_on_gpu: false,
+            keep_ten_bits,
             _hw_lease: lease,
             transfer_time: Duration::ZERO,
             last_keyframe_read: None,
@@ -550,7 +580,8 @@ impl Decoder {
         (secs * self.fps.as_f64()).round() as FrameIdx
     }
 
-    /// 8-bit Vulkan frames of a `HwDevice::VulkanShared` come out of
+    /// NV12 Vulkan frames of a `HwDevice::VulkanShared`, and P010 ones after
+    /// `open_ten_bit`, come out of
     /// `next_any_frame` as they are, without the download to system memory,
     /// at full size: `HwFrame::target` carries `set_max_size`.
     pub fn set_keep_on_gpu(&mut self, keep: bool) {
@@ -670,7 +701,13 @@ impl Decoder {
         );
         crate::hw::mark_failed(&self.path);
         let (transfer_time, observed_gop) = (self.transfer_time, self.observed_gop);
-        *self = Self::open(&self.path)?;
+        *self = Self::open_with_threads(
+            &self.path,
+            &[],
+            crate::hw::HwPriority::Normal,
+            0,
+            self.keep_ten_bits,
+        )?;
         self.transfer_time = transfer_time;
         self.observed_gop = observed_gop;
         Ok(())
@@ -778,11 +815,19 @@ impl Decoder {
             self.hw.as_ref().map(|hw| &hw.device),
             Some(crate::hw::HwDevice::VulkanShared(_))
         );
-        if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
+        let ten_bit = match crate::hw::single_vulkan_format(decoded) {
+            Some(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NV12) => Some(false),
+            Some(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_P010LE) if self.keep_ten_bits => Some(true),
+            _ => None,
+        };
+        if self.keep_on_gpu
+            && shared
+            && let Some(ten_bit) = ten_bit
+        {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
             let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
-            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range);
+            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range, ten_bit);
             return Ok(DecodedFrame::Gpu(Arc::new(frame)));
         }
         Ok(DecodedFrame::Cpu(self.convert(decoded)?))
@@ -809,8 +854,14 @@ impl Decoder {
             && (decoded.color_range() == color::Range::JPEG
                 || without_deprecated_range(format) != format);
         decoded.set_format(without_deprecated_range(format));
-        let frame =
-            yuv420_from_decoded(&mut self.scaler, decoded, matrix, full_range, self.max_size)?;
+        let frame = yuv420_from_decoded(
+            &mut self.scaler,
+            decoded,
+            matrix,
+            full_range,
+            self.max_size,
+            self.keep_ten_bits,
+        )?;
         Ok(Arc::new(frame))
     }
 }
@@ -821,6 +872,13 @@ impl Decoder {
 fn format_flags(format: Pixel) -> u64 {
     match format.descriptor() {
         Some(descriptor) => unsafe { (*descriptor.as_ptr()).flags },
+        None => 0,
+    }
+}
+
+fn format_depth(format: Pixel) -> i32 {
+    match format.descriptor() {
+        Some(descriptor) => unsafe { (*descriptor.as_ptr()).comp[0].depth },
         None => 0,
     }
 }
@@ -839,10 +897,13 @@ fn format_is_rgb(format: Pixel) -> bool {
 
 /// The format to scale to: YUVA420P preserves the alpha in the fourth plane,
 /// YUV420P would throw it away. Semi-planar sources (hwaccel frames) stay
-/// semi-planar, the 10-bit ones only lose their bits.
-fn target_format(source: Pixel) -> Pixel {
+/// semi-planar; the 10-bit ones are dithered down to 8-bit by sws, unless
+/// `keep_ten_bits` keeps them P010.
+fn target_format(source: Pixel, keep_ten_bits: bool) -> Pixel {
     if format_has_alpha(source) {
         Pixel::YUVA420P
+    } else if keep_ten_bits && !format_is_rgb(source) && format_depth(source) > 8 {
+        Pixel::P010LE
     } else if matches!(source, Pixel::NV12 | Pixel::P010LE | Pixel::P016LE) {
         Pixel::NV12
     } else {
@@ -878,18 +939,18 @@ pub(crate) fn fitted_size((width, height): (u32, u32), max: Option<(u32, u32)>) 
     (even(width), even(height))
 }
 
-/// The scaler converting `frame` to its target format and `size`, rebuilt
-/// when either side changes.
 fn scaler_for<'a>(
     scaler: &'a mut Option<Scaler>,
     frame: &ffmpeg::frame::Video,
     size: (u32, u32),
+    target: Pixel,
 ) -> Result<&'a mut Scaler, crate::MediaError> {
     let fits = scaler.as_ref().is_some_and(|s| {
         let (input, output) = (s.input(), s.output());
         input.format == frame.format()
             && input.width == frame.width()
             && input.height == frame.height()
+            && output.format == target
             && (output.width, output.height) == size
     });
     if !fits {
@@ -897,7 +958,7 @@ fn scaler_for<'a>(
             frame.format(),
             frame.width(),
             frame.height(),
-            target_format(frame.format()),
+            target,
             size.0,
             size.1,
             Flags::BILINEAR,
@@ -912,28 +973,30 @@ fn yuv420_from_decoded(
     matrix: ColorMatrix,
     full_range: bool,
     max_size: Option<(u32, u32)>,
+    keep_ten_bits: bool,
 ) -> Result<FrameYuv420, crate::MediaError> {
     let size = fitted_size((decoded.width(), decoded.height()), max_size);
+    let target = target_format(decoded.format(), keep_ten_bits);
     // Already in the target format and size (most camera and screen
     // recordings): sws would only copy the planes once more, on the thread
     // feeding the decoder.
     let converted;
-    let scaled = if decoded.format() == target_format(decoded.format())
-        && size == (decoded.width(), decoded.height())
-    {
+    let scaled = if decoded.format() == target && size == (decoded.width(), decoded.height()) {
         decoded
     } else {
         let mut frame = ffmpeg::frame::Video::empty();
-        scaler_for(scaler, decoded, size)?.run(decoded, &mut frame)?;
+        scaler_for(scaler, decoded, size, target)?.run(decoded, &mut frame)?;
         converted = frame;
         &converted
     };
 
-    let interleaved = scaled.format() == Pixel::NV12;
+    let ten_bit = scaled.format() == Pixel::P010LE;
+    let interleaved = matches!(scaled.format(), Pixel::NV12 | Pixel::P010LE);
+    let sample_bytes = if ten_bit { 2 } else { 1 };
     // Rows may carry padding (decoder or sws): each plane is recompacted.
     let pack_plane = |index: usize| -> Vec<u8> {
         let samples = if interleaved && index == 1 { 2 } else { 1 };
-        let w = scaled.plane_width(index) as usize * samples;
+        let w = scaled.plane_width(index) as usize * samples * sample_bytes;
         let h = scaled.plane_height(index) as usize;
         let stride = scaled.stride(index);
         let plane = scaled.data(index);
@@ -970,6 +1033,7 @@ fn yuv420_from_decoded(
         chroma_height: scaled.plane_height(1),
         matrix,
         full_range,
+        ten_bit,
         alpha,
     })
 }
