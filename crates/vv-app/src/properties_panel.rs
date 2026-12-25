@@ -1429,6 +1429,22 @@ pub(crate) fn preview_combo<T>(
 where
     T: Clone + PartialEq + Send + Sync + 'static,
 {
+    preview_combo_action(ui, id_salt, value, items, width, height, disabled_hint).0
+}
+
+/// A click can confirm the current item without changing the value.
+pub(crate) fn preview_combo_action<T>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut T,
+    items: &[(T, String, bool)],
+    width: Option<f32>,
+    height: Option<f32>,
+    disabled_hint: Option<&str>,
+) -> (bool, bool)
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
     let button_id = ui.make_persistent_id(egui::IdSalt::new(id_salt));
     let original_id = button_id.with("preview_original");
     let was_open = egui::ComboBox::is_open(ui.ctx(), button_id);
@@ -1522,7 +1538,7 @@ where
         }
     }
 
-    *value != before
+    (*value != before, confirmed)
 }
 
 /// The lock holding the two zoom axes together.

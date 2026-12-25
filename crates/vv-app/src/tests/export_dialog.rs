@@ -47,6 +47,7 @@ fn label_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
     output
         .shapes
         .iter()
+        .rev()
         .find_map(|shape| find(&shape.shape, label))
         .unwrap_or_else(|| panic!("label {label:?} is not visible"))
 }
@@ -313,7 +314,7 @@ fn preferred_dialog_switches_to_a_gpu_encoder_only_once_it_passed_its_check() {
 }
 
 #[test]
-fn an_encoder_is_the_default_one_until_another_is_picked_not_just_previewed() {
+fn previewing_an_encoder_keeps_the_default_until_a_choice_is_confirmed() {
     let info = TimelineInfo {
         resolution: (1920, 1080),
         fps: Rational::new(25, 1),
@@ -362,6 +363,21 @@ fn an_encoder_is_the_default_one_until_another_is_picked_not_just_previewed() {
         VideoSettings::for_codec(VideoCodec::X264)
     );
     assert_eq!(dialog.settings.default_codec, None);
+
+    // Use x264 as the default so the same row can be clicked without a GPU.
+    dialog.settings.default_codec = Some(VideoCodec::X264);
+    dialog.settings.video.quality = 12;
+    dialog.encoder_pending = true;
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let button = label_center(&output, video_codec_label(VideoCodec::X264));
+    video_click(&ctx, &mut dialog, &info, button);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    let row = label_center(&output, video_codec_label(VideoCodec::X264));
+    assert_ne!(row, button);
+    video_click(&ctx, &mut dialog, &info, row);
+    assert_eq!(dialog.settings.video.quality, 12);
+    assert_eq!(dialog.settings.default_codec, None);
+    assert!(!dialog.encoder_pending);
 }
 
 #[test]

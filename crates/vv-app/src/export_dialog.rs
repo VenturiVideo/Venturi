@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use crate::properties_panel::{preview_combo, preview_combo_open};
+use crate::properties_panel::{preview_combo, preview_combo_action, preview_combo_open};
 use vv_core::{FrameIdx, Rational};
 use vv_media::{AudioCodec, HwDevice, VideoCodec, VideoSettings};
 
@@ -276,7 +276,7 @@ impl ExportDialog {
                         ),
                     })
                     .collect();
-                preview_combo(
+                let (_, confirmed) = preview_combo_action(
                     ui,
                     "export_video_codec",
                     &mut video.codec,
@@ -285,22 +285,23 @@ impl ExportDialog {
                     None,
                     Some(&t!("export.unavailable_on_system")),
                 );
-                if video.codec != before.codec {
+                let changed = video.codec != before.codec;
+                if changed {
                     let original = self.video_before_preview.get_or_insert(before);
                     *video = if video.codec == original.codec {
                         original.clone()
                     } else {
                         VideoSettings::for_codec(video.codec)
                     };
+                }
+                if confirmed || changed {
                     self.encoder_pending = false;
                 }
                 if !preview_combo_open(ui.ctx()) {
                     self.video_before_preview = None;
-                }
-                // An open menu only previews the encoder under the pointer.
-                if self.settings.default_codec != Some(video.codec) && !preview_combo_open(ui.ctx())
-                {
-                    self.settings.default_codec = None;
+                    if confirmed || self.settings.default_codec != Some(video.codec) {
+                        self.settings.default_codec = None;
+                    }
                 }
                 ui.end_row();
 
