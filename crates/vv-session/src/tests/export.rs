@@ -1690,7 +1690,8 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     assert_zero_copy_matches_the_download(&bench_clips()[..1], false);
 }
 
-/// Skipped as the test above, and without 16-bit textures or a 10-bit libx265.
+/// Skipped as the test above, and without 16-bit textures, a 10-bit libx265 or
+/// H.265 decoding on the GPU.
 #[test]
 fn zero_copy_decode_of_ten_bits_composes_the_same_pixels_as_the_download() {
     // An 8-bit build of libx265 is listed too, and would encode in 8 bits.
@@ -1776,7 +1777,12 @@ fn assert_zero_copy_matches_the_download(clips: &[std::path::PathBuf], ten_bit: 
         ..Default::default()
     };
     let expected = render(&mut downloaded);
-    assert!(downloaded.take_transfer_time() > std::time::Duration::ZERO);
+    let on_gpu = downloaded.take_transfer_time() > std::time::Duration::ZERO;
+    if ten_bit && !on_gpu {
+        eprintln!("no 10-bit H.265 decode on this GPU: skipped");
+        return;
+    }
+    assert!(on_gpu);
     let got = render(&mut zero_copy);
     assert_eq!(zero_copy.take_transfer_time(), std::time::Duration::ZERO);
     for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {
