@@ -1109,6 +1109,10 @@ fn preferred_settings_pick_the_faster_encoders_only_when_available() {
         .find(|codec| codec.is_available())
         .unwrap_or(vv_media::VideoCodec::X264);
     assert_eq!(settings.video.codec, expected);
+    assert_eq!(
+        settings.default_codec,
+        Some(expected).filter(|codec| *codec != vv_media::VideoCodec::X264)
+    );
     assert_eq!(settings.video.preset, settings.video.codec.default_preset());
     let fdk = vv_media::AudioCodec::FdkAac.is_available();
     let audio = settings.audio.expect("audio included by default");
@@ -1901,4 +1905,57 @@ fn a_scan_blocks_an_export_whose_compound_holds_an_enabled_plugin() {
 
     assert!(scan_blocks_export(true, &project, outer, true));
     assert!(!scan_blocks_export(false, &project, outer, true));
+}
+
+/// VideoToolbox stands in for a GPU encoder refusing the size: off macOS it
+/// never opens.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn x264_replaces_an_encoder_that_does_not_open_only_if_nobody_picked_it() {
+    let dir = TempDir::new("vv-session-encoder-fallback");
+    let clip = solid_color_clip(1, 0, 3, black());
+    let mut track = Track::new(TrackKind::Video);
+    track.clips.push(clip);
+    let mut timeline = timeline_with(vec![track]);
+    timeline.resolution = (64, 64);
+    let (mut project, id) = project_with(timeline);
+    let mut settings = ExportSettings::new(dir.join("out.mp4"));
+    settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::VideoToolbox);
+    let export = |project: &Project, settings: &ExportSettings| {
+        let progress = Mutex::new(ExportProgress::default());
+        let cancel = AtomicBool::new(false);
+        let result = export_timeline(project, id, settings, 0..3, &progress, &cancel);
+        (result, progress.into_inner().unwrap().encoder)
+    };
+
+    let (result, _) = export(&project, &settings);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("h264_videotoolbox cannot encode 64×64"),
+        "{error}"
+    );
+
+    settings.default_codec = Some(settings.video.codec);
+    let (result, encoder) = export(&project, &settings);
+    result.unwrap();
+    assert_eq!(encoder, Some(vv_media::VideoCodec::X264));
+    assert!(vv_media::decode::Decoder::open(&settings.output_path).is_ok());
+
+    // No encoder opens without a frame rate.
+    project.timelines[id].fps = vv_core::Rational::new(0, 1);
+    let error = export(&project, &settings).0.unwrap_err().to_string();
+    assert!(error.contains("h264_videotoolbox cannot"), "{error}");
+    assert!(error.contains("libx264 cannot"), "{error}");
+}
+
+#[test]
+fn the_x264_fallback_keeps_a_quality_set_by_hand() {
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::Vulkan);
+    assert_eq!(
+        settings.x264_fallback(),
+        vv_media::VideoSettings::for_codec(vv_media::VideoCodec::X264)
+    );
+    settings.video.quality = 12;
+    assert_eq!(settings.x264_fallback().quality, 12);
 }

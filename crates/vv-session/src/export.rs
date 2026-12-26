@@ -42,6 +42,9 @@ pub struct ExportSettings {
     pub custom_size: Option<(u32, u32)>,
     pub aspect: AspectMode,
     pub video: vv_media::VideoSettings,
+    /// The encoder nobody asked for: while `video` uses it, x264 takes over
+    /// if it does not open (the check behind `preferred` tries a single size).
+    pub default_codec: Option<vv_media::VideoCodec>,
     /// `None` = export without audio.
     pub audio: Option<vv_media::AudioSettings>,
     /// GPU decoders to try, in order; empty decodes on the CPU.
@@ -63,6 +66,7 @@ impl ExportSettings {
             custom_size: None,
             aspect: AspectMode::Fit,
             video: vv_media::VideoSettings::default(),
+            default_codec: None,
             audio: Some(vv_media::AudioSettings::default()),
             hw_decode: Vec::new(),
             zero_copy: true,
@@ -80,6 +84,7 @@ impl ExportSettings {
             .find(|codec| codec.is_available());
         if let Some(&codec) = available {
             settings.video = vv_media::VideoSettings::for_codec(codec);
+            settings.default_codec = Some(codec);
         }
         settings
     }
@@ -93,6 +98,21 @@ impl ExportSettings {
             audio.codec = vv_media::AudioCodec::FdkAac;
         }
         settings
+    }
+
+    fn x264_fallback(&self) -> vv_media::VideoSettings {
+        let codec = vv_media::VideoCodec::X264;
+        // No `for_codec`: a new setting must not compile until it is handled here.
+        vv_media::VideoSettings {
+            codec,
+            preset: codec.default_preset().into(),
+            // The encoders of `VideoCodec::preferred` share x264's scale.
+            quality: if self.video.quality == self.video.codec.default_quality() {
+                codec.default_quality()
+            } else {
+                self.video.quality
+            },
+        }
     }
 
     /// Reduced to even dimensions (required by the encoders' 4:2:0);
@@ -685,16 +705,30 @@ pub fn export_timeline(
         vv_media::HwDevice::VulkanShared(shared) => Some(shared),
         _ => None,
     });
-    let mut encoder = vv_media::Encoder::new_on(
-        &settings.output_path,
-        out_w,
-        out_h,
-        timeline.fps,
-        &settings.video,
-        audio_settings.map(|a| (PROJECT_SAMPLE_RATE, PROJECT_CHANNELS, a)),
-        shared_vulkan,
-    )
-    .map_err(ExportError::failed)?;
+    let open_encoder = |video: &vv_media::VideoSettings| {
+        vv_media::Encoder::new_on(
+            &settings.output_path,
+            out_w,
+            out_h,
+            timeline.fps,
+            video,
+            audio_settings.map(|a| (PROJECT_SAMPLE_RATE, PROJECT_CHANNELS, a)),
+            shared_vulkan,
+        )
+    };
+    let (encoder, video_codec) = match open_encoder(&settings.video) {
+        Err(e @ vv_media::MediaError::VideoEncoder { .. })
+            if settings.default_codec == Some(settings.video.codec) =>
+        {
+            eprintln!("export: {e}, using x264");
+            let video = settings.x264_fallback();
+            let opened = open_encoder(&video)
+                .map_err(|fallback| ExportError::failed(format!("{e}; then {fallback}")));
+            (opened, video.codec)
+        }
+        opened => (opened.map_err(ExportError::failed), settings.video.codec),
+    };
+    let mut encoder = encoder?;
 
     // Decode, GPU composition and encode on three threads: in series each one
     // waited for the others and none saturated the machine.
@@ -715,9 +749,9 @@ pub fn export_timeline(
         let mut p = progress.lock().unwrap();
         p.output_path = settings.output_path.clone();
         p.compositor = Some(compositor.adapter_name().to_owned());
-        p.encoder = Some(settings.video.codec);
+        p.encoder = Some(video_codec);
         p.encode.copy_unmeasured = matches!(
-            settings.video.codec,
+            video_codec,
             vv_media::VideoCodec::Nvenc | vv_media::VideoCodec::VideoToolbox
         );
     }
