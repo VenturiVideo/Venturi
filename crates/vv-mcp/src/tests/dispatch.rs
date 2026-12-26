@@ -231,6 +231,28 @@ fn save_open_and_new_project() {
 }
 
 #[test]
+fn a_failed_save_keeps_the_project_path_and_unsaved_state() {
+    let dir = test_dir("save-failure");
+    let mut session = Session::default();
+    let save = |path: &Path| {
+        ToolCall::SaveProject(SaveProjectArgs {
+            path: Some(path.display().to_string()),
+        })
+    };
+    ok(&mut session, ToolCall::CreateTimeline(create("T")));
+    let path = dir.join("p.vvproj");
+    ok(&mut session, save(&path));
+    ok(&mut session, ToolCall::CreateTimeline(create("U")));
+
+    let missing = dir.join("missing").join("p.vvproj");
+    assert!(error(&mut session, save(&missing)).starts_with("cannot save to "));
+
+    let project = ok(&mut session, ToolCall::GetProject);
+    assert_eq!(project["path"], json!(path));
+    assert_eq!(project["unsaved"], true);
+}
+
+#[test]
 fn undo_and_redo_name_the_step() {
     let mut session = Session::default();
     assert_eq!(error(&mut session, ToolCall::Undo), "nothing to undo");

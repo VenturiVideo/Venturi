@@ -115,7 +115,7 @@ While attached, the agent shares the window with you:
 | Tool | Notes |
 |---|---|
 | `new_project`, `open_project(path)` | Replace the open project |
-| `save_project(path?)` | Without `path`, saves to the current file |
+| `save_project(path?)` | Without `path`, saves to the current file. Atomic: the file is written next to the destination and renamed over it, so a failed save keeps the previous file and the project path; no client-side temp-and-rename is needed |
 | `import_media(paths)` | Answers once every file is probed, with ids and metadata; files already in the pool are reported with their existing ids |
 | `import_otio(path, reuse_existing_media?)` | Timelines from an OpenTimelineIO file (e.g. from DaVinci Resolve) |
 | `create_timeline(name, from_media?, fps?, resolution?)` | Tracks V1 and A1. Format taken from `from_media`, or given; default 25 fps, 1920×1080 |
