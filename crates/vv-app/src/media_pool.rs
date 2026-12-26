@@ -31,7 +31,7 @@ pub enum SortKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoolColumn {
-    /// Clips of the media on audio tracks, in all timelines.
+    /// Clips of the media on audio tracks, in the active timeline.
     AudioUses,
     VideoUses,
     Duration,

@@ -726,7 +726,7 @@ impl VenturiApp {
         }
     }
 
-    /// Parts of the previewed pool media the timelines use, for the
+    /// Parts of the previewed pool media the active timeline uses, for the
     /// playback bar.
     fn browse_used_ranges(&self) -> Vec<(FrameIdx, FrameIdx)> {
         if !self.settings.show_media_usage {
@@ -735,12 +735,14 @@ impl VenturiApp {
         let Some(Browsed::Media(id)) = self.browsing else {
             return Vec::new();
         };
-        let Some(item) = self.session.project.media_pool.get(id) else {
+        let (Some(timeline), Some(item)) =
+            (self.timeline_id, self.session.project.media_pool.get(id))
+        else {
             return Vec::new();
         };
         media_pool::displayed_usage(
             &item.meta,
-            &vv_core::used_source_ranges(&self.session.project, id),
+            &vv_core::used_source_ranges(&self.session.project, timeline, id),
         )
     }
 

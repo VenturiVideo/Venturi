@@ -5961,6 +5961,15 @@ fn the_playback_bar_shows_the_usage_of_the_previewed_media_only_when_enabled() {
     app.settings.show_media_usage = true;
     assert_eq!(app.browse_used_ranges(), vec![(20, 40)]);
 
+    let mut empty = app.session.project.timelines[timeline_id].clone();
+    empty.tracks.iter_mut().for_each(|t| t.clips.clear());
+    app.timeline_id = Some(app.session.project.timelines.insert(empty));
+    assert!(
+        app.browse_used_ranges().is_empty(),
+        "not the active timeline"
+    );
+    app.timeline_id = Some(timeline_id);
+
     app.stop_browsing();
     assert!(app.browse_used_ranges().is_empty());
 }

@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use crate::edit::merge_ranges;
 use crate::{
-    Clip, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MediaFolder, MediaId, MediaItem,
-    Project, Timeline, TimelineId, Track, TrackKind, TransitionKind,
+    ClipId, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MAX_COMPOUND_DEPTH, MediaFolder,
+    MediaId, MediaItem, Project, Timeline, TimelineId, Track, TrackKind, TransitionKind,
 };
 
 /// Folders, timelines and media added to the project.
@@ -181,22 +181,29 @@ pub fn duplicate_timeline(
 }
 
 /// The source frame ranges (`in..out`, sorted, merged) of `media` that
-/// clips show in any timeline of the project, crossing transitions included.
-pub fn used_source_ranges(project: &Project, media: MediaId) -> Vec<(FrameIdx, FrameIdx)> {
+/// `timeline` shows, crossing transitions and the visible part of the
+/// compound clips placed on it included.
+pub fn used_source_ranges(
+    project: &Project,
+    timeline: TimelineId,
+    media: MediaId,
+) -> Vec<(FrameIdx, FrameIdx)> {
     merge_ranges(
-        used_ranges(project)
-            .filter(|(m, _)| *m == media)
-            .map(|(_, range)| range),
+        shown_clips(project, timeline)
+            .into_iter()
+            .filter(|c| c.media == media)
+            .flat_map(|c| c.ranges),
     )
 }
 
 /// [`used_source_ranges`] of every media in use, in a single pass.
 pub fn used_source_ranges_by_media(
     project: &Project,
+    timeline: TimelineId,
 ) -> HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> {
     let mut by_media: HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
-    for (media, range) in used_ranges(project) {
-        by_media.entry(media).or_default().push(range);
+    for clip in shown_clips(project, timeline) {
+        by_media.entry(clip.media).or_default().extend(clip.ranges);
     }
     by_media
         .into_iter()
@@ -212,12 +219,13 @@ pub struct MediaUses {
 }
 
 /// [`MediaUses`] of every media in use, over the clips
-/// [`used_source_ranges`] covers.
-pub fn media_uses(project: &Project) -> HashMap<MediaId, MediaUses> {
+/// [`used_source_ranges`] covers: those in a compound clip count once for
+/// each time it is placed.
+pub fn media_uses(project: &Project, timeline: TimelineId) -> HashMap<MediaId, MediaUses> {
     let mut uses: HashMap<MediaId, MediaUses> = HashMap::new();
-    for (media, kind, _) in media_clips(project) {
-        let count = uses.entry(media).or_default();
-        match kind {
+    for clip in shown_clips(project, timeline) {
+        let count = uses.entry(clip.media).or_default();
+        match clip.kind {
             TrackKind::Audio => count.audio += 1,
             TrackKind::Video => count.video += 1,
         }
@@ -225,34 +233,87 @@ pub fn media_uses(project: &Project) -> HashMap<MediaId, MediaUses> {
     uses
 }
 
-fn media_clips(project: &Project) -> impl Iterator<Item = (MediaId, TrackKind, &Clip)> {
-    project
-        .timelines
-        .values()
-        .flat_map(|t| &t.tracks)
-        .flat_map(|t| t.clips.iter().map(move |c| (t.kind, c)))
-        .filter(|(_, c)| c.timeline_len > 0)
-        .filter_map(|(kind, c)| match c.source {
-            ClipSource::Media(m) => Some((m, kind, c)),
-            _ => None,
-        })
+struct ShownClip {
+    media: MediaId,
+    kind: TrackKind,
+    /// Source frames, never empty.
+    ranges: Vec<(FrameIdx, FrameIdx)>,
 }
 
-fn used_ranges(project: &Project) -> impl Iterator<Item = (MediaId, (FrameIdx, FrameIdx))> {
-    let borrowed = project
-        .timelines
-        .values()
-        .flat_map(|t| &t.tracks)
-        .flat_map(|t| borrowed_ranges(project, t));
-    media_clips(project)
-        .map(|(media, _, c)| (media, used_range(c)))
-        .chain(borrowed)
+fn shown_clips(project: &Project, timeline: TimelineId) -> Vec<ShownClip> {
+    let mut shown = Vec::new();
+    let everything = [(FrameIdx::MIN, FrameIdx::MAX)];
+    collect_shown_clips(
+        project,
+        timeline,
+        None,
+        &everything,
+        &mut Vec::new(),
+        &mut shown,
+    );
+    shown
 }
 
-/// What the crossing transitions of `track` show past the trim of their
-/// clips, held on the edges of the media.
-fn borrowed_ranges(project: &Project, track: &Track) -> Vec<(MediaId, (FrameIdx, FrameIdx))> {
-    let mut ranges = Vec::new();
+/// The clips of `timeline` within its frames `seen`, on the tracks of `kind`
+/// (`None`: all). `path`: the timelines being walked, against cycles.
+fn collect_shown_clips(
+    project: &Project,
+    timeline: TimelineId,
+    kind: Option<TrackKind>,
+    seen: &[(FrameIdx, FrameIdx)],
+    path: &mut Vec<TimelineId>,
+    shown: &mut Vec<ShownClip>,
+) {
+    if path.contains(&timeline) || path.len() >= MAX_COMPOUND_DEPTH as usize {
+        return;
+    }
+    let Some(tracks) = project.timelines.get(timeline).map(|t| &t.tracks) else {
+        return;
+    };
+    path.push(timeline);
+    for track in tracks.iter().filter(|t| kind.is_none_or(|k| k == t.kind)) {
+        let mut borrowed = borrowed_ranges(project, track, seen);
+        for clip in &track.clips {
+            let ClipSource::Media(media) = clip.source else {
+                continue;
+            };
+            let mut ranges = borrowed.remove(&clip.id).unwrap_or_default();
+            ranges.extend(seen.iter().filter_map(|&(from, to)| {
+                let start = clip.timeline_start.max(from);
+                let end = clip.timeline_end().min(to);
+                (start < end).then(|| {
+                    (
+                        clip.picture_frame_at(start),
+                        clip.picture_frame_at(end - 1) + 1,
+                    )
+                })
+            }));
+            if ranges.is_empty() {
+                continue;
+            }
+            if let Some(nested) = project.media_pool.get(media).and_then(|m| m.compound) {
+                ranges = merge_ranges(ranges);
+                // A compound clip plays only the nested tracks of its own kind.
+                collect_shown_clips(project, nested, Some(track.kind), &ranges, path, shown);
+            }
+            shown.push(ShownClip {
+                media,
+                kind: track.kind,
+                ranges,
+            });
+        }
+    }
+    path.pop();
+}
+
+/// What the crossing transitions of `track` show, within its frames `seen`,
+/// past the trim of their clips, held on the edges of the media.
+fn borrowed_ranges(
+    project: &Project,
+    track: &Track,
+    seen: &[(FrameIdx, FrameIdx)],
+) -> HashMap<ClipId, Vec<(FrameIdx, FrameIdx)>> {
+    let mut ranges: HashMap<ClipId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
     let mut windows = Vec::new();
     // The audio mix ignores the crossings.
     if track.kind != TrackKind::Video {
@@ -287,11 +348,20 @@ fn borrowed_ranges(project: &Project, track: &Track) -> Vec<(MediaId, (FrameIdx,
             }
             let source_at = |frame| clip.picture_frame_at(frame).clamp(0, duration - 1);
             for part in subtract_ranges(borrowed, &windows[..hidden]) {
-                // At the cut, one frame inside the trim: at speeds over 1x a
-                // gap would show there.
-                let first = part.start - FrameIdx::from(part.start == cut);
-                let last = part.end - FrameIdx::from(part.end != cut);
-                ranges.push((media, (source_at(first), source_at(last) + 1)));
+                for &(from, to) in seen {
+                    let (start, end) = (part.start.max(from), part.end.min(to));
+                    if start >= end {
+                        continue;
+                    }
+                    // At the cut, one frame inside the trim: at speeds over 1x a
+                    // gap would show there.
+                    let first = (start - FrameIdx::from(start == cut)).max(from);
+                    let last = (end - FrameIdx::from(end != cut)).min(to - 1);
+                    ranges
+                        .entry(clip.id)
+                        .or_default()
+                        .push((source_at(first), source_at(last) + 1));
+                }
             }
         }
     }
@@ -312,13 +382,6 @@ fn subtract_ranges(range: Range<FrameIdx>, hidden: &[Range<FrameIdx>]) -> Vec<Ra
             .collect();
     }
     parts
-}
-
-fn used_range(clip: &Clip) -> (FrameIdx, FrameIdx) {
-    match clip.freeze {
-        Some(frame) => (frame, frame + 1),
-        None => (clip.source_in(), clip.source_out()),
-    }
 }
 
 /// Renames a compound pool item together with its timeline.

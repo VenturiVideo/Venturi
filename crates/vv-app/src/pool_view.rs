@@ -49,7 +49,7 @@ pub(crate) struct PoolEntry<I, F> {
     pub meta: vv_core::MediaMeta,
     pub thumb: Thumb,
     pub proxy: Option<proxy_worker::ProxyState>,
-    /// Ranges used in the timelines, as `media_pool::displayed_usage`
+    /// Ranges used in the active timeline, as `media_pool::displayed_usage`
     /// gives them; `None` shows no usage bar.
     pub usage: Option<Vec<(FrameIdx, FrameIdx)>>,
     /// For the uses columns; `None` leaves their cells empty.

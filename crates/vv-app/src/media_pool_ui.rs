@@ -566,15 +566,21 @@ impl VenturiApp {
                 }
             }
         }
-        let usage = self
-            .settings
-            .show_media_usage
-            .then(|| vv_core::used_source_ranges_by_media(&self.session.project));
+        let project = &self.session.project;
+        let usage = self.settings.show_media_usage.then(|| {
+            self.timeline_id
+                .map(|timeline| vv_core::used_source_ranges_by_media(project, timeline))
+                .unwrap_or_default()
+        });
         let panels = &self.settings.panels;
         let uses_shown = panels.media_pool_layout == PoolLayout::List
             && (panels.media_pool_columns.shown(PoolColumn::AudioUses)
                 || panels.media_pool_columns.shown(PoolColumn::VideoUses));
-        let uses = uses_shown.then(|| vv_core::media_uses(&self.session.project));
+        let uses = uses_shown.then(|| {
+            self.timeline_id
+                .map(|timeline| vv_core::media_uses(project, timeline))
+                .unwrap_or_default()
+        });
         let entries = self
             .session
             .project
