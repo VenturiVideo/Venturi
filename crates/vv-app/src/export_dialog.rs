@@ -89,6 +89,18 @@ impl ExportDialog {
         }
     }
 
+    fn apply_preferred_encoder(&mut self, codec: VideoCodec) {
+        let video = &mut self.settings.video;
+        let custom_quality =
+            (video.quality != video.codec.default_quality()).then_some(video.quality);
+        *video = VideoSettings::for_codec(codec);
+        if let Some(quality) = custom_quality {
+            video.quality = quality;
+        }
+        self.settings.default_codec = Some(codec);
+        self.encoder_pending = false;
+    }
+
     /// Starts the encoders' checks; `true` while some is still running.
     fn poll_encoder_checks(&mut self, ctx: &egui::Context) -> bool {
         // An open menu puts back the encoder it opened on if cancelled.
@@ -102,9 +114,7 @@ impl ExportDialog {
             match checked {
                 Some((_, None)) => {}
                 Some((&codec, _)) => {
-                    self.encoder_pending = false;
-                    self.settings.video = VideoSettings::for_codec(codec);
-                    self.settings.default_codec = Some(codec);
+                    self.apply_preferred_encoder(codec);
                 }
                 None => self.encoder_pending = false,
             }

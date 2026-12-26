@@ -381,6 +381,26 @@ fn previewing_an_encoder_keeps_the_default_until_a_choice_is_confirmed() {
 }
 
 #[test]
+fn a_deferred_encoder_check_keeps_custom_quality_and_uses_the_new_default_otherwise() {
+    for codec in [VideoCodec::Vulkan, VideoCodec::Nvenc] {
+        for quality in [None, Some(12), Some(0)] {
+            let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
+            if let Some(value) = quality {
+                dialog.settings.video.quality = value;
+            }
+            dialog.apply_preferred_encoder(codec);
+            let mut expected = VideoSettings::for_codec(codec);
+            if let Some(value) = quality {
+                expected.quality = value;
+            }
+            assert_eq!(dialog.settings.video, expected);
+            assert_eq!(dialog.settings.default_codec, Some(codec));
+            assert!(!dialog.encoder_pending);
+        }
+    }
+}
+
+#[test]
 fn cancelling_the_encoder_menu_keeps_the_default_of_a_check_still_running_when_it_opened() {
     let info = TimelineInfo {
         resolution: (1920, 1080),
@@ -406,6 +426,7 @@ fn cancelling_the_encoder_menu_keeps_the_default_of_a_check_still_running_when_i
     };
     for hovered in [None, default] {
         let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
+        dialog.settings.video.quality = 12;
         let ctx = egui::Context::default();
         video_frame(&ctx, &mut dialog, &info, vec![]);
         let output = video_frame(&ctx, &mut dialog, &info, vec![]);
@@ -422,6 +443,7 @@ fn cancelling_the_encoder_menu_keeps_the_default_of_a_check_still_running_when_i
         video_frame(&ctx, &mut dialog, &info, vec![escape.clone()]);
         video_frame(&ctx, &mut dialog, &info, vec![]);
         dialog.poll_encoder_checks(&ctx);
+        assert_eq!(dialog.settings.video.quality, 12, "hovered: {hovered:?}");
         assert_eq!(
             dialog.settings.video.codec,
             default.unwrap_or(VideoCodec::X264),
