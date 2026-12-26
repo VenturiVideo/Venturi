@@ -2346,7 +2346,7 @@ pub fn convert_frames(frames: FrameIdx, from: Rational, to: Rational) -> FrameId
     (2 * num + den).div_euclid(2 * den) as FrameIdx
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
     Video,
     Audio,

@@ -814,3 +814,68 @@ fn a_cycle_of_compounds_ends() {
         MediaUses { audio: 1, video: 1 }
     );
 }
+
+/// `levels` timelines around `nested().inner`, each placing the previous one
+/// in full on four tracks. Returns the outermost.
+fn placed_four_times_per_level(n: &mut Nested, levels: usize) -> TimelineId {
+    let empty = n.project.timelines[n.outer].clone();
+    let mut item = n.inner_item;
+    let mut outermost = n.inner;
+    for _ in 0..levels {
+        outermost = n.project.timelines.insert(empty.clone());
+        for id in 110..114 {
+            let whole = media_clip(item, 0, 100, id);
+            place(&mut n.project, outermost, TrackKind::Video, vec![whole]);
+        }
+        let outer_item = n.project.timeline_item(outermost, &empty, None);
+        item = n.project.media_pool.insert(outer_item);
+    }
+    outermost
+}
+
+#[test]
+fn deeply_shared_compounds_are_counted_without_walking_every_placement() {
+    let deepest = MAX_COMPOUND_DEPTH as usize - 1;
+    let mut n = nested();
+    let outermost = placed_four_times_per_level(&mut n, deepest);
+    assert_eq!(
+        used_source_ranges(&n.project, outermost, n.media),
+        vec![(200, 300)]
+    );
+    assert_eq!(
+        media_uses(&n.project, outermost)[&n.media],
+        MediaUses {
+            audio: 0,
+            video: 4usize.pow(deepest as u32),
+        }
+    );
+
+    let mut n = nested();
+    let too_deep = placed_four_times_per_level(&mut n, deepest + 1);
+    assert!(!media_uses(&n.project, too_deep).contains_key(&n.media));
+}
+
+#[test]
+fn placements_with_different_trims_do_not_share_their_ranges() {
+    let mut n = nested();
+    let mut clips = vec![
+        media_clip(n.inner_item, 0, 10, 110),
+        media_clip(n.inner_item, 50, 60, 111),
+        media_clip(n.inner_item, 0, 10, 112),
+    ];
+    for (clip, start) in clips.iter_mut().zip([0, 10, 20]) {
+        clip.timeline_start = start;
+    }
+    place(&mut n.project, n.outer, TrackKind::Video, clips);
+    let audio = media_clip(n.inner_item, 0, 10, 113);
+    place(&mut n.project, n.outer, TrackKind::Audio, vec![audio]);
+
+    assert_eq!(
+        used_source_ranges(&n.project, n.outer, n.media),
+        vec![(200, 210), (250, 260), (500, 510)]
+    );
+    assert_eq!(
+        media_uses(&n.project, n.outer)[&n.media],
+        MediaUses { audio: 1, video: 3 }
+    );
+}

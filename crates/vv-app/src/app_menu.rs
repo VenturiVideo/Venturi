@@ -553,7 +553,7 @@ impl VenturiApp {
                         }
                         let (can_mark, marks) = self
                             .mark_target()
-                            .map(|target| (target.total > 0, Some(*target.marks)))
+                            .map(|target| (target.can_mark, Some(*target.marks)))
                             .unwrap_or((false, None));
                         for (action, is_in) in [(Action::MarkIn, true), (Action::MarkOut, false)] {
                             if ui

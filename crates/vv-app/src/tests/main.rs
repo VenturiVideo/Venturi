@@ -6032,6 +6032,14 @@ fn a_relinked_preview_cannot_be_marked_until_its_new_frame_arrives() {
     app.mark_at_playhead(true);
     assert_eq!(app.browse_marks, transport::MarkRange::default());
 
+    let total = app.browse_total_frames();
+    app.browse_marks.set_in(5, total);
+    app.browse_marks.set_out(20, total);
+    app.clear_in_point();
+    assert_eq!(app.browse_marks.resolve(total), (0, 21));
+    app.clear_out_point();
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while app.browsing_video_frame().is_none() {
         assert!(std::time::Instant::now() < deadline, "no frame decoded");

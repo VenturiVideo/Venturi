@@ -96,6 +96,8 @@ struct ArrowHold {
 }
 
 struct MarkTarget<'a> {
+    /// Whether there is a picture to set a mark by: clearing needs none.
+    can_mark: bool,
     marks: &'a mut transport::MarkRange,
     total: FrameIdx,
     playhead: FrameIdx,
@@ -1102,7 +1104,7 @@ impl VenturiApp {
         let Some(target) = self.mark_target() else {
             return;
         };
-        if target.total <= 0 {
+        if !target.can_mark {
             return;
         }
         if is_in {
@@ -1114,12 +1116,13 @@ impl VenturiApp {
 
     fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
         if self.browsing.is_some() {
-            if self.preview_error.is_some() || self.preview_awaiting_frame {
+            if self.preview_error.is_some() {
                 None
             } else {
                 let total = self.browse_total_frames();
                 let playhead = self.browse_playhead;
                 Some(MarkTarget {
+                    can_mark: total > 0 && !self.preview_awaiting_frame,
                     marks: &mut self.browse_marks,
                     total,
                     playhead,
@@ -1129,6 +1132,7 @@ impl VenturiApp {
             let total = self.session.project.timelines[timeline_id].total_frames();
             let playhead = self.timeline_state.playhead;
             Some(MarkTarget {
+                can_mark: total > 0,
                 marks: &mut self.timeline_state.export_marks,
                 total,
                 playhead,

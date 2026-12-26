@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use crate::edit::merge_ranges;
 use crate::{
@@ -188,12 +189,10 @@ pub fn used_source_ranges(
     timeline: TimelineId,
     media: MediaId,
 ) -> Vec<(FrameIdx, FrameIdx)> {
-    merge_ranges(
-        shown_clips(project, timeline)
-            .into_iter()
-            .filter(|c| c.media == media)
-            .flat_map(|c| c.ranges),
-    )
+    UsageWalk::run(project, timeline)
+        .remove(&media)
+        .map(|usage| usage.ranges)
+        .unwrap_or_default()
 }
 
 /// [`used_source_ranges`] of every media in use, in a single pass.
@@ -201,13 +200,9 @@ pub fn used_source_ranges_by_media(
     project: &Project,
     timeline: TimelineId,
 ) -> HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> {
-    let mut by_media: HashMap<MediaId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
-    for clip in shown_clips(project, timeline) {
-        by_media.entry(clip.media).or_default().extend(clip.ranges);
-    }
-    by_media
+    UsageWalk::run(project, timeline)
         .into_iter()
-        .map(|(media, ranges)| (media, merge_ranges(ranges)))
+        .map(|(media, usage)| (media, usage.ranges))
         .collect()
 }
 
@@ -218,92 +213,152 @@ pub struct MediaUses {
     pub video: usize,
 }
 
+impl MediaUses {
+    /// Saturating: nested placements multiply at every level.
+    fn add(&mut self, other: Self) {
+        self.audio = self.audio.saturating_add(other.audio);
+        self.video = self.video.saturating_add(other.video);
+    }
+}
+
 /// [`MediaUses`] of every media in use, over the clips
 /// [`used_source_ranges`] covers: those in a compound clip count once for
 /// each time it is placed.
 pub fn media_uses(project: &Project, timeline: TimelineId) -> HashMap<MediaId, MediaUses> {
-    let mut uses: HashMap<MediaId, MediaUses> = HashMap::new();
-    for clip in shown_clips(project, timeline) {
-        let count = uses.entry(clip.media).or_default();
-        match clip.kind {
-            TrackKind::Audio => count.audio += 1,
-            TrackKind::Video => count.video += 1,
-        }
-    }
-    uses
+    UsageWalk::run(project, timeline)
+        .into_iter()
+        .map(|(media, usage)| (media, usage.uses))
+        .collect()
 }
 
-struct ShownClip {
-    media: MediaId,
-    kind: TrackKind,
-    /// Source frames, never empty.
+#[derive(Debug, Default)]
+struct MediaUsage {
+    /// Source frames, sorted and merged once the timeline is walked.
     ranges: Vec<(FrameIdx, FrameIdx)>,
+    uses: MediaUses,
 }
 
-fn shown_clips(project: &Project, timeline: TimelineId) -> Vec<ShownClip> {
-    let mut shown = Vec::new();
-    let everything = [(FrameIdx::MIN, FrameIdx::MAX)];
-    collect_shown_clips(
-        project,
-        timeline,
-        None,
-        &everything,
-        &mut Vec::new(),
-        &mut shown,
-    );
-    shown
-}
+type TimelineUsage = HashMap<MediaId, MediaUsage>;
 
-/// The clips of `timeline` within its frames `seen`, on the tracks of `kind`
-/// (`None`: all). `path`: the timelines being walked, against cycles.
-fn collect_shown_clips(
-    project: &Project,
+/// What the usage of a timeline depends on, as long as there are no cycles.
+#[derive(PartialEq, Eq, Hash)]
+struct UsageKey {
     timeline: TimelineId,
-    kind: Option<TrackKind>,
-    seen: &[(FrameIdx, FrameIdx)],
-    path: &mut Vec<TimelineId>,
-    shown: &mut Vec<ShownClip>,
-) {
-    if path.contains(&timeline) || path.len() >= MAX_COMPOUND_DEPTH as usize {
-        return;
+    kind: TrackKind,
+    seen: Vec<(FrameIdx, FrameIdx)>,
+    depth: usize,
+}
+
+struct UsageWalk<'a> {
+    project: &'a Project,
+    /// The timelines being walked, against cycles.
+    path: Vec<TimelineId>,
+    /// Without it, nested compounds placed more than once would be walked a
+    /// number of times exponential in the depth.
+    cache: HashMap<UsageKey, Rc<TimelineUsage>>,
+    /// In a cycle the usage depends on the path too: the cache is off.
+    cyclic: bool,
+}
+
+impl<'a> UsageWalk<'a> {
+    fn run(project: &'a Project, timeline: TimelineId) -> TimelineUsage {
+        let mut walk = Self {
+            project,
+            path: Vec::new(),
+            cache: HashMap::new(),
+            cyclic: false,
+        };
+        walk.timeline(timeline, None, &[(FrameIdx::MIN, FrameIdx::MAX)])
     }
-    let Some(tracks) = project.timelines.get(timeline).map(|t| &t.tracks) else {
-        return;
-    };
-    path.push(timeline);
-    for track in tracks.iter().filter(|t| kind.is_none_or(|k| k == t.kind)) {
-        let mut borrowed = borrowed_ranges(project, track, seen);
-        for clip in &track.clips {
-            let ClipSource::Media(media) = clip.source else {
-                continue;
-            };
-            let mut ranges = borrowed.remove(&clip.id).unwrap_or_default();
-            ranges.extend(seen.iter().filter_map(|&(from, to)| {
-                let start = clip.timeline_start.max(from);
-                let end = clip.timeline_end().min(to);
-                (start < end).then(|| {
-                    (
-                        clip.picture_frame_at(start),
-                        clip.picture_frame_at(end - 1) + 1,
-                    )
-                })
-            }));
-            if ranges.is_empty() {
-                continue;
-            }
-            if let Some(nested) = project.media_pool.get(media).and_then(|m| m.compound) {
-                ranges = merge_ranges(ranges);
-                // A compound clip plays only the nested tracks of its own kind.
-                collect_shown_clips(project, nested, Some(track.kind), &ranges, path, shown);
-            }
-            shown.push(ShownClip {
-                media,
-                kind: track.kind,
-                ranges,
-            });
+
+    fn nested(
+        &mut self,
+        timeline: TimelineId,
+        kind: TrackKind,
+        seen: &[(FrameIdx, FrameIdx)],
+    ) -> Rc<TimelineUsage> {
+        let key = UsageKey {
+            timeline,
+            kind,
+            seen: seen.to_vec(),
+            depth: self.path.len(),
+        };
+        if !self.cyclic
+            && let Some(usage) = self.cache.get(&key)
+        {
+            return usage.clone();
         }
+        let usage = Rc::new(self.timeline(timeline, Some(kind), seen));
+        if !self.cyclic {
+            self.cache.insert(key, usage.clone());
+        }
+        usage
     }
-    path.pop();
+
+    /// The media `timeline` shows within its frames `seen`, on the tracks of
+    /// `kind` (`None`: all).
+    fn timeline(
+        &mut self,
+        timeline: TimelineId,
+        kind: Option<TrackKind>,
+        seen: &[(FrameIdx, FrameIdx)],
+    ) -> TimelineUsage {
+        let mut total = TimelineUsage::new();
+        if self.path.contains(&timeline) {
+            self.cyclic = true;
+            return total;
+        }
+        if self.path.len() >= MAX_COMPOUND_DEPTH as usize {
+            return total;
+        }
+        let project = self.project;
+        let Some(tracks) = project.timelines.get(timeline).map(|t| &t.tracks) else {
+            return total;
+        };
+        self.path.push(timeline);
+        for track in tracks.iter().filter(|t| kind.is_none_or(|k| k == t.kind)) {
+            let mut borrowed = borrowed_ranges(project, track, seen);
+            for clip in &track.clips {
+                let ClipSource::Media(media) = clip.source else {
+                    continue;
+                };
+                let mut ranges = borrowed.remove(&clip.id).unwrap_or_default();
+                ranges.extend(seen.iter().filter_map(|&(from, to)| {
+                    let start = clip.timeline_start.max(from);
+                    let end = clip.timeline_end().min(to);
+                    (start < end).then(|| {
+                        (
+                            clip.picture_frame_at(start),
+                            clip.picture_frame_at(end - 1) + 1,
+                        )
+                    })
+                }));
+                if ranges.is_empty() {
+                    continue;
+                }
+                if let Some(nested) = project.media_pool.get(media).and_then(|m| m.compound) {
+                    ranges = merge_ranges(ranges);
+                    // A compound clip plays only the nested tracks of its own kind.
+                    for (&media, inner) in self.nested(nested, track.kind, &ranges).iter() {
+                        let usage = total.entry(media).or_default();
+                        usage.ranges.extend(&inner.ranges);
+                        usage.uses.add(inner.uses);
+                    }
+                }
+                let usage = total.entry(media).or_default();
+                usage.ranges.extend(ranges);
+                usage.uses.add(match track.kind {
+                    TrackKind::Audio => MediaUses { audio: 1, video: 0 },
+                    TrackKind::Video => MediaUses { audio: 0, video: 1 },
+                });
+            }
+        }
+        self.path.pop();
+        for usage in total.values_mut() {
+            usage.ranges = merge_ranges(std::mem::take(&mut usage.ranges));
+        }
+        total
+    }
 }
 
 /// What the crossing transitions of `track` show, within its frames `seen`,
