@@ -1956,6 +1956,9 @@ fn the_x264_fallback_keeps_a_quality_set_by_hand() {
         settings.x264_fallback(),
         vv_media::VideoSettings::for_codec(vv_media::VideoCodec::X264)
     );
-    settings.video.quality = 12;
-    assert_eq!(settings.x264_fallback().quality, 12);
+    settings.custom_quality = true;
+    for quality in [12, settings.video.codec.default_quality()] {
+        settings.video.quality = quality;
+        assert_eq!(settings.x264_fallback().quality, quality);
+    }
 }

@@ -383,10 +383,11 @@ fn previewing_an_encoder_keeps_the_default_until_a_choice_is_confirmed() {
 #[test]
 fn a_deferred_encoder_check_keeps_custom_quality_and_uses_the_new_default_otherwise() {
     for codec in [VideoCodec::Vulkan, VideoCodec::Nvenc] {
-        for quality in [None, Some(12), Some(0)] {
+        for quality in [None, Some(12), Some(0), Some(20), Some(23)] {
             let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
             if let Some(value) = quality {
                 dialog.settings.video.quality = value;
+                dialog.settings.custom_quality = true;
             }
             dialog.apply_preferred_encoder(codec);
             let mut expected = VideoSettings::for_codec(codec);
@@ -398,6 +399,27 @@ fn a_deferred_encoder_check_keeps_custom_quality_and_uses_the_new_default_otherw
             assert!(!dialog.encoder_pending);
         }
     }
+}
+
+#[test]
+fn moving_the_quality_slider_marks_the_quality_as_custom() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: false,
+        waits_for_scan: false,
+    };
+    let mut dialog = ExportDialog::new(ExportSettings::new(PathBuf::from("out.mp4")), Vec::new());
+    let ctx = egui::Context::default();
+    video_frame(&ctx, &mut dialog, &info, vec![]);
+    let output = video_frame(&ctx, &mut dialog, &info, vec![]);
+    assert!(!dialog.settings.custom_quality);
+    let value = label_center(&output, "20");
+    video_click(&ctx, &mut dialog, &info, value - egui::vec2(40.0, 0.0));
+    assert_ne!(dialog.settings.video.quality, 20);
+    assert!(dialog.settings.custom_quality);
 }
 
 #[test]
@@ -427,6 +449,7 @@ fn cancelling_the_encoder_menu_keeps_the_default_of_a_check_still_running_when_i
     for hovered in [None, default] {
         let mut dialog = ExportDialog::preferred(PathBuf::from("out.mp4"), Vec::new());
         dialog.settings.video.quality = 12;
+        dialog.settings.custom_quality = true;
         let ctx = egui::Context::default();
         video_frame(&ctx, &mut dialog, &info, vec![]);
         let output = video_frame(&ctx, &mut dialog, &info, vec![]);

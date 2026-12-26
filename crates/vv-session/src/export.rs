@@ -45,6 +45,9 @@ pub struct ExportSettings {
     /// The encoder nobody asked for: while `video` uses it, x264 takes over
     /// if it does not open (the check behind `preferred` tries a single size).
     pub default_codec: Option<vv_media::VideoCodec>,
+    /// `video.quality` was set by hand: it stays when `default_codec` changes
+    /// the encoder, even if it equals an encoder's default.
+    pub custom_quality: bool,
     /// `None` = export without audio.
     pub audio: Option<vv_media::AudioSettings>,
     /// GPU decoders to try, in order; empty decodes on the CPU.
@@ -67,6 +70,7 @@ impl ExportSettings {
             aspect: AspectMode::Fit,
             video: vv_media::VideoSettings::default(),
             default_codec: None,
+            custom_quality: false,
             audio: Some(vv_media::AudioSettings::default()),
             hw_decode: Vec::new(),
             zero_copy: true,
@@ -107,10 +111,10 @@ impl ExportSettings {
             codec,
             preset: codec.default_preset().into(),
             // The encoders of `VideoCodec::preferred` share x264's scale.
-            quality: if self.video.quality == self.video.codec.default_quality() {
-                codec.default_quality()
-            } else {
+            quality: if self.custom_quality {
                 self.video.quality
+            } else {
+                codec.default_quality()
             },
         }
     }

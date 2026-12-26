@@ -91,8 +91,7 @@ impl ExportDialog {
 
     fn apply_preferred_encoder(&mut self, codec: VideoCodec) {
         let video = &mut self.settings.video;
-        let custom_quality =
-            (video.quality != video.codec.default_quality()).then_some(video.quality);
+        let custom_quality = self.settings.custom_quality.then_some(video.quality);
         *video = VideoSettings::for_codec(codec);
         if let Some(quality) = custom_quality {
             video.quality = quality;
@@ -345,11 +344,13 @@ impl ExportDialog {
                 } else {
                     t!("export.quality_hint")
                 };
-                ui.add(egui::Slider::new(
-                    &mut video.quality,
-                    video.codec.quality_range(),
-                ))
-                .on_hover_text(hint);
+                let slider = ui
+                    .add(egui::Slider::new(
+                        &mut video.quality,
+                        video.codec.quality_range(),
+                    ))
+                    .on_hover_text(hint);
+                self.settings.custom_quality |= slider.changed();
                 ui.end_row();
 
                 ui.label(t!("export.resolution"));
