@@ -207,6 +207,22 @@ fn project_copies_reuse_an_identical_file_and_never_overwrite_another() {
         dir.join("logo (2).png")
     );
     assert_eq!(std::fs::read(&first).unwrap(), b"logo");
+
+    std::fs::write(&other, b"icon").unwrap();
+    assert_eq!(
+        copy_for_project(&other, &dir, &|_| true).unwrap(),
+        dir.join("logo (3).png"),
+        "same size, other content"
+    );
+
+    std::fs::write(&other, b"home").unwrap();
+    let asked = std::cell::Cell::new(0);
+    let stop_at_second = |_| {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(copy_for_project(&other, &dir, &stop_at_second).is_err());
+    assert_eq!(asked.get(), 2, "asked again after a mismatch");
 }
 
 fn wait_for_pending(library: &mut Library) {

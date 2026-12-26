@@ -613,7 +613,9 @@ pub(crate) fn copy_for_project(
             n => dir.join(format!("{stem} ({n}){ext}")),
         };
         match std::fs::metadata(&dest) {
-            Ok(meta) if meta.len() == size => return Ok(dest),
+            Ok(meta) if meta.len() == size && same_content(src, &dest, progress)? => {
+                return Ok(dest);
+            }
             Ok(_) => continue,
             Err(_) => {
                 copy_file(src, &dest, progress)?;
@@ -622,6 +624,37 @@ pub(crate) fn copy_for_project(
         }
     }
     unreachable!("infinite candidates")
+}
+
+/// `progress` is only asked whether to stop: nothing is copied yet.
+fn same_content(a: &Path, b: &Path, progress: &dyn Fn(u64) -> bool) -> Result<bool, String> {
+    use std::io::{BufRead, BufReader};
+    let open = |path: &Path| {
+        std::fs::File::open(path)
+            .map(|file| BufReader::with_capacity(1 << 20, file))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (mut left, mut right) = (open(a)?, open(b)?);
+    loop {
+        if !progress(0) {
+            return Err(format!("{}: cancelled", a.display()));
+        }
+        let x = left
+            .fill_buf()
+            .map_err(|e| format!("{}: {e}", a.display()))?;
+        let y = right
+            .fill_buf()
+            .map_err(|e| format!("{}: {e}", b.display()))?;
+        let len = x.len().min(y.len());
+        if len == 0 {
+            return Ok(x.is_empty() && y.is_empty());
+        }
+        if x[..len] != y[..len] {
+            return Ok(false);
+        }
+        left.consume(len);
+        right.consume(len);
+    }
 }
 
 /// The first file named `name` under `dir`, at any depth.

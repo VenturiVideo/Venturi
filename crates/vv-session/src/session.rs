@@ -110,12 +110,16 @@ impl Session {
     }
 
     /// Saved `project`, a copy of this session's taken at `mark`: the
-    /// session counts as saved only if nothing changed since.
+    /// session counts as saved only if nothing changed since. Ignored if
+    /// another project was opened meanwhile.
     pub fn finish_save(&mut self, path: PathBuf, mark: ChangeMark) {
+        if mark.epoch != self.epoch {
+            return;
+        }
         self.path = Some(path);
         if mark == self.change_mark() {
             self.mark_saved();
-        } else if mark.epoch == self.epoch {
+        } else {
             self.saved_generation = mark.generation;
         }
     }
@@ -147,6 +151,7 @@ impl Session {
     /// Like `replace_project`, for a project `complete_legacy_media` already
     /// went through (it reads the media files: slow, better done first).
     pub fn install_project(&mut self, project: Project, path: Option<PathBuf>) {
+        self.drop_project_jobs();
         self.project = project;
         self.history = History::default();
         // The new history counts from 0 again.

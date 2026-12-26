@@ -128,8 +128,12 @@ impl VenturiApp {
             E::ImportStarted { job } if !self.is_agent_job(job) => self.import_warnings.clear(),
             E::ImportStarted { .. } => {}
             E::MediaAdded { job, media_id } => {
+                // An agent may have undone the import meanwhile.
+                let Some(item) = self.session.project.media_pool.get(media_id) else {
+                    return;
+                };
                 if !self.is_agent_job(job) {
-                    let meta = self.session.project.media_pool[media_id].meta.clone();
+                    let meta = item.meta.clone();
                     if meta.has_video {
                         self.ensure_timeline_for(&meta, Some(job));
                     } else {
@@ -155,7 +159,7 @@ impl VenturiApp {
                     self.media_pool_state.select_only(imported);
                 }
             }
-            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } => {}
+            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } | E::ImportCancelled { .. } => {}
             E::OtioImported { job, result } => {
                 let by_agent = self.is_agent_job(job);
                 self.apply_otio_merged(result, by_agent)
@@ -645,8 +649,12 @@ impl VenturiApp {
 
     /// Completes the import waiting for the reuse-media dialog (`None`:
     /// cancelled).
-    pub(crate) fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        self.session.finish_otio_import(reuse_existing);
+    pub(crate) fn finish_otio_import(
+        &mut self,
+        job: vv_session::JobId,
+        reuse_existing: Option<bool>,
+    ) {
+        self.session.finish_otio_import(job, reuse_existing);
         self.process_session_events();
     }
 
@@ -669,7 +677,7 @@ impl VenturiApp {
     }
 
     pub(crate) fn show_otio_merge_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some((name, matches)) = self.session.otio_awaiting_decision() else {
+        let Some((job, name, matches)) = self.session.otio_awaiting_decision() else {
             return;
         };
         let name = name.to_owned();
@@ -697,7 +705,7 @@ impl VenturiApp {
             choice = Some(None);
         }
         if let Some(choice) = choice {
-            self.finish_otio_import(choice);
+            self.finish_otio_import(job, choice);
         }
     }
 

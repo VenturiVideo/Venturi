@@ -100,6 +100,23 @@ fn calls_are_answered_while_the_window_is_not_drawn() {
 }
 
 #[test]
+fn events_about_a_replaced_project_do_not_reach_the_ui() {
+    let (mut app, _handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let epoch = app.seen_epoch;
+    let failed = |error: &str| SessionEvent::OtioFailed {
+        job: 1,
+        error: error.into(),
+    };
+    shared.ui().events_for_ui = vec![(epoch, failed("current")), (epoch + 1, failed("other"))];
+
+    app.mcp_checkout();
+
+    assert!(app.project_error.unwrap().contains("current"));
+}
+
+#[test]
 fn get_state_reports_what_the_user_saw_last() {
     let (mut app, handle, ctx) = attached();
     let (timeline, clip) = solid_clip(&mut app);

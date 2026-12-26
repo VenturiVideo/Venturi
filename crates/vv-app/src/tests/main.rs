@@ -4782,12 +4782,12 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    let (_, matches) = app
+    let (job, _, matches) = app
         .session
         .otio_awaiting_decision()
         .expect("a.mp4 is already there");
     assert_eq!(matches, 1);
-    app.finish_otio_import(Some(true));
+    app.finish_otio_import(job, Some(true));
 
     assert_eq!(
         app.session.project.media_pool.len(),
@@ -4804,8 +4804,8 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    assert!(app.session.otio_awaiting_decision().is_some());
-    app.finish_otio_import(Some(false));
+    let (job, ..) = app.session.otio_awaiting_decision().unwrap();
+    app.finish_otio_import(job, Some(false));
     assert_eq!(app.session.project.media_pool.len(), pool_len + 3);
     assert_eq!(app.session.project.folders.len(), 2);
 }

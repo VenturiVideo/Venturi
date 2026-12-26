@@ -255,11 +255,14 @@ fn files_under_skips_hidden_directories_below_the_base() {
     std::fs::write(dir.join("media/rospo.mp4"), b"x").unwrap();
     std::fs::write(dir.join(".rana.mp4"), b"x").unwrap();
 
-    let mut found = files_under(&dir);
+    let mut found = files_under(&dir, &AtomicBool::new(false)).unwrap();
     found.sort();
     assert_eq!(
         found,
         vec![dir.join(".rana.mp4"), dir.join("media/rospo.mp4")]
     );
-    assert_eq!(files_under(&trash), vec![trash.join("rana.mp4")]);
+    assert_eq!(
+        files_under(&trash, &AtomicBool::new(false)).unwrap(),
+        vec![trash.join("rana.mp4")]
+    );
 }
