@@ -47,6 +47,15 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// Keeps a thread of `pool` busy until dropped.
+fn occupy(pool: &JobPool, limit: usize) -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel();
+    pool.run(limit, move || {
+        let _ = held.recv();
+    });
+    release
+}
+
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[test]
@@ -54,7 +63,7 @@ fn an_import_waits_for_the_probes_of_a_replaced_project() {
     let mut session = Session::default();
     let limit = crate::import_worker::max_probes();
     let mut retiring: Vec<_> = (0..limit)
-        .map(|_| session.jobs.import_slots.acquire(limit))
+        .map(|_| occupy(&session.jobs.import_pool, limit))
         .collect();
     session.import_media(vec!["/missing/old.mp4".into()]);
     session.new_project();
@@ -65,7 +74,7 @@ fn an_import_waits_for_the_probes_of_a_replaced_project() {
     session.tick();
     assert_eq!(session.import_progress(), Some((0, 1)));
 
-    // One slot is enough: the rest may be stuck for long.
+    // One thread is enough: the rest may be stuck for long.
     retiring.pop();
     let mut events = Vec::new();
     wait_until("the import never ran", || {
@@ -82,7 +91,7 @@ fn an_import_waits_for_the_probes_of_a_replaced_project() {
 #[test]
 fn a_relink_waits_for_the_one_of_a_replaced_project() {
     let mut session = Session::default();
-    let retiring = session.jobs.relink_slots.acquire(1);
+    let retiring = occupy(&session.jobs.relink_pool, 1);
     session.relink(RelinkRequest::Chosen(Vec::new()));
     session.new_project();
     let job = session.relink(RelinkRequest::Chosen(Vec::new())).unwrap();
@@ -106,7 +115,7 @@ fn a_relink_waits_for_the_one_of_a_replaced_project() {
 #[test]
 fn an_otio_import_waits_for_the_one_of_a_replaced_project() {
     let mut session = Session::default();
-    let retiring = session.jobs.otio_slots.acquire(1);
+    let retiring = occupy(&session.jobs.otio_pool, 1);
     session.import_otio(Path::new("/missing/old.otio"));
     session.new_project();
     let job = session.import_otio(Path::new("/missing/new.otio")).unwrap();
@@ -122,4 +131,25 @@ fn an_otio_import_waits_for_the_one_of_a_replaced_project() {
         !session.has_running_jobs()
     });
     assert!(matches!(events[..], [SessionEvent::OtioFailed { job: failed, .. }] if failed == job));
+}
+
+#[test]
+fn work_queued_for_replaced_projects_does_not_pile_up() {
+    let mut session = Session::default();
+    let limit = crate::import_worker::max_probes();
+    let _probes: Vec<_> = (0..limit)
+        .map(|_| occupy(&session.jobs.import_pool, limit))
+        .collect();
+    let _otio = occupy(&session.jobs.otio_pool, 1);
+    let _relink = occupy(&session.jobs.relink_pool, 1);
+    let idle = Arc::strong_count(&session.waker.0);
+
+    for _ in 0..20 {
+        session.import_media(vec!["/missing/a.mp4".into()]);
+        session.import_otio(Path::new("/missing/a.otio")).unwrap();
+        session.relink(RelinkRequest::Chosen(Vec::new())).unwrap();
+        assert_eq!(Arc::strong_count(&session.waker.0), idle + 3);
+        session.new_project();
+        assert_eq!(Arc::strong_count(&session.waker.0), idle);
+    }
 }

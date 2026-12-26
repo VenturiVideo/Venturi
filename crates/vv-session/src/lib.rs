@@ -7,13 +7,13 @@ pub mod export;
 pub mod forced_relink;
 pub mod frame_provider;
 pub mod import_worker;
+pub mod job_pool;
 mod jobs;
 mod media_tree;
 pub mod relink_job;
 pub mod repeats;
 mod session;
 pub mod silence;
-pub mod slots;
 pub mod transcript;
 pub mod transcript_models;
 #[cfg(any(test, feature = "parakeet-webgpu"))]
