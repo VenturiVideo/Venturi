@@ -8,6 +8,8 @@ const MAX_LINE_CHARS: usize = 42;
 const MAX_CUE_SECS: f64 = 7.0;
 /// Shorter cues are gone before they can be read.
 const MIN_CUE_SECS: f64 = 1.0;
+/// Slack, in frames, for the rounding of times exactly at a threshold.
+const ROUNDING: f64 = 1e-6;
 
 /// Words shown together, from the first one's start to the last one's end,
 /// in timeline frames.
@@ -65,8 +67,8 @@ impl Cue<'_> {
 /// A new cue starts at a cut, a pause, a sentence's end, or where the words
 /// would no longer fit two lines or `MAX_CUE_SECS`.
 fn cues(words: &[TimelineWord], fps: f64) -> Vec<Cue<'_>> {
-    let pause = PAUSE_SECS * fps;
-    let longest = MAX_CUE_SECS * fps;
+    let pause = PAUSE_SECS * fps - ROUNDING;
+    let longest = MAX_CUE_SECS * fps + ROUNDING;
     let mut cues: Vec<Cue> = Vec::new();
     let mut previous: Option<&TimelineWord> = None;
     for word in words.iter().filter(|w| has_text(w)) {

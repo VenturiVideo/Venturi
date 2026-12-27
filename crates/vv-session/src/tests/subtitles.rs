@@ -157,3 +157,29 @@ fn a_word_longer_than_a_line_is_kept_whole() {
     let words = [word(0.0, 0.5, "before"), word(0.6, 1.0, &long)];
     assert_eq!(texts(&words), ["before", long.as_str()]);
 }
+
+#[test]
+fn a_pause_of_exactly_the_threshold_always_starts_a_new_cue() {
+    for i in 0..200 {
+        let end = i as f64 * 0.02 + 0.2;
+        let words = [word(end - 0.2, end, "a"), word(end + 0.6, end + 0.8, "b")];
+        assert_eq!(texts(&words), ["a", "b"]);
+    }
+}
+
+#[test]
+fn a_cue_of_exactly_seven_seconds_stays_whole() {
+    for i in 0..200 {
+        let start = i as f64 * 0.02;
+        let words: Vec<_> = (0..14)
+            .map(|k| {
+                word(
+                    start + (k as f64) * 0.5,
+                    start + ((k + 1) as f64) * 0.5,
+                    "w",
+                )
+            })
+            .collect();
+        assert_eq!(texts(&words).len(), 1);
+    }
+}
