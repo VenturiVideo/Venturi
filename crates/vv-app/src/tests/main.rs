@@ -4261,19 +4261,22 @@ fn in_out_marks_on_the_preview_trim_the_clip_dropped_on_the_timeline() {
 }
 
 #[test]
-fn clearing_preview_marks_uses_the_active_valid_preview() {
+fn a_preview_error_blocks_marking_but_not_clearing() {
     let (_dir, mut app, _) = browse_fixture("marks.mp4");
     let total = app.browse_total_frames();
     app.browse_marks.set_in(10, total);
     app.browse_marks.set_out(29, total);
 
     app.preview_error = Some("preview failed".into());
-    app.clear_in_point();
+    app.seek_browse(20);
+    app.preview_awaiting_frame = false;
+    app.mark_at_playhead(true);
     assert_eq!(app.browse_marks.resolve(total), (10, 30));
 
-    app.preview_error = None;
     app.clear_in_point();
     assert_eq!(app.browse_marks.resolve(total), (0, 30));
+    app.clear_out_point();
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
 }
 
 #[test]

@@ -1116,18 +1116,14 @@ impl VenturiApp {
 
     fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
         if self.browsing.is_some() {
-            if self.preview_error.is_some() {
-                None
-            } else {
-                let total = self.browse_total_frames();
-                let playhead = self.browse_playhead;
-                Some(MarkTarget {
-                    can_mark: total > 0 && !self.preview_awaiting_frame,
-                    marks: &mut self.browse_marks,
-                    total,
-                    playhead,
-                })
-            }
+            let total = self.browse_total_frames();
+            let playhead = self.browse_playhead;
+            Some(MarkTarget {
+                can_mark: total > 0 && self.preview_error.is_none() && !self.preview_awaiting_frame,
+                marks: &mut self.browse_marks,
+                total,
+                playhead,
+            })
         } else if let Some(timeline_id) = self.timeline_id {
             let total = self.session.project.timelines[timeline_id].total_frames();
             let playhead = self.timeline_state.playhead;
