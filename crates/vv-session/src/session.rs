@@ -8,7 +8,7 @@ use vv_core::{
 use std::collections::HashMap;
 
 use crate::jobs::{Jobs, Waker};
-use crate::project_lock::ProjectLock;
+use crate::project_lock::{ProjectLock, same_file};
 
 /// An open document: the project, its history and where it is saved.
 /// `project` and `history` are public so callers can borrow them apart;
@@ -152,7 +152,7 @@ impl Session {
         }
         if previous != self.path {
             // Another path to the same file: it now holds the older copy.
-            if lock.is_same(&self.lock) {
+            if self.path.as_deref().is_some_and(|p| same_file(p, &path)) {
                 self.saved_generation = mark.generation;
             }
             return;

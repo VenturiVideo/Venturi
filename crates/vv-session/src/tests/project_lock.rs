@@ -158,6 +158,34 @@ fn a_symlink_in_place_of_the_lock_file_does_not_harm_its_target() {
 }
 
 #[test]
+fn a_file_with_content_in_place_of_the_lock_file_is_not_removed() {
+    let dir = TempDir::new("vv-session-lock-not-ours");
+    let path = dir.join("p.vvproj");
+    drop(saved_session(&path));
+    let taken = dir.join(".~lock.p.vvproj#");
+    std::fs::write(&taken, "precious").unwrap();
+
+    drop(saved_session(&path));
+
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "precious");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaced_the_lock_file_is_not_removed() {
+    let dir = TempDir::new("vv-session-lock-swapped");
+    let path = dir.join("p.vvproj");
+    let session = saved_session(&path);
+    let other = dir.join("other");
+    std::fs::write(&other, "").unwrap();
+    std::fs::rename(&other, dir.join(".~lock.p.vvproj#")).unwrap();
+
+    drop(session);
+
+    assert_eq!(lock_files(&dir), [".~lock.p.vvproj#"]);
+}
+
+#[test]
 fn a_save_finishing_after_a_project_switch_keeps_the_new_project() {
     let dir = TempDir::new("vv-session-lock-late-save");
     let (a, b) = (dir.join("a.vvproj"), dir.join("b.vvproj"));
@@ -192,6 +220,20 @@ fn a_save_finishing_after_a_save_as_keeps_the_new_file() {
 #[test]
 fn a_late_save_over_a_newer_one_through_a_symlink_leaves_it_unsaved() {
     let dir = TempDir::new("vv-session-lock-late-alias");
+    late_save_through_a_symlink(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_save_over_a_newer_one_leaves_it_unsaved_without_a_lock_too() {
+    let dir = TempDir::new("vv-session-lock-late-alias-unlocked");
+    // A folder in place of the lock file: it cannot be opened.
+    std::fs::create_dir(dir.join(".~lock.p.vvproj#")).unwrap();
+    late_save_through_a_symlink(&dir);
+}
+
+#[cfg(unix)]
+fn late_save_through_a_symlink(dir: &Path) {
     let (path, link) = (dir.join("p.vvproj"), dir.join("link.vvproj"));
     let mut session = saved_session(&path);
     std::os::unix::fs::symlink(&path, &link).unwrap();

@@ -17,22 +17,19 @@ pub struct ProjectLock(Option<Arc<Held>>);
 struct Held {
     project: PathBuf,
     lock_path: PathBuf,
-    _file: File,
+    file: File,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // Still locked here: nobody else can be relying on this file.
-        let _ = std::fs::remove_file(&self.lock_path);
+        // Still locked here: no other Venturi can be relying on this file.
+        if is_lock_file(&self.file, &self.lock_path) {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
     }
 }
 
 impl ProjectLock {
-    /// Both are the lock of one file.
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
-        matches!((&self.0, &other.0), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
-    }
-
     /// `current` is returned again if it is already the lock of `path`.
     pub(crate) fn acquire(path: &Path, current: &Self) -> Result<Self, PersistenceError> {
         let Some(project) = real_path(path) else {
@@ -69,11 +66,16 @@ impl ProjectLock {
             return Ok(Self(Some(Arc::new(Held {
                 project,
                 lock_path,
-                _file: file,
+                file,
             }))));
         }
         Ok(Self::default())
     }
+}
+
+/// Both lead to one file, whether or not it can be locked.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || real_path(a).is_some_and(|a| real_path(b) == Some(a))
 }
 
 /// `path` without symlinks, even if the file does not exist yet.
@@ -84,6 +86,14 @@ fn real_path(path: &Path) -> Option<PathBuf> {
         dir => dir,
     };
     Some(dir.canonicalize().ok()?.join(path.file_name()?))
+}
+
+/// `path` is still `file` and not something else in its place. Ours are
+/// empty: one with content was somebody's before we locked it.
+fn is_lock_file(file: &File, path: &Path) -> bool {
+    file.metadata().is_ok_and(|m| m.len() == 0)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        && is_file_at(file, path)
 }
 
 #[cfg(unix)]
