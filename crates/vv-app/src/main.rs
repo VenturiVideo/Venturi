@@ -1118,8 +1118,11 @@ impl VenturiApp {
         if self.browsing.is_some() {
             let total = self.browse_total_frames();
             let playhead = self.browse_playhead;
+            // Seeking still works during the export, but the picture stays behind.
+            let stale_picture = self.preview_awaiting_frame
+                || (self.viewer_frozen() && !self.browsing_audio_only());
             Some(MarkTarget {
-                can_mark: total > 0 && self.preview_error.is_none() && !self.preview_awaiting_frame,
+                can_mark: total > 0 && self.preview_error.is_none() && !stale_picture,
                 marks: &mut self.browse_marks,
                 total,
                 playhead,

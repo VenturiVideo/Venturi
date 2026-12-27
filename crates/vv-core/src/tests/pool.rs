@@ -931,6 +931,71 @@ fn a_cycle_cut_by_the_depth_limit_does_not_share_its_usage() {
 }
 
 #[test]
+fn only_timelines_that_lead_back_to_each_other_share_a_cycle_group() {
+    let mut n = nested();
+    let inner_item = n.inner_item;
+    let middle_item = wrapped(&mut n, inner_item, 1);
+    let middle = n.project.media_pool[middle_item].compound.unwrap();
+    let whole = media_clip(middle_item, 0, 100, 111);
+    place(&mut n.project, n.outer, TrackKind::Video, vec![whole]);
+    let groups = cycle_groups(&n.project, n.outer);
+    assert_eq!(groups.len(), 3);
+    assert_ne!(groups[&middle], groups[&n.inner]);
+    assert_ne!(groups[&middle], groups[&n.outer]);
+
+    let closing = media_clip(middle_item, 0, 100, 112);
+    place(&mut n.project, n.inner, TrackKind::Video, vec![closing]);
+    let groups = cycle_groups(&n.project, n.outer);
+    assert_eq!(groups[&middle], groups[&n.inner]);
+    assert_ne!(groups[&middle], groups[&n.outer]);
+}
+
+#[test]
+fn muted_tracks_and_disabled_clips_use_nothing_at_any_depth() {
+    let mut n = nested();
+    for (kind, id) in [(TrackKind::Video, 110), (TrackKind::Audio, 111)] {
+        let whole = media_clip(n.inner_item, 0, 100, id);
+        place(&mut n.project, n.outer, kind, vec![whole]);
+    }
+    let audio_only = (MediaUses { audio: 1, video: 0 }, vec![(500, 600)]);
+    let video_only = (MediaUses { audio: 0, video: 1 }, vec![(200, 300)]);
+    for timeline in [n.inner, n.outer] {
+        for (track, left) in [(0, &audio_only), (1, &video_only)] {
+            let original = n.project.timelines[timeline].clone();
+            for mute in [true, false] {
+                let changed = &mut n.project.timelines[timeline].tracks[track];
+                changed.muted = mute;
+                changed.clips[0].disabled = !mute;
+                assert_eq!(media_uses(&n.project, n.outer)[&n.media], left.0);
+                assert_eq!(used_source_ranges(&n.project, n.outer, n.media), left.1);
+            }
+            n.project.timelines[timeline] = original;
+        }
+    }
+}
+
+#[test]
+fn a_crossing_shows_nothing_over_a_disabled_clip() {
+    for kind in [TransitionKind::CrossDissolve, TransitionKind::SmoothCut] {
+        let (mut project, [left, right]) = project_with_crossing(kind, 200);
+        let enabled = shown_ranges(&project, left);
+        first_track(&mut project).clips[1].disabled = true;
+        assert!(shown_ranges(&project, right).is_empty());
+        if kind == TransitionKind::CrossDissolve {
+            assert_eq!(shown_ranges(&project, left), vec![(20, 59)]);
+        } else {
+            assert_eq!(shown_ranges(&project, left), enabled);
+        }
+        first_track(&mut project).clips[1].disabled = false;
+        first_track(&mut project).clips[0].disabled = true;
+        assert!(shown_ranges(&project, left).is_empty());
+        if kind == TransitionKind::CrossDissolve {
+            assert_eq!(shown_ranges(&project, right), vec![(100, 139)]);
+        }
+    }
+}
+
+#[test]
 fn placements_with_different_trims_do_not_share_their_ranges() {
     let mut n = nested();
     let mut clips = vec![

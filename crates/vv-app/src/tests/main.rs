@@ -6098,6 +6098,27 @@ fn a_viewer_frozen_by_the_export_neither_shows_nor_marks_a_new_preview() {
 }
 
 #[test]
+fn a_preview_drawn_before_the_export_cannot_be_marked_during_it() {
+    let (_dir, mut app, _) = browse_fixture("drawn.mp4");
+    wait_for_browsed_frame(&mut app);
+    app.video_texture_id = Some(egui::TextureId::User(0));
+    app.preview_paused_for_export = true;
+    app.seek_browse(10);
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    app.preview_meta.as_mut().unwrap().has_video = false;
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10), "no picture to wait for");
+    app.clear_in_point();
+    app.preview_meta.as_mut().unwrap().has_video = true;
+
+    app.preview_paused_for_export = false;
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
 fn a_preview_that_does_not_decode_shows_its_error_instead_of_the_old_frame() {
     let (dir, mut app, media_id) = browse_fixture("decodes.mp4");
     let broken = dir.join("broken.mp4");

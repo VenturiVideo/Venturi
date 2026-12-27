@@ -184,7 +184,8 @@ pub fn duplicate_timeline(
 
 /// The source frame ranges (`in..out`, sorted, merged) of `media` that
 /// `timeline` shows, crossing transitions and the visible part of the
-/// compound clips placed on it included.
+/// compound clips placed on it included. Muted tracks and disabled
+/// clips show nothing.
 pub fn used_source_ranges(
     project: &Project,
     timeline: TimelineId,
@@ -259,7 +260,8 @@ struct UsageWalk<'a> {
     /// Without it, nested compounds placed more than once would be walked a
     /// number of times exponential in the depth.
     cache: HashMap<UsageKey, Rc<TimelineUsage>>,
-    reachable: HashMap<TimelineId, HashSet<TimelineId>>,
+    /// See [`cycle_groups`].
+    groups: HashMap<TimelineId, usize>,
 }
 
 impl<'a> UsageWalk<'a> {
@@ -268,7 +270,7 @@ impl<'a> UsageWalk<'a> {
             project,
             path: Vec::new(),
             cache: HashMap::new(),
-            reachable: HashMap::new(),
+            groups: cycle_groups(project, timeline),
         };
         walk.timeline(timeline, None, &[(FrameIdx::MIN, FrameIdx::MAX)])
     }
@@ -294,17 +296,15 @@ impl<'a> UsageWalk<'a> {
         usage
     }
 
-    fn cuts(&mut self, timeline: TimelineId) -> Vec<TimelineId> {
-        let project = self.project;
-        let reachable = self
-            .reachable
-            .entry(timeline)
-            .or_insert_with(|| reachable_timelines(project, timeline));
+    fn cuts(&self, timeline: TimelineId) -> Vec<TimelineId> {
+        // Every timeline of the path leads to `timeline`: those it leads back
+        // to are the ones in its group.
+        let group = self.groups.get(&timeline);
         let mut cuts: Vec<_> = self
             .path
             .iter()
             .copied()
-            .filter(|t| reachable.contains(t))
+            .filter(|t| self.groups.get(t) == group)
             .collect();
         cuts.sort_unstable();
         cuts
@@ -327,9 +327,12 @@ impl<'a> UsageWalk<'a> {
             return total;
         };
         self.path.push(timeline);
-        for track in tracks.iter().filter(|t| kind.is_none_or(|k| k == t.kind)) {
+        let shown = tracks
+            .iter()
+            .filter(|t| !t.muted && kind.is_none_or(|k| k == t.kind));
+        for track in shown {
             let mut crossed = crossing_usage(project, track, seen);
-            for clip in &track.clips {
+            for clip in track.clips.iter().filter(|c| !c.disabled) {
                 let ClipSource::Media(media) = clip.source else {
                     continue;
                 };
@@ -372,24 +375,55 @@ impl<'a> UsageWalk<'a> {
     }
 }
 
-/// `start` and the timelines nested in it at any depth.
-fn reachable_timelines(project: &Project, start: TimelineId) -> HashSet<TimelineId> {
-    let mut reachable = HashSet::new();
-    let mut pending = vec![start];
-    while let Some(current) = pending.pop() {
-        if !reachable.insert(current) {
+/// `start` and the timelines nested in it at any depth, each with the number of
+/// its group: two timelines share one when each leads back to the other.
+fn cycle_groups(project: &Project, start: TimelineId) -> HashMap<TimelineId, usize> {
+    // Kosaraju's algorithm, without recursion: the nesting may be of any depth.
+    let mut parents: HashMap<TimelineId, Vec<TimelineId>> = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut finished = Vec::new();
+    let mut pending = vec![(start, false)];
+    while let Some((current, nested_done)) = pending.pop() {
+        if nested_done {
+            finished.push(current);
             continue;
         }
-        let Some(timeline) = project.timelines.get(current) else {
+        if !visited.insert(current) {
             continue;
-        };
-        for clip in timeline.tracks.iter().flat_map(|t| &t.clips) {
-            if let ClipSource::Media(media) = clip.source {
-                pending.extend(project.media_pool.get(media).and_then(|m| m.compound));
-            }
+        }
+        pending.push((current, true));
+        for nested in nested_timelines(project, current) {
+            parents.entry(nested).or_default().push(current);
+            pending.push((nested, false));
         }
     }
-    reachable
+
+    let mut groups = HashMap::new();
+    for (group, &first) in finished.iter().rev().enumerate() {
+        let mut pending = vec![first];
+        while let Some(current) = pending.pop() {
+            if groups.contains_key(&current) {
+                continue;
+            }
+            groups.insert(current, group);
+            pending.extend(parents.get(&current).into_iter().flatten());
+        }
+    }
+    groups
+}
+
+/// The timelines placed directly on `timeline`.
+fn nested_timelines(project: &Project, timeline: TimelineId) -> HashSet<TimelineId> {
+    let tracks = project.timelines.get(timeline).map(|t| &t.tracks);
+    tracks
+        .into_iter()
+        .flatten()
+        .flat_map(|t| &t.clips)
+        .filter_map(|clip| match clip.source {
+            ClipSource::Media(media) => project.media_pool.get(media)?.compound,
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -423,8 +457,15 @@ fn crossing_usage(
         windows.push(window.clone());
         let cut = right.timeline_start;
         // Beyond the pair other clips are on screen.
-        let start = window.start.max(left.timeline_start);
-        let end = window.end.min(right.timeline_end());
+        let mut start = window.start.max(left.timeline_start);
+        let mut end = window.end.min(right.timeline_end());
+        // Nothing is drawn over a disabled clip, not even the other half.
+        if left.disabled {
+            start = cut;
+        }
+        if right.disabled {
+            end = cut;
+        }
         if crossing.transition.kind == TransitionKind::SmoothCut {
             let held = subtract_ranges(start..end, &windows[..hidden]);
             let shown = held
