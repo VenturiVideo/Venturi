@@ -225,6 +225,23 @@ fn project_copies_reuse_an_identical_file_and_never_overwrite_another() {
     assert_eq!(asked.get(), 2, "asked again after a mismatch");
 }
 
+#[test]
+fn a_project_copy_skips_a_name_it_cannot_read() {
+    let root = vv_media::test_support::TempDir::new("vv-app-library-unreadable-copy");
+    let dir = root.join("project");
+    // A folder opens like a file of its size, but reading it fails.
+    let unreadable = dir.join("logo.png");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    let size = std::fs::metadata(&unreadable).unwrap().len();
+    let src = root.join("logo.png");
+    std::fs::write(&src, vec![7; size as usize]).unwrap();
+
+    assert_eq!(
+        copy_for_project(&src, &dir, &|_| true).unwrap(),
+        dir.join("logo (2).png")
+    );
+}
+
 fn wait_for_pending(library: &mut Library) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while library.pending().next().is_some() {
