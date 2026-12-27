@@ -3,7 +3,7 @@
 //! back under the ids later steps refer to.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -241,13 +241,15 @@ struct MediaUsage {
 
 type TimelineUsage = HashMap<MediaId, MediaUsage>;
 
-/// What the usage of a timeline depends on, as long as there are no cycles.
+/// What the usage of a timeline depends on.
 #[derive(PartialEq, Eq, Hash)]
 struct UsageKey {
     timeline: TimelineId,
     kind: TrackKind,
     seen: Vec<(FrameIdx, FrameIdx)>,
     depth: usize,
+    /// The timelines being walked that it leads back to, where a cycle is cut.
+    cuts: Vec<TimelineId>,
 }
 
 struct UsageWalk<'a> {
@@ -257,8 +259,7 @@ struct UsageWalk<'a> {
     /// Without it, nested compounds placed more than once would be walked a
     /// number of times exponential in the depth.
     cache: HashMap<UsageKey, Rc<TimelineUsage>>,
-    /// In a cycle the usage depends on the path too: the cache is off.
-    cyclic: bool,
+    reachable: HashMap<TimelineId, HashSet<TimelineId>>,
 }
 
 impl<'a> UsageWalk<'a> {
@@ -267,7 +268,7 @@ impl<'a> UsageWalk<'a> {
             project,
             path: Vec::new(),
             cache: HashMap::new(),
-            cyclic: false,
+            reachable: HashMap::new(),
         };
         walk.timeline(timeline, None, &[(FrameIdx::MIN, FrameIdx::MAX)])
     }
@@ -283,17 +284,30 @@ impl<'a> UsageWalk<'a> {
             kind,
             seen: seen.to_vec(),
             depth: self.path.len(),
+            cuts: self.cuts(timeline),
         };
-        if !self.cyclic
-            && let Some(usage) = self.cache.get(&key)
-        {
+        if let Some(usage) = self.cache.get(&key) {
             return usage.clone();
         }
         let usage = Rc::new(self.timeline(timeline, Some(kind), seen));
-        if !self.cyclic {
-            self.cache.insert(key, usage.clone());
-        }
+        self.cache.insert(key, usage.clone());
         usage
+    }
+
+    fn cuts(&mut self, timeline: TimelineId) -> Vec<TimelineId> {
+        let project = self.project;
+        let reachable = self
+            .reachable
+            .entry(timeline)
+            .or_insert_with(|| reachable_timelines(project, timeline));
+        let mut cuts: Vec<_> = self
+            .path
+            .iter()
+            .copied()
+            .filter(|t| reachable.contains(t))
+            .collect();
+        cuts.sort_unstable();
+        cuts
     }
 
     /// The media `timeline` shows within its frames `seen`, on the tracks of
@@ -305,11 +319,7 @@ impl<'a> UsageWalk<'a> {
         seen: &[(FrameIdx, FrameIdx)],
     ) -> TimelineUsage {
         let mut total = TimelineUsage::new();
-        if self.path.contains(&timeline) {
-            self.cyclic = true;
-            return total;
-        }
-        if self.path.len() > MAX_COMPOUND_DEPTH as usize {
+        if self.path.contains(&timeline) || self.path.len() > MAX_COMPOUND_DEPTH as usize {
             return total;
         }
         let project = self.project;
@@ -360,6 +370,26 @@ impl<'a> UsageWalk<'a> {
         }
         total
     }
+}
+
+/// `start` and the timelines nested in it at any depth.
+fn reachable_timelines(project: &Project, start: TimelineId) -> HashSet<TimelineId> {
+    let mut reachable = HashSet::new();
+    let mut pending = vec![start];
+    while let Some(current) = pending.pop() {
+        if !reachable.insert(current) {
+            continue;
+        }
+        let Some(timeline) = project.timelines.get(current) else {
+            continue;
+        };
+        for clip in timeline.tracks.iter().flat_map(|t| &t.clips) {
+            if let ClipSource::Media(media) = clip.source {
+                pending.extend(project.media_pool.get(media).and_then(|m| m.compound));
+            }
+        }
+    }
+    reachable
 }
 
 #[derive(Default)]

@@ -893,6 +893,43 @@ fn deeply_shared_compounds_are_counted_without_walking_every_placement() {
     assert!(!media_uses(&n.project, too_deep).contains_key(&n.media));
 }
 
+/// `levels` timelines around `item`, each placing the previous one in full.
+fn wrapped(n: &mut Nested, mut item: MediaId, levels: usize) -> MediaId {
+    let empty = n.project.timelines[n.outer].clone();
+    for _ in 0..levels {
+        let timeline = n.project.timelines.insert(empty.clone());
+        let whole = media_clip(item, 0, 100, 110);
+        place(&mut n.project, timeline, TrackKind::Video, vec![whole]);
+        let outer_item = n.project.timeline_item(timeline, &empty, None);
+        item = n.project.media_pool.insert(outer_item);
+    }
+    item
+}
+
+/// `last` is placed twice at the same depth, but only once inside `inner`,
+/// which it places in turn: the depth limit hides the cycle from the other.
+#[test]
+fn a_cycle_cut_by_the_depth_limit_does_not_share_its_usage() {
+    let last_depth = MAX_COMPOUND_DEPTH as usize - 1;
+    let mut n = nested();
+    let inner_item = n.inner_item;
+    let last = wrapped(&mut n, inner_item, 1);
+    let middle = wrapped(&mut n, last, 1);
+    let closing = media_clip(middle, 0, 100, 111);
+    place(&mut n.project, n.inner, TrackKind::Video, vec![closing]);
+
+    let outside = wrapped(&mut n, last, last_depth - 1);
+    let inside = wrapped(&mut n, inner_item, last_depth - 3);
+    for (item, id) in [(outside, 112), (inside, 113)] {
+        let whole = media_clip(item, 0, 100, id);
+        place(&mut n.project, n.outer, TrackKind::Video, vec![whole]);
+    }
+    assert_eq!(
+        media_uses(&n.project, n.outer)[&n.media],
+        MediaUses { audio: 0, video: 2 }
+    );
+}
+
 #[test]
 fn placements_with_different_trims_do_not_share_their_ranges() {
     let mut n = nested();
