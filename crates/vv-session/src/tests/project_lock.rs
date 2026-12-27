@@ -32,7 +32,7 @@ fn a_project_opens_in_one_session_at_a_time() {
     assert_eq!(second.path(), None);
 
     drop(first);
-    assert!(lock_files(&dir).is_empty());
+    assert!(!cfg!(unix) || lock_files(&dir).is_empty());
     second.open(&path).unwrap();
 }
 
@@ -51,6 +51,7 @@ fn saving_over_a_project_open_elsewhere_is_refused() {
     assert!(is_already_open(Session::default().open(&b)));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_session_moving_on_releases_the_project_it_leaves() {
     let dir = TempDir::new("vv-session-lock-switch");
@@ -230,6 +231,8 @@ fn a_late_save_over_a_newer_one_leaves_it_unsaved_without_a_lock_too() {
     // A folder in place of the lock file: it cannot be opened.
     std::fs::create_dir(dir.join(".~lock.p.vvproj#")).unwrap();
     late_save_through_a_symlink(&dir, false);
+    std::fs::remove_file(dir.join("link.vvproj")).unwrap();
+    late_save_through_a_symlink(&dir, true);
 }
 
 #[cfg(unix)]

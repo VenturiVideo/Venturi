@@ -573,38 +573,6 @@ fn save_view_writes_the_file_only_when_nothing_else_is_unsaved() {
     assert!(session.has_unsaved_changes());
 }
 
-#[cfg(unix)]
-#[test]
-fn save_view_does_not_overwrite_a_file_it_cannot_replace() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = test_dir("save-view-in-place");
-    let path = dir.join("project.vvproj");
-    let mut session = Session::default();
-    let timeline_id = add_timeline(&mut session);
-    session.save_to(&path).unwrap();
-    let before = std::fs::read(&path).unwrap();
-    let set_mode = |mode| {
-        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    set_mode(0o555);
-    if std::fs::write(dir.join("probe"), "").is_ok() {
-        set_mode(0o755);
-        eprintln!("skipped: privileges bypass the folder mode");
-        return;
-    }
-
-    session.project.view.playheads.insert(timeline_id, 40);
-    let view = session.save_view();
-    let after_view = std::fs::read(&path).unwrap();
-    let explicit = session.save_to(&path);
-
-    set_mode(0o755);
-    assert!(view.is_err());
-    assert_eq!(after_view, before);
-    explicit.unwrap();
-    assert_ne!(std::fs::read(&path).unwrap(), before);
-}
-
 /// Folder of the media named `name`, and the folder's parent.
 fn folder_of(session: &Session, name: &str) -> (String, Option<String>) {
     let (_, item) = session

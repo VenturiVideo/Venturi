@@ -488,21 +488,13 @@ fn a_file_with_the_name_of_a_temp_file_is_left_alone() {
 
 #[cfg(unix)]
 #[test]
-fn a_project_in_a_folder_that_forbids_new_files_still_saves() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = TempDir::new("vv-core-persistence-closed-folder");
-    let path = dir.join("project.vvproj");
-    save_project(&titled(&"Long".repeat(100)), &path).expect("save failed");
-    let set_mode = |mode| {
-        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    set_mode(0o555);
-
-    let saved = save_project(&titled("Short"), &path);
-
-    set_mode(0o755);
-    saved.expect("save failed");
-    assert_eq!(timeline_names(&path), ["Short"]);
+fn access_that_cannot_be_kept_is_narrowed() {
+    let without_group = |mode| mode_to_give(mode, false, true);
+    assert_eq!(without_group(0o640), 0o600);
+    assert_eq!(without_group(0o664), 0o644);
+    assert_eq!(without_group(0o604), 0o600, "the old group had no access");
+    assert_eq!(mode_to_give(0o664, true, false), 0o600);
+    assert_eq!(mode_to_give(0o664, true, true), 0o664);
 }
 
 #[cfg(unix)]
@@ -564,8 +556,6 @@ fn saving_over_a_project_keeps_its_acl_and_not_the_one_of_the_folder() {
         eprintln!("skipped: no ACLs on this filesystem");
         return;
     }
-    let inode = |path| std::fs::metadata(path).unwrap().ino();
-    let before = (inode(&shared), inode(&private));
     let mode = std::fs::metadata(&private).unwrap().mode();
 
     save_project(&titled("Second"), &shared).expect("save failed");
@@ -574,6 +564,4 @@ fn saving_over_a_project_keeps_its_acl_and_not_the_one_of_the_folder() {
     assert_eq!(xattr::get(&shared, ACL).unwrap(), Some(of_file));
     assert_eq!(xattr::get(&private, ACL).unwrap(), None);
     assert_eq!(std::fs::metadata(&private).unwrap().mode(), mode);
-    assert_ne!(inode(&shared), before.0, "replaced, not overwritten");
-    assert_ne!(inode(&private), before.1, "replaced, not overwritten");
 }

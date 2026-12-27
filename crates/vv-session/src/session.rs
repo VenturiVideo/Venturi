@@ -8,7 +8,7 @@ use vv_core::{
 use std::collections::HashMap;
 
 use crate::jobs::{Jobs, Waker};
-use crate::project_lock::{ProjectLock, same_file};
+use crate::project_lock::ProjectLock;
 
 /// An open document: the project, its history and where it is saved.
 /// `project` and `history` are public so callers can borrow them apart;
@@ -74,13 +74,13 @@ impl Session {
 
     /// Writes the file again when only `project.view` changed since the
     /// last save. With unsaved edits it does nothing: saving the view would
-    /// save them too. Fails where the file cannot be saved atomically.
+    /// save them too.
     pub fn save_view(&mut self) -> Result<(), PersistenceError> {
         if self.has_unsaved_changes() || self.project.view == self.saved_view {
             return Ok(());
         }
         match self.path.clone() {
-            Some(path) => self.save_with(&path, vv_core::save_project_atomically),
+            Some(path) => self.save_to(&path),
             None => Ok(()),
         }
     }
@@ -152,9 +152,7 @@ impl Session {
         }
         if previous != self.path {
             // Another path to the same file: it now holds the older copy.
-            // The paths tell when it could not be locked.
-            if lock.is_same(&self.lock) || self.path.as_deref().is_some_and(|p| same_file(p, &path))
-            {
+            if lock.is_same(&self.lock) {
                 self.saved_generation = mark.generation;
             }
             return;
@@ -169,16 +167,8 @@ impl Session {
     }
 
     pub fn save_to(&mut self, path: &Path) -> Result<(), PersistenceError> {
-        self.save_with(path, vv_core::save_project)
-    }
-
-    fn save_with(
-        &mut self,
-        path: &Path,
-        write: fn(&Project, &Path) -> Result<(), PersistenceError>,
-    ) -> Result<(), PersistenceError> {
         let lock = self.lock_project(path)?;
-        write(&self.project, path)?;
+        vv_core::save_project(&self.project, path)?;
         self.path = Some(path.to_path_buf());
         self.lock = lock;
         self.mark_saved();

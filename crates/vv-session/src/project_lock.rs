@@ -7,15 +7,18 @@ use std::sync::Arc;
 
 use vv_core::PersistenceError;
 
-/// Released when the last clone goes. Empty where the folder does not allow
-/// a lock: not being able to lock never stops the user from working.
+/// Released when the last clone goes. Not `held` where the folder does not
+/// allow a lock: not being able to lock never stops the user from working.
 #[derive(Clone, Default)]
-pub struct ProjectLock(Option<Arc<Held>>);
+pub struct ProjectLock {
+    /// Where the path led when it was taken.
+    project: Option<PathBuf>,
+    held: Option<Arc<Held>>,
+}
 
 /// The lock is the system's, so one left by a crash does not count. It is not
 /// on the project file, which a save may replace with another.
 struct Held {
-    project: PathBuf,
     lock_path: PathBuf,
     file: File,
 }
@@ -30,9 +33,9 @@ impl Drop for Held {
 }
 
 impl ProjectLock {
-    /// Both are the lock of one file.
+    /// Both are of one file, whether or not it could be locked.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
-        matches!((&self.0, &other.0), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+        self.project.is_some() && self.project == other.project
     }
 
     /// `current` is returned again if it is already the lock of `path`.
@@ -40,11 +43,19 @@ impl ProjectLock {
         let Some(project) = real_path(path) else {
             return Ok(Self::default());
         };
-        if current.0.as_ref().is_some_and(|h| h.project == project) {
+        if current.held.is_some() && current.project.as_ref() == Some(&project) {
             return Ok(current.clone());
         }
+        let held = Self::hold(&project)?;
+        Ok(Self {
+            project: Some(project),
+            held,
+        })
+    }
+
+    fn hold(project: &Path) -> Result<Option<Arc<Held>>, PersistenceError> {
         let Some(name) = project.file_name() else {
-            return Ok(Self::default());
+            return Ok(None);
         };
         // LibreOffice's naming, which Nextcloud does not sync.
         let lock_path = project.with_file_name(format!(".~lock.{}#", name.to_string_lossy()));
@@ -57,30 +68,21 @@ impl ProjectLock {
                 .truncate(false)
                 .open(&lock_path)
             else {
-                return Ok(Self::default());
+                return Ok(None);
             };
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => return Err(PersistenceError::AlreadyOpen),
-                Err(TryLockError::Error(_)) => return Ok(Self::default()),
+                Err(TryLockError::Error(_)) => return Ok(None),
             }
             // Its previous owner may have removed it before we locked it.
             if !is_file_at(&file, &lock_path) {
                 continue;
             }
-            return Ok(Self(Some(Arc::new(Held {
-                project,
-                lock_path,
-                file,
-            }))));
+            return Ok(Some(Arc::new(Held { lock_path, file })));
         }
-        Ok(Self::default())
+        Ok(None)
     }
-}
-
-/// Both lead to one file, whether or not it can be locked.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    a == b || real_path(a).is_some_and(|a| real_path(b) == Some(a))
 }
 
 /// `path` without symlinks, even if the file does not exist yet.
@@ -94,9 +96,11 @@ fn real_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// `path` is still `file` and not something else in its place. Ours are
-/// empty: one with content was somebody's before we locked it.
+/// empty: one with content was somebody's before we locked it. Never true
+/// where files cannot be told apart: a lock file left behind does no harm.
 fn is_lock_file(file: &File, path: &Path) -> bool {
-    file.metadata().is_ok_and(|m| m.len() == 0)
+    cfg!(unix)
+        && file.metadata().is_ok_and(|m| m.len() == 0)
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
         && is_file_at(file, path)
 }

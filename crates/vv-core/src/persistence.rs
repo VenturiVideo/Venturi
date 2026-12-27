@@ -4,7 +4,6 @@ use crate::model::Project;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Names each save's temp file, so two saves of one project never share it.
@@ -24,30 +23,8 @@ pub enum PersistenceError {
 
 /// Atomic: the file at `path` is either the previous project or the new one,
 /// never a partial write, even if saving fails or the process dies midway.
-/// Except where replacing the file is not allowed or would change who can
-/// access it: there it is overwritten in place.
 pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceError> {
-    save(project, path, overwrite)
-}
-
-/// Like `save_project`, but fails instead of overwriting in place: for
-/// changes not worth putting the file at risk.
-pub fn save_project_atomically(project: &Project, path: &Path) -> Result<(), PersistenceError> {
-    save(
-        project,
-        path,
-        |_, _| Err(ErrorKind::PermissionDenied.into()),
-    )
-}
-
-/// `in_place` writes the file where it cannot be replaced.
-fn save(
-    project: &Project,
-    path: &Path,
-    in_place: fn(File, &[u8]) -> std::io::Result<()>,
-) -> Result<(), PersistenceError> {
     let contents = ron::ser::to_string_pretty(project, ron::ser::PrettyConfig::default())?;
-    let contents = contents.as_bytes();
     let target = resolve_links(path);
     // The rename needs only the folder's permission: this keeps a file
     // that forbids writing from being replaced.
@@ -60,25 +37,14 @@ fn save(
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    let (tmp, file) = match create_temp(dir, existing.is_some()) {
-        Ok(created) => created,
-        Err(e) => {
-            return match existing {
-                Some(existing) if e.kind() == ErrorKind::PermissionDenied => {
-                    Ok(in_place(existing, contents)?)
-                }
-                _ => Err(e.into()),
-            };
-        }
-    };
-    if let Some(existing) = existing
-        && !copy_access(&existing, &file)
-    {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(in_place(existing, contents)?);
+    let (tmp, file) = create_temp(dir, existing.is_some())?;
+    #[cfg(unix)]
+    if let Some(existing) = &existing {
+        copy_access(existing, &file);
     }
-    let written = write_synced(file, contents).and_then(|()| std::fs::rename(&tmp, &target));
+    drop(existing);
+    let written =
+        write_synced(file, contents.as_bytes()).and_then(|()| std::fs::rename(&tmp, &target));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
@@ -131,30 +97,45 @@ fn create_temp(dir: &Path, private: bool) -> std::io::Result<(PathBuf, File)> {
     }
 }
 
-/// Gives `to` the owner, group, ACL and mode of `from`; `false` if it could
-/// not. Tells by the result: some filesystems refuse changes that would
-/// change nothing.
+/// Gives `to`, still private, the owner, group, ACL and mode of `from`. What
+/// cannot be kept narrows who can access it, never widens it.
 #[cfg(unix)]
-fn copy_access(from: &File, to: &File) -> bool {
-    use std::os::unix::fs::{MetadataExt, fchown};
-    let access = |file: &File| {
-        let m = file.metadata()?;
-        std::io::Result::Ok((m.uid(), m.gid(), m.mode(), acl(file)?))
+fn copy_access(from: &File, to: &File) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+    let Ok(wanted) = from.metadata() else {
+        return;
     };
-    let Ok(wanted) = access(from) else {
-        return false;
+    // Apart: only root can give a file away, a user can change its group.
+    let _ = fchown(to, None, Some(wanted.gid()));
+    let _ = fchown(to, Some(wanted.uid()), None);
+    let group_kept = to.metadata().is_ok_and(|m| m.gid() == wanted.gid());
+    let acl_kept = match acl(from) {
+        // The entry for the group would apply to another one.
+        Ok(Some(_)) if !group_kept => false,
+        Ok(wanted) => {
+            set_acl(to, wanted.as_deref());
+            acl(to).is_ok_and(|got| got == wanted)
+        }
+        Err(_) => false,
     };
-    let _ = fchown(to, Some(wanted.0), Some(wanted.1));
-    set_acl(to, wanted.3.as_deref());
-    if let Ok(metadata) = from.metadata() {
-        let _ = to.set_permissions(metadata.permissions());
+    if !acl_kept {
+        set_acl(to, None);
     }
-    access(to).is_ok_and(|got| got == wanted)
+    let mode = mode_to_give(wanted.mode(), group_kept, acl_kept);
+    let _ = to.set_permissions(std::fs::Permissions::from_mode(mode));
 }
 
-#[cfg(not(unix))]
-fn copy_access(_from: &File, _to: &File) -> bool {
-    true
+#[cfg(unix)]
+fn mode_to_give(mode: u32, group_kept: bool, acl_kept: bool) -> u32 {
+    if !acl_kept {
+        return mode & 0o700;
+    }
+    if group_kept {
+        return mode;
+    }
+    // The old group now counts as others, and some others as the group.
+    let both = (mode >> 3) & mode & 0o7;
+    (mode & 0o700) | (both << 3) | both
 }
 
 #[cfg(target_os = "linux")]
@@ -188,17 +169,6 @@ fn set_acl(_file: &File, _acl: Option<&[u8]>) {}
 
 fn write_synced(mut file: File, contents: &[u8]) -> std::io::Result<()> {
     file.write_all(contents)?;
-    file.sync_all()
-}
-
-/// Writes over `file`, open at its start.
-fn overwrite(mut file: File, contents: &[u8]) -> std::io::Result<()> {
-    // The window and an agent can save at once: one after the other, or the
-    // file would mix the two.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _guard = ONE_AT_A_TIME.lock();
-    file.write_all(contents)?;
-    file.set_len(contents.len() as u64)?;
     file.sync_all()
 }
 
