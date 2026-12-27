@@ -336,7 +336,7 @@ fn save_project(shared: &Shared, request: McpRequest) {
     let ToolCall::SaveProject(args) = &request.call else {
         return;
     };
-    let (project, path, mark) = {
+    let (project, path, pending) = {
         let Some(slot) = shared.take_slot() else {
             return;
         };
@@ -350,18 +350,21 @@ fn save_project(shared: &Shared, request: McpRequest) {
                 );
             }
         };
-        (
-            slot.session.project.clone(),
-            path,
-            slot.session.change_mark(),
-        )
+        let pending = match slot.session.begin_save(&path) {
+            Ok(pending) => pending,
+            Err(e) => {
+                let e = ToolError(format!("cannot save to {}: {e}", path.display()));
+                return reply(request, Err(e));
+            }
+        };
+        (slot.session.project.clone(), path, pending)
     };
     let result = vv_core::save_project(&project, &path)
         .map_err(|e| ToolError(format!("cannot save to {}: {e}", path.display())));
     if result.is_ok()
         && let Some(mut slot) = shared.take_slot()
     {
-        slot.session.finish_save(path.clone(), mark);
+        slot.session.finish_save(pending);
     }
     reply(
         request,
@@ -374,25 +377,29 @@ fn open_project(shared: &Shared, request: McpRequest) {
     let ToolCall::OpenProject(args) = &request.call else {
         return;
     };
-    let unsaved = shared
-        .take_slot()
-        .is_some_and(|slot| slot.session.has_unsaved_changes());
-    if unsaved {
-        return reply(request, Err(unsaved_changes()));
-    }
     let path = PathBuf::from(&args.path);
-    let loaded = vv_core::load_project(&path).map(|mut project| {
+    let lock = {
+        let Some(slot) = shared.take_slot() else {
+            return;
+        };
+        if slot.session.has_unsaved_changes() {
+            return reply(request, Err(unsaved_changes()));
+        }
+        slot.session.lock_project(&path)
+    };
+    let loaded = lock.and_then(|lock| {
+        let mut project = vv_core::load_project(&path)?;
         vv_session::complete_legacy_media(&mut project);
-        project
+        Ok((project, lock))
     });
     let result = match loaded {
         Err(e) => Err(ToolError(format!("cannot open {}: {e}", args.path))),
-        Ok(project) => match shared.take_slot() {
+        Ok((project, lock)) => match shared.take_slot() {
             None => return,
             // The user may have edited meanwhile.
             Some(slot) if slot.session.has_unsaved_changes() => Err(unsaved_changes()),
             Some(mut slot) => {
-                slot.session.install_project(project, Some(path));
+                slot.session.install_project(project, Some((path, lock)));
                 Ok(ToolOutput::json(vv_mcp::project_json(&slot.session)))
             }
         },
