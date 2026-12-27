@@ -16,6 +16,8 @@ pub enum PersistenceError {
     Ron(#[from] ron::Error),
     #[error("RON error: {0}")]
     RonParse(#[from] ron::error::SpannedError),
+    #[error("the project is already open in another Venturi")]
+    AlreadyOpen,
 }
 
 /// Atomic: the file at `path` is either the previous project or the new one,
@@ -55,7 +57,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
 
 /// The file `path` leads to through its symlinks, existing or not: replacing
 /// a symlink would detach it from its target.
-fn resolve_links(path: &Path) -> PathBuf {
+pub fn resolve_links(path: &Path) -> PathBuf {
     let mut resolved = path.to_path_buf();
     // Past this many hops it is a loop: the OS gives up there too.
     for _ in 0..40 {
