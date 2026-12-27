@@ -680,7 +680,12 @@ impl VenturiApp {
             return;
         }
         self.import_warnings = result.warnings.iter().map(otio_warning_text).collect();
-        if let Some(&timeline_id) = result.timelines.first() {
+        // An agent may have undone the import meanwhile.
+        if let Some(&timeline_id) = result
+            .timelines
+            .first()
+            .filter(|&&id| self.session.project.timelines.contains_key(id))
+        {
             self.open_timeline(timeline_id);
             self.spawn_render_ahead_if_needed(timeline_id);
         }

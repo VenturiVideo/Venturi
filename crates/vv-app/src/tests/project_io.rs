@@ -108,3 +108,27 @@ fn a_delayed_media_added_event_after_undo_does_not_create_a_timeline() {
     assert!(app.session.project.timelines.is_empty());
     assert!(app.thumbnails.is_empty());
 }
+
+#[test]
+fn a_delayed_otio_event_after_undo_does_not_open_its_timeline() {
+    let mut app = VenturiApp::default();
+    let timeline = app.session.create_timeline(vv_core::Timeline {
+        name: "Edit".into(),
+        fps: vv_core::Rational::new(25, 1),
+        resolution: (64, 48),
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    app.session.history.undo(&mut app.session.project);
+    app.handle_session_event(vv_session::SessionEvent::OtioImported {
+        job: 1,
+        result: vv_session::OtioMerged {
+            timelines: vec![timeline],
+            added_media: Vec::new(),
+            folder: None,
+            warnings: Vec::new(),
+        },
+    });
+    assert_eq!(app.timeline_id, None);
+}
