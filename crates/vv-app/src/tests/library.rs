@@ -272,3 +272,18 @@ fn a_dropped_folder_becomes_library_folders_with_its_media() {
     assert_eq!(library.assets.len(), 2);
     assert_eq!(Library::open(root.join("library")).assets.len(), 2);
 }
+
+#[test]
+fn saving_an_asset_replaces_its_file_instead_of_writing_over_it() {
+    let root = temp_root("asset_replace");
+    let (project, id) = project_with_file(&root.join("clip.mp4"), 1);
+
+    write_asset(&root, &asset("a", "First", payload(&project, id))).unwrap();
+    let path = root.join("assets/a.json");
+    let old = root.join("old");
+    std::fs::hard_link(&path, &old).unwrap();
+
+    write_asset(&root, &asset("a", "Second", payload(&project, id))).unwrap();
+    assert!(std::fs::read_to_string(&old).unwrap().contains("First"));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Second"));
+}

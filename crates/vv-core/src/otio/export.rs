@@ -21,7 +21,7 @@ pub fn export_otio(
     measure: Option<MeasureTitle>,
 ) -> Result<(), OtioError> {
     let contents = serde_json::to_string_pretty(&timeline_to_otio(project, timeline, measure))?;
-    std::fs::write(path, contents)?;
+    crate::write_atomic(path, contents.as_bytes())?;
     Ok(())
 }
 

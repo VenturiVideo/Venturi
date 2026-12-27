@@ -1,11 +1,11 @@
-//! Saving and loading the project in RON.
+//! Saving and loading the project in RON, and the safe replacement of a file.
 
 use crate::model::Project;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Names each save's temp file, so two saves of one project never share it.
+/// Names each save's temp file, so two saves of one file never share it.
 static SAVE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
@@ -20,32 +20,37 @@ pub enum PersistenceError {
     AlreadyOpen,
 }
 
-/// Atomic: the file at `path` is either the previous project or the new one,
-/// never a partial write, even if saving fails or the process dies midway.
 pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceError> {
     let contents = ron::ser::to_string_pretty(project, ron::ser::PrettyConfig::default())?;
+    write_atomic(path, contents.as_bytes())?;
+    Ok(())
+}
+
+/// Atomic: the file at `path` is either the previous one or the new one,
+/// never a partial write, even if writing fails or the process dies midway.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let target = resolve_links(path);
     // The rename needs only the folder's permission: this keeps a file
     // that forbids writing from being replaced.
     match std::fs::OpenOptions::new().write(true).open(&target) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
     let dir = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    // Bounded, whatever the length of the project's name.
+    // Bounded, whatever the length of the file's name.
     let tmp = dir.join(format!(
-        ".vvproj-save.{}.{}.tmp",
+        ".venturi-save.{}.{}.tmp",
         std::process::id(),
         SAVE.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = write_synced(&tmp, contents.as_bytes(), &target)
-        .and_then(|()| std::fs::rename(&tmp, &target));
+    let written =
+        write_synced(&tmp, contents, &target).and_then(|()| std::fs::rename(&tmp, &target));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        return Err(e);
     }
     // Makes the rename itself survive a crash; best effort.
     #[cfg(unix)]
@@ -69,7 +74,7 @@ pub fn resolve_links(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Never readable by more than the project it replaces, even while written.
+/// Never readable by more than the file it replaces, even while written.
 fn write_synced(tmp: &Path, contents: &[u8], target: &Path) -> std::io::Result<()> {
     let permissions = std::fs::metadata(target).map(|m| m.permissions()).ok();
     let mut options = std::fs::OpenOptions::new();

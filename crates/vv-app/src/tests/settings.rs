@@ -573,3 +573,50 @@ fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
     assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
     assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }
+
+#[test]
+fn saving_replaces_the_settings_file_instead_of_writing_over_it() {
+    let dir = TempDir::new("settings_replace");
+    let path = dir.join("settings.json");
+
+    let mut settings = Settings::default();
+    settings.save(&path).unwrap();
+
+    let first = std::fs::read(&path).unwrap();
+    std::fs::hard_link(&path, dir.join("old.json")).unwrap();
+
+    settings.proxy_enabled = true;
+    settings.save(&path).unwrap();
+
+    assert_eq!(std::fs::read(dir.join("old.json")).unwrap(), first);
+    assert_ne!(std::fs::read(&path).unwrap(), first);
+}
+
+#[test]
+fn saving_unchanged_settings_does_not_write_the_file() {
+    let dir = TempDir::new("settings_unchanged");
+    let path = dir.join("settings.json");
+
+    let mut settings = Settings::default();
+    settings.save(&path).unwrap();
+
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+
+    settings.save(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        std::time::UNIX_EPOCH
+    );
+
+    settings.proxy_enabled = true;
+    settings.save(&path).unwrap();
+    assert_ne!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        std::time::UNIX_EPOCH
+    );
+}

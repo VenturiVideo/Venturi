@@ -444,6 +444,26 @@ fn exports_a_transition_as_an_item_that_takes_no_time() {
 }
 
 #[test]
+fn exporting_replaces_the_file_instead_of_writing_over_it() {
+    let dir = crate::test_support::TempDir::new("otio_replace");
+    let (mut project, timeline_id, _other) = project();
+    let path = dir.join("timeline.otio");
+
+    export_otio(&project, timeline_id, &path, None).unwrap();
+    let old = dir.join("old");
+    std::fs::hard_link(&path, &old).unwrap();
+
+    project.timelines[timeline_id].name = "Renamed".to_string();
+    export_otio(&project, timeline_id, &path, None).unwrap();
+    assert!(
+        std::fs::read_to_string(&old)
+            .unwrap()
+            .contains("Timeline 1")
+    );
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Renamed"));
+}
+
+#[test]
 fn keeps_what_otio_cannot_represent_in_metadata() {
     let (mut project, timeline_id, media) = project();
     let mut clip = Clip::from_source_range(
