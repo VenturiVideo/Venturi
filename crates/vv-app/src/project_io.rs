@@ -4,6 +4,13 @@
 use super::*;
 use std::sync::Arc;
 
+fn persistence_error_text(e: &vv_core::PersistenceError) -> String {
+    match e {
+        vv_core::PersistenceError::AlreadyOpen => t!("project.already_open").into_owned(),
+        e => e.to_string(),
+    }
+}
+
 /// Linux dialog filters are case-sensitive globs, so `mp4` becomes `[mM][pP]4`
 /// to show `.MP4` (GoPro). macOS and Windows are already case-insensitive and
 /// do not take globs here.
@@ -478,13 +485,16 @@ impl VenturiApp {
 
     pub(crate) fn save_project_to(&mut self, path: &Path) {
         self.store_view();
-        self.copy_library_media_into_project(path);
         match self.session.save_to(path) {
             Ok(()) => {
                 self.project_error = None;
+                self.copy_library_media_into_project(path);
                 self.remember_recent_project(path.to_path_buf());
             }
-            Err(e) => self.project_error = Some(t!("project.save_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.save_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 
@@ -749,7 +759,10 @@ impl VenturiApp {
                 self.remember_recent_project(path);
                 self.reset_for_replaced_project();
             }
-            Err(e) => self.project_error = Some(t!("project.open_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.open_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 
