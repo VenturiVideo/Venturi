@@ -221,6 +221,35 @@ fn projects_the_agent_opens_and_saves_in_the_window_are_locked() {
     assert!(elsewhere.open(&free).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_slow_open_does_not_replace_a_project_opened_meanwhile() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-slow-open");
+    let (saved, slow) = (dir.join("saved.vvproj"), dir.join("slow.vvproj"));
+    Session::default().save_to(&saved).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+    let (mut app, handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(ToolCall::OpenProject(vv_mcp::OpenProjectArgs {
+        path: slow.display().to_string(),
+    }));
+    // Returns once the host is reading the pipe.
+    let mut pipe = std::fs::OpenOptions::new().write(true).open(&slow).unwrap();
+
+    app.mcp_checkout();
+    app.session.new_project();
+    let epoch = app.session.epoch();
+    app.mcp_checkin(&ctx);
+    std::io::Write::write_all(&mut pipe, &std::fs::read(&saved).unwrap()).unwrap();
+    drop(pipe);
+
+    let refused = wait(&mut reply, Duration::from_secs(30)).unwrap();
+    assert!(refused.unwrap_err().0.contains("another project"));
+    app.mcp_checkout();
+    assert_eq!(app.session.epoch(), epoch);
+}
+
 fn video_file(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {
     let dir = vv_media::test_support::TempDir::new("vv-app-mcp-host");
     let path = dir.join(name);
