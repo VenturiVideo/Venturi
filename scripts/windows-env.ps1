@@ -7,6 +7,11 @@ if (-not (Test-Path (Join-Path $ffmpeg 'bin\avcodec-*.dll'))) {
 }
 $env:FFMPEG_DIR = $ffmpeg
 
+# bindgen, run by ffmpeg-sys-next's build script, overflows the 1 MB main
+# thread stack of an unoptimized build with a recent libclang.
+$env:CARGO_PROFILE_DEV_BUILD_OVERRIDE_OPT_LEVEL = '3'
+$env:CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_OPT_LEVEL = '3'
+
 if (-not $env:LIBCLANG_PATH) {
     $env:LIBCLANG_PATH = Join-Path $env:ProgramFiles 'LLVM\bin'
 }

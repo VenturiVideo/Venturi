@@ -87,7 +87,7 @@ fn insert_whole(session: &mut Session, timeline: TimelineId, media: MediaId, sta
         start,
         TargetTracks {
             video: Some(0),
-            extra_audio: None,
+            audio: None,
         },
     )
     .unwrap();
@@ -228,6 +228,7 @@ fn saving_and_opening_follow_the_unsaved_state() {
     session.save_to(&path).unwrap();
     assert!(!session.has_unsaved_changes());
     assert_eq!(session.path(), Some(path.as_path()));
+    drop(session);
 
     let mut reopened = Session::default();
     reopened.open(&path).unwrap();

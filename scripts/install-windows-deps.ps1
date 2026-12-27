@@ -42,11 +42,12 @@ $deps = if ($env:VENTURI_DEPS) { $env:VENTURI_DEPS } else { Join-Path $env:LOCAL
 $ffmpeg = Join-Path $deps 'ffmpeg'
 if (-not (Test-Path (Join-Path $ffmpeg 'bin\avcodec-*.dll'))) {
     # GPL shared build (libx264, librubberband, NVENC, Vulkan, D3D11VA) from a
-    # dated BtbN release, so builds are reproducible. Bump the tag and the hash
-    # together; the hash is the one listed in that release's checksums.sha256.
-    $tag = 'autobuild-2026-11-27-12-42'
-    $name = 'ffmpeg-n9.0.2-982-g836df4e858-win64-gpl-shared-9.0'
-    $sha256 = '94687d75c4d653c99cc071022f11b3990f0eb50aff185d1f5983b02eb2947af9'
+    # dated BtbN release, so builds are reproducible. Only a month's last build
+    # stays published for long (daily ones go after two weeks). Bump the tag and
+    # the hash together; the hash is the one in that release's checksums.sha256.
+    $tag = 'autobuild-2026-11-30-12-45'
+    $name = 'ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1'
+    $sha256 = '65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4'
     $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$name.zip"
     New-Item -ItemType Directory -Force $deps | Out-Null
     $zip = Join-Path $deps 'ffmpeg.zip'

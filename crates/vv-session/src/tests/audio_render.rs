@@ -492,6 +492,7 @@ fn normalize(mode: NormalizeMode) -> AudioEffect {
         target_db: -1.0,
         mode,
         set_level: SetLevel::Relative,
+        peak_ceiling_db: None,
     })
 }
 

@@ -693,11 +693,13 @@ fn d3d11va_decodes_the_same_frames_as_software() {
     let want = decode_all(Decoder::open(&path).unwrap());
     let device = crate::hw::HwDevice::D3d11va;
     let devices = std::slice::from_ref(&device);
-    let hw = Decoder::open_with(&path, devices, crate::hw::HwPriority::Normal).unwrap();
+    let mut hw = Decoder::open_with(&path, devices, crate::hw::HwPriority::Normal).unwrap();
+    let got: Vec<_> = std::iter::from_fn(|| hw.next_frame().unwrap()).collect();
+    // After decoding: a device that fails reopens the decoder in software.
     if crate::hw::available(&device) {
         assert_eq!(hw.hw_device(), Some(&device));
     }
-    assert_same_frames(&decode_all(hw), &want);
+    assert_same_frames(&got, &want);
 }
 
 #[test]

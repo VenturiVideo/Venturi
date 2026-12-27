@@ -33,7 +33,7 @@ pub(crate) fn clip_file(dir: &Path, name: &str) -> PathBuf {
 }
 
 pub(crate) fn handled(session: &mut Session, call: ToolCall) -> ToolResult {
-    match dispatch(session, call) {
+    match dispatch(session, call, Progress::default()) {
         Dispatch::Handled(result) => result,
         Dispatch::Deferred(_) => panic!("expected an immediate result"),
     }
@@ -49,7 +49,7 @@ pub(crate) fn error(session: &mut Session, call: ToolCall) -> String {
 
 /// Runs a deferred call to completion, as a host does.
 pub(crate) fn run_deferred(session: &mut Session, call: ToolCall) -> ToolResult {
-    let Dispatch::Deferred(pending) = dispatch(session, call) else {
+    let Dispatch::Deferred(pending) = dispatch(session, call, Progress::default()) else {
         panic!("expected a deferred call");
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -59,7 +59,7 @@ pub(crate) fn run_deferred(session: &mut Session, call: ToolCall) -> ToolResult 
                 return result;
             }
         }
-        if let Some(result) = pending.poll() {
+        if let Some(result) = pending.poll(session, true) {
             return result;
         }
         assert!(std::time::Instant::now() < deadline, "never resolved");
@@ -228,6 +228,44 @@ fn save_open_and_new_project() {
     assert_eq!(project["path"], json!(path));
     let missing = dir.join("nope.vvproj");
     assert!(error(&mut session, open(&missing)).starts_with("cannot open "));
+}
+
+#[test]
+fn a_failed_save_keeps_the_project_path_and_unsaved_state() {
+    let dir = test_dir("save-failure");
+    let mut session = Session::default();
+    let save = |path: &Path| {
+        ToolCall::SaveProject(SaveProjectArgs {
+            path: Some(path.display().to_string()),
+        })
+    };
+    ok(&mut session, ToolCall::CreateTimeline(create("T")));
+    let path = dir.join("p.vvproj");
+    ok(&mut session, save(&path));
+    ok(&mut session, ToolCall::CreateTimeline(create("U")));
+
+    let missing = dir.join("missing").join("p.vvproj");
+    assert!(error(&mut session, save(&missing)).starts_with("cannot save to "));
+
+    let project = ok(&mut session, ToolCall::GetProject);
+    assert_eq!(project["path"], json!(path));
+    assert_eq!(project["unsaved"], true);
+}
+
+#[test]
+fn a_project_open_elsewhere_is_refused_with_a_hint_to_attach() {
+    let dir = test_dir("already-open");
+    let path = dir.join("p.vvproj");
+    let mut window = Session::default();
+    window.save_to(&path).unwrap();
+
+    let open = ToolCall::OpenProject(OpenProjectArgs {
+        path: path.display().to_string(),
+    });
+    let message = error(&mut Session::default(), open);
+
+    assert!(message.contains("already open"), "{message}");
+    assert!(message.contains("--attach"), "{message}");
 }
 
 #[test]

@@ -142,17 +142,19 @@ pub fn resolve(
                 // Hybrid laptop: decoding on the discrete GPU would wake it.
                 return d3d11va.into_iter().chain([vulkan_on(integrated)]).collect();
             }
-            has_nvidia
-                .then_some(HwDevice::Cuda)
-                .into_iter()
-                .chain(d3d11va)
-                .chain(real.first().map(vulkan_on))
-                .collect()
+            let nvdec = has_nvidia.then_some(HwDevice::Cuda);
+            let vulkan = real.first().map(vulkan_on);
+            if platform == Platform::Windows {
+                return nvdec.into_iter().chain(d3d11va).chain(vulkan).collect();
+            }
+            // Vulkan first: its frames can stay on the GPU up to the
+            // encoder (#133), NVDEC's cannot.
+            vulkan.into_iter().chain(nvdec).collect()
         }
     }
 }
 
-fn resolve_here(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo]) -> Vec<HwDevice> {
+pub fn resolve_here(mode: HwDecodeMode, gpus: &[wgpu::AdapterInfo]) -> Vec<HwDevice> {
     resolve(mode, gpus, Platform::current())
 }
 
@@ -212,6 +214,7 @@ pub fn device_label(device: &HwDevice) -> String {
         HwDevice::Vulkan(Some(gpu)) => format!("Vulkan, {gpu}"),
         HwDevice::Vulkan(None) => "Vulkan".into(),
         HwDevice::D3d11va => "D3D11VA".into(),
+        HwDevice::VulkanShared(_) => "Vulkan, zero-copy".into(),
     }
 }
 

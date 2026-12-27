@@ -7,13 +7,13 @@ use std::sync::Once;
 use vst3::Steinberg::{FIDString, kPlatformTypeHWND};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW,
-    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_STYLE, WM_CLOSE,
-    WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, RegisterClassExW, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WINDOW_STYLE, WM_CLOSE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use super::Resizer;
@@ -83,17 +83,22 @@ fn register_class() {
     });
 }
 
-/// The window size whose client area is `client`.
-fn outer_size(style: WINDOW_STYLE, client: (i32, i32)) -> (i32, i32) {
+/// Sizes the window for a client area of `client`, with the frame of its
+/// monitor's DPI (the app is per-monitor DPI aware).
+fn set_client_size(hwnd: HWND, style: WINDOW_STYLE, client: (i32, i32)) {
     let mut rect = RECT {
         left: 0,
         top: 0,
         right: client.0,
         bottom: client.1,
     };
-    // SAFETY: a valid rect, left as it is on failure.
-    unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0) };
-    (rect.right - rect.left, rect.bottom - rect.top)
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: a valid rect, left as it is on failure; a stale handle only makes the calls fail.
+    unsafe {
+        AdjustWindowRectExForDpi(&mut rect, style, 0, 0, GetDpiForWindow(hwnd));
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height, flags);
+    }
 }
 
 pub(super) struct Window {
@@ -115,7 +120,6 @@ impl Window {
         if resizable {
             style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
         }
-        let (width, height) = outer_size(style, size);
         let class = wide(CLASS_NAME);
         let title = wide(title);
         // SAFETY: the class is registered and the strings outlive the call.
@@ -127,8 +131,8 @@ impl Window {
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                width,
-                height,
+                size.0,
+                size.1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 GetModuleHandleW(std::ptr::null()),
@@ -146,6 +150,8 @@ impl Window {
             resized: Cell::new(false),
             waker,
         });
+        // Once created, the window has a monitor, and so a DPI for its frame.
+        set_client_size(hwnd, style, size);
         // SAFETY: `state` outlives the slot, cleared in Drop.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&state) as isize);
@@ -169,10 +175,7 @@ impl Window {
         let size = self.size.clone();
         Rc::new(move |width, height| {
             size.set((width, height));
-            let (width, height) = outer_size(style, (width, height));
-            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-            // SAFETY: a stale handle only makes the call fail.
-            unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height, flags) };
+            set_client_size(hwnd, style, (width, height));
         })
     }
 

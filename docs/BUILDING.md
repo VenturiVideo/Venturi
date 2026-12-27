@@ -86,8 +86,9 @@ points libclang at the MSVC headers through `INCLUDE`: with a newer Visual
 Studio installed without its C++ tools, the bindings otherwise fail on
 `'stdint.h' file not found`.
 
-The window renders through Direct3D 12 or Vulkan, whichever `wgpu` picks;
-Vulkan video decoding and export need the GPU vendor's driver. Settings live
+The window renders through Direct3D 12 (OpenGL as a fallback); set
+`WGPU_BACKEND=vulkan` to render through Vulkan instead. Vulkan video decoding
+and export need the GPU vendor's driver either way. Settings live
 in `%APPDATA%\venturi`, the library (which holds copies of the media) and the
 caches in `%LOCALAPPDATA%\venturi`, so roaming profiles do not sync them.
 VST3 plugins are found in `%COMMONPROGRAMFILES%\VST3` and
@@ -106,10 +107,28 @@ From the workspace root:
 ```sh
 cargo build -p vv-app            # debug
 cargo build -p vv-app --release  # release (optimised, much slower to compile)
+cargo build -p vv-app --profile fast-release
 ```
+
+`fast-release` is optimised like release but builds in parallel (no LTO);
+the binary is in `target/fast-release`. For local testing, not for shipping.
 
 The first build is slow (`ffmpeg-next`'s bindgen + compiling `wgpu`);
 subsequent ones are incremental.
+
+With `--features parakeet-webgpu`, the app also offers the Parakeet
+transcription engine (settings, Transcript): one multilingual model on the
+GPU, downloaded at first use. It runs on ONNX Runtime, loaded at run time
+from `../lib/venturi` next to the binary's folder, or from `VV_ORT_DIR`. For
+the cargo builds, download it once (Linux x86_64 only):
+
+```sh
+scripts/fetch-onnxruntime.sh "${CARGO_TARGET_DIR:-target}/lib/venturi"
+```
+
+It is not linked because the prebuilt static library needs a CPU with BMI2
+even to start the app. `vv-transcribe` also has `parakeet-cuda`, for NVIDIA
+GPUs through CUDA, which does link it.
 
 ## Run
 

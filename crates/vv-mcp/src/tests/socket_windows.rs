@@ -21,9 +21,14 @@ fn wait_for(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-// A pid no editor has: the test must not see, nor be seen by, a running Venturi.
+// This test process's own names: `live_sockets` never lists them, and test runs
+// side by side do not collide.
+fn test_prefix() -> String {
+    format!("vv-mcp-test-{}-", std::process::id())
+}
+
 fn test_pipe(pid: u32) -> PathBuf {
-    socket_dir().join(format!("{}{}", pipe_prefix(), socket_name(pid)))
+    socket_dir().join(format!("{}{}", test_prefix(), socket_name(pid)))
 }
 
 #[tokio::test]
@@ -57,10 +62,11 @@ fn live_sockets_list_the_pipes_being_served_only() {
     let path = test_pipe(pid);
     let (handle, _inbox) = channel(|| {});
     let server = SocketServer::start_at(handle, path.clone()).unwrap();
-    assert!(live_sockets(&socket_dir()).contains(&(pid, path.clone())));
+    assert!(live_pipes(&socket_dir(), &test_prefix()).contains(&(pid, path.clone())));
+    assert!(!live_sockets(&socket_dir()).contains(&(pid, path.clone())));
 
     drop(server);
-    assert!(!live_sockets(&socket_dir()).contains(&(pid, path)));
+    assert!(!live_pipes(&socket_dir(), &test_prefix()).contains(&(pid, path)));
 }
 
 #[test]

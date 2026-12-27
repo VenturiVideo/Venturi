@@ -38,7 +38,11 @@ fn pipe_prefix() -> String {
 /// The pipes of this user's editors, by pid: a pipe goes away with its process.
 #[cfg(windows)]
 pub fn live_sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
-    let prefix = pipe_prefix();
+    live_pipes(dir, &pipe_prefix())
+}
+
+#[cfg(windows)]
+fn live_pipes(dir: &Path, prefix: &str) -> Vec<(u32, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -46,7 +50,7 @@ pub fn live_sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
-            let pid = pid_of(Path::new(name.to_str()?.strip_prefix(&prefix)?))?;
+            let pid = pid_of(Path::new(name.to_str()?.strip_prefix(prefix)?))?;
             Some((pid, dir.join(name)))
         })
         .collect();
@@ -266,6 +270,13 @@ fn pipe_instance(
 }
 
 #[cfg(windows)]
+fn next_instance(path: &Path) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
+    pipe_instance(path, false)
+        .inspect_err(|e| eprintln!("MCP pipe server stopped: no new instance: {e}"))
+        .ok()
+}
+
+#[cfg(windows)]
 async fn accept(
     mut listener: tokio::net::windows::named_pipe::NamedPipeServer,
     path: PathBuf,
@@ -277,11 +288,14 @@ async fn accept(
         tokio::select! {
             _ = &mut stop => return,
             connected = listener.connect() => if connected.is_err() {
+                // A client gone before the connect can leave the instance unusable.
+                let Some(next) = next_instance(&path) else { return };
+                listener = next;
                 continue;
             },
         }
         // The connected instance is the client's stream; the next client needs a new one.
-        let Ok(next) = pipe_instance(&path, false) else {
+        let Some(next) = next_instance(&path) else {
             return;
         };
         let stream = std::mem::replace(&mut listener, next);
@@ -336,7 +350,7 @@ pub fn bridge_stdio(pid: Option<u32>) -> std::io::Result<()> {
     let runtime = new_runtime()?;
     let result = runtime.block_on(async {
         let socket = connect(&path, server_pid).await?;
-        bridge(socket).await
+        bridge(socket, tokio::io::stdin(), tokio::io::stdout()).await
     });
     // Stdin's reader thread would otherwise hold a plain drop forever.
     runtime.shutdown_background();
@@ -361,35 +375,50 @@ async fn connect(
     path: &Path,
     server_pid: u32,
 ) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
-    let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(path)?;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    let mut attempts = 0;
+    let pipe = loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
+            // Every instance is taken until the server creates the next one.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) && attempts < 50 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            result => break result?,
+        }
+    };
     crate::pipe_security::check_server(&pipe, server_pid)?;
     Ok(pipe)
 }
 
 #[cfg(unix)]
-async fn bridge(socket: tokio::net::UnixStream) -> std::io::Result<()> {
+async fn bridge(
+    socket: tokio::net::UnixStream,
+    mut input: impl AsyncRead + Unpin + Send + 'static,
+    mut output: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let (mut from_socket, mut to_socket) = tokio::io::split(socket);
-    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    // A Unix socket can half-close, so replies still in flight after stdin ends are delivered.
-    let (_, done) = tokio::join!(
-        async {
-            let _ = pump(&mut stdin, &mut to_socket).await;
-            let _ = to_socket.shutdown().await;
-        },
-        pump(&mut from_socket, &mut stdout),
-    );
-    done
+    // A Unix socket can half-close, so replies still in flight after the
+    // input ends are delivered; the editor closing ends the bridge anyway.
+    tokio::spawn(async move {
+        let _ = pump(&mut input, &mut to_socket).await;
+        let _ = to_socket.shutdown().await;
+    });
+    pump(&mut from_socket, &mut output).await
 }
 
 #[cfg(windows)]
-async fn bridge(pipe: tokio::net::windows::named_pipe::NamedPipeClient) -> std::io::Result<()> {
+async fn bridge(
+    pipe: tokio::net::windows::named_pipe::NamedPipeClient,
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> std::io::Result<()> {
     let (mut from_pipe, mut to_pipe) = tokio::io::split(pipe);
-    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
-    // A pipe has no half-close: the end of stdin ends the bridge.
+    // A pipe has no half-close: the end of the input ends the bridge.
     tokio::select! {
-        _ = pump(&mut stdin, &mut to_pipe) => Ok(()),
-        done = pump(&mut from_pipe, &mut stdout) => done,
+        _ = pump(&mut input, &mut to_pipe) => Ok(()),
+        done = pump(&mut from_pipe, &mut output) => done,
     }
 }
 

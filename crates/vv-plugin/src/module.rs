@@ -299,14 +299,11 @@ fn open(bin: &Path) -> Result<(ManuallyDrop<libloading::Library>, *mut c_void), 
 #[cfg(windows)]
 fn open(bin: &Path) -> Result<(ManuallyDrop<libloading::Library>, *mut c_void), libloading::Error> {
     use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library};
-    // The DLLs a plugin ships next to its binary must resolve from there.
-    let flags = if bin.is_absolute() {
-        LOAD_WITH_ALTERED_SEARCH_PATH
-    } else {
-        0
-    };
+    // The DLLs a plugin ships next to its binary resolve from there: the
+    // altered search path takes that folder from an absolute path only.
+    let bin = std::path::absolute(bin).unwrap_or_else(|_| bin.to_path_buf());
     // SAFETY: loading a plugin runs its initialisers; that is what hosting means.
-    let lib = unsafe { Library::load_with_flags(bin, flags)? };
+    let lib = unsafe { Library::load_with_flags(&bin, LOAD_WITH_ALTERED_SEARCH_PATH)? };
     Ok((ManuallyDrop::new(lib.into()), std::ptr::null_mut()))
 }
 

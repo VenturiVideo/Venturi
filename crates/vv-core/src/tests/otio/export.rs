@@ -486,4 +486,27 @@ fn windows_paths_become_file_urls_with_the_drive_or_the_server() {
         file_url(Path::new(r"\\nas\media\a.mp4")),
         "file://nas/media/a.mp4"
     );
+    assert_eq!(
+        file_url(Path::new(r"\\localhost\media\a.mp4")),
+        "file:////localhost/media/a.mp4"
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\C:\clips\a.mp4")),
+        "file:///C:/clips/a.mp4"
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\UNC\nas\media\a.mp4")),
+        "file://nas/media/a.mp4"
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\UNC\localhost\media\a.mp4")),
+        "file:////localhost/media/a.mp4"
+    );
+    // No plain form: the prefix stays.
+    assert_eq!(
+        file_url(Path::new(
+            r"\\?\Volume{1f73a3c9-0000-0000-0000-000000000000}\a.mp4"
+        )),
+        "file://%3F/Volume%7B1f73a3c9-0000-0000-0000-000000000000%7D/a.mp4"
+    );
 }

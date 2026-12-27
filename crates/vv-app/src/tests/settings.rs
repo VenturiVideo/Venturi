@@ -112,7 +112,7 @@ fn save_then_load_keeps_custom_shortcuts_and_defaults_for_the_rest() {
     );
     assert!(!loaded.proxy_enabled);
     assert_eq!(loaded.proxy_quality, ProxyQuality::default());
-    assert_eq!(loaded.preview_resolution, PreviewResolution::Full);
+    assert_eq!(loaded.preview_resolution, PreviewResolution::Auto);
     assert_eq!(
         loaded.cache_budget_bytes,
         Settings::default().cache_budget_bytes
@@ -173,6 +173,8 @@ fn save_then_load_keeps_custom_panel_layout_and_defaults_it_when_absent() {
         keyframe_editor_open: true,
         mixer_open: true,
         color_window_open: true,
+        transcript_font_size: 18.0,
+        transcript_progress: Some(TranscriptProgress::Word),
         color_scopes: [
             vv_render::ScopeKind::Histogram,
             vv_render::ScopeKind::Parade,
@@ -242,10 +244,20 @@ fn effect_presets_are_saved_and_a_broken_one_is_dropped_alone() {
         name: "Mine".into(),
         params: eq,
     }];
+    settings.chain_presets = vec![Preset {
+        name: "Voice".into(),
+        params: vec![vv_core::AudioEffect::new(
+            vv_core::AudioEffectKind::Limiter(vv_core::Limiter::DEFAULT),
+        )],
+    }];
+    settings.default_master_chain = Some("Voice".into());
     settings.kinetic_scroll = false;
     settings.input_device = Some("USB Microphone".into());
     settings.recording_format = Some(vv_media::audio_file::AudioFileFormat::Flac);
     settings.recording_dir = Some("/tmp/takes".into());
+    settings
+        .cache_dirs
+        .insert("proxies".into(), "/mnt/fast/proxies".into());
     settings.save(&path).unwrap();
     assert_eq!(Settings::load(&path), settings);
 
@@ -264,6 +276,16 @@ fn effect_presets_are_saved_and_a_broken_one_is_dropped_alone() {
     assert_eq!(loaded.compressor_presets, settings.compressor_presets);
     assert_eq!(loaded.eq_presets, settings.eq_presets);
     assert!(!loaded.kinetic_scroll, "the rest of the file still reads");
+}
+
+#[test]
+fn a_default_chain_that_is_no_longer_a_preset_is_forgotten() {
+    let dir = TempDir::new("vv-settings-default-chain");
+    let path = dir.join("settings.json");
+    let mut settings = Settings::default();
+    settings.default_master_chain = Some("Gone".into());
+    settings.save(&path).unwrap();
+    assert_eq!(Settings::load(&path).default_master_chain, None);
 }
 
 #[test]
@@ -390,16 +412,8 @@ fn a_blocked_bundle_is_retried_only_once_it_changed_on_disk() {
     let bundle = dir.join("Crash.vst3");
     #[cfg(target_os = "macos")]
     let binary = bundle.join("Contents/MacOS/Crash");
-    #[cfg(windows)]
-    let binary = bundle.join(format!(
-        "Contents/{}-win/Crash.vst3",
-        std::env::consts::ARCH
-    ));
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let binary = bundle.join(format!(
-        "Contents/{}-linux/Crash.so",
-        std::env::consts::ARCH
-    ));
+    #[cfg(not(target_os = "macos"))]
+    let binary = vv_plugin::bundle_binary(&bundle).unwrap();
     std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
     std::fs::write(&binary, b"").unwrap();
     let marker = dir.join("scan.marker");
@@ -545,4 +559,17 @@ fn the_scanned_state_is_written_as_before() {
         written(Some(Vec::new())),
         (serde_json::json!([]), serde_json::json!(true))
     );
+}
+
+#[test]
+fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
+    let auto = PreviewResolution::Auto;
+    assert_eq!(auto.divisor(1.0), 1);
+    assert_eq!(auto.divisor(2.0), 1, "zoomed in");
+    assert_eq!(auto.divisor(0.6), 1);
+    assert_eq!(auto.divisor(0.5), 2);
+    assert_eq!(auto.divisor(0.31), 3, "4K in a 1200-pixel viewer");
+    assert_eq!(auto.divisor(0.05), 4);
+    assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
+    assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }

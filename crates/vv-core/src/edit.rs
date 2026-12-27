@@ -6,9 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     AddTrack, Clip, ClipId, ClipSource, Command, CommandLabel, CompositeCommand, EffectStack,
-    FrameIdx, History, Keyframed, LiftDelete, LinkClips, LinkGroupId, MediaId, MoveClips, Project,
-    Rational, Rgba, RippleDeleteGap, SlipClip, SplitClip, TimelineId, TitleParams, TrackKind,
-    TrimClip, TrimEdge,
+    FrameIdx, History, Keyframed, LiftDelete, LinkClips, LinkGroupId, MarkerId, MediaId, MoveClips,
+    Project, Rational, Rgba, RippleDeleteGap, SetMarker, SlipClip, SplitClip, TimelineId,
+    TitleParams, TrackKind, TrimClip, TrimEdge,
 };
 
 pub type ClipRef = (usize, ClipId);
@@ -42,12 +42,12 @@ impl Generator {
     }
 }
 
-/// Where an insertion puts its clips. `extra_audio` is a track created for
-/// this insertion: the first audio stream goes there.
+/// Where an insertion puts its clips. `audio` is where the first audio stream
+/// goes; without it the audio follows the video: V2 → A2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetTracks {
     pub video: Option<usize>,
-    pub extra_audio: Option<usize>,
+    pub audio: Option<usize>,
 }
 
 /// A portion of a media to put on a timeline, in media frames.
@@ -441,6 +441,34 @@ pub fn insert_clips<K: PartialEq>(
     history.do_command(project, Box::new(CompositeCommand::new(label, commands)));
 }
 
+/// The first unlocked track of `kind` numbered `rank` or below (V2 is rank
+/// 1), creating the missing ones; returns its index and rank.
+pub fn unlocked_track_from_rank(
+    project: &mut Project,
+    history: &mut History,
+    timeline_id: TimelineId,
+    kind: TrackKind,
+    rank: usize,
+) -> (usize, usize) {
+    let tl = &project.timelines[timeline_id];
+    if let Some((found_rank, (index, _))) = tl
+        .tracks_of_kind(kind)
+        .enumerate()
+        .skip(rank)
+        .find(|(_, (_, t))| !t.locked)
+    {
+        return (index, found_rank);
+    }
+    let count = tl.tracks_of_kind(kind).count();
+    for _ in count..rank {
+        add_track(project, history, timeline_id, kind);
+    }
+    (
+        add_track(project, history, timeline_id, kind),
+        count.max(rank),
+    )
+}
+
 /// Inserts the video clip and one audio clip per stream at `start`, all in
 /// one link group, creating the audio tracks that are missing. Returns the
 /// new clips, or `None` for an unknown media.
@@ -457,15 +485,7 @@ pub fn insert_media(
     let tl = &project.timelines[timeline_id];
     let rate = Rational::conform_rate(tl.fps, meta.fps);
     let has_audio_tracks = tl.first_track_index(TrackKind::Audio).is_some();
-    let mut audio_track_indices: Vec<usize> = tl
-        .tracks_of_kind(TrackKind::Audio)
-        .filter(|(_, t)| !t.locked)
-        .map(|(i, _)| i)
-        .collect();
-    if let Some(extra) = tracks.extra_audio {
-        audio_track_indices.retain(|i| *i != extra);
-        audio_track_indices.insert(0, extra);
-    }
+    let rank_of = |kind, index| tl.tracks_of_kind(kind).position(|(i, _)| i == index);
 
     // Without audio tracks the audio of a video is dropped, but an
     // audio-only insertion creates them.
@@ -477,8 +497,20 @@ pub fn insert_media(
     } else {
         0
     };
-    while audio_track_indices.len() < num_audio_streams {
-        audio_track_indices.push(add_track(project, history, timeline_id, TrackKind::Audio));
+    let first_rank = match (tracks.audio, tracks.video) {
+        (Some(audio), _) => rank_of(TrackKind::Audio, audio),
+        (None, Some(video)) if takes_video => rank_of(TrackKind::Video, video),
+        _ => None,
+    }
+    .unwrap_or(0);
+
+    let mut audio_track_indices = Vec::with_capacity(num_audio_streams);
+    let mut rank = first_rank;
+    for _ in 0..num_audio_streams {
+        let (index, found_rank) =
+            unlocked_track_from_rank(project, history, timeline_id, TrackKind::Audio, rank);
+        audio_track_indices.push(index);
+        rank = found_rank + 1;
     }
 
     let audio_clip_ids: Vec<ClipId> = (0..num_audio_streams)
@@ -568,6 +600,18 @@ pub fn move_clips(
     timeline_id: TimelineId,
     moves: Vec<(ClipId, usize, usize, FrameIdx)>,
 ) {
+    move_clips_and_markers(project, history, timeline_id, moves, &[], 0);
+}
+
+/// `move_clips`, with `markers` shifted by `marker_delta` in the same undo step.
+pub fn move_clips_and_markers(
+    project: &mut Project,
+    history: &mut History,
+    timeline_id: TimelineId,
+    moves: Vec<(ClipId, usize, usize, FrameIdx)>,
+    markers: &[MarkerId],
+    marker_delta: FrameIdx,
+) {
     // The moved clips stay out of the room making, even at their old place.
     let ranges: Vec<(usize, FrameIdx, FrameIdx)> = moves
         .iter()
@@ -585,6 +629,13 @@ pub fn move_clips(
     let mut commands: Vec<Box<dyn Command>> = Vec::new();
     crate::make_room_for_ranges(project, timeline_id, &ranges, &exclude, &mut commands);
     commands.push(Box::new(MoveClips::new(timeline_id, moves)));
+    if marker_delta != 0 {
+        let timeline = &project.timelines[timeline_id];
+        for marker in markers.iter().filter_map(|&id| timeline.marker(id)) {
+            let moved = marker.shifted(marker_delta);
+            commands.push(Box::new(SetMarker::moved(timeline_id, moved)));
+        }
+    }
     history.do_command(
         project,
         Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),

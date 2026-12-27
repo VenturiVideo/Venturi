@@ -1248,6 +1248,8 @@ fn windows_path(url_path: &str) -> String {
     };
     match url_path.strip_prefix('/') {
         Some(rest) if drive(rest) => rest.replace('/', "\\"),
+        // `file:////host/share`: a UNC path written whole.
+        Some(rest) if rest.starts_with('/') => url_path.replace('/', "\\"),
         Some(_) => url_path.to_owned(),
         None if url_path.is_empty() => String::new(),
         None => format!("\\\\{}", url_path.replace('/', "\\")),

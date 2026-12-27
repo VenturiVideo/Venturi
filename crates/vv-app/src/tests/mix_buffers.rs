@@ -531,6 +531,7 @@ fn a_master_normalization_is_measured_over_budget() {
             target_db: 0.0,
             mode: vv_core::NormalizeMode::SamplePeak,
             set_level: vv_core::SetLevel::Relative,
+            peak_ceiling_db: None,
         },
     )];
     let mut cache = MixBufferCache::spawn(48_000, 1);
@@ -671,6 +672,7 @@ fn dropping_the_cache_stops_the_stretches_and_measures_running() {
             target_db: 0.0,
             mode: vv_core::NormalizeMode::Loudness,
             set_level: vv_core::SetLevel::Relative,
+            peak_ceiling_db: None,
         },
     )];
     let mut cache = MixBufferCache::spawn(48_000, 1);
@@ -846,8 +848,20 @@ fn queued(slot: AnalysisSlot, key: u64) -> OwnedAnalysis {
 fn only_an_outdated_level_in_flight_is_stopped_by_a_newer_one_of_its_slot() {
     let mut project = Project::default();
     let id = project.timelines.insert(queued_timeline());
-    let slot = (id, vv_core::MixerChannel::Master, 0, 0);
-    let other = (id, vv_core::MixerChannel::Master, 1, 0);
+    let slot = (
+        id,
+        vv_core::MixerChannel::Master,
+        0,
+        0,
+        vv_core::NormalizeMode::SamplePeak,
+    );
+    let other = (
+        id,
+        vv_core::MixerChannel::Master,
+        1,
+        0,
+        vv_core::NormalizeMode::SamplePeak,
+    );
     let aborts = |inflight: (AnalysisSlot, u64), wanted: &[u64], queue: OwnedAnalysis| {
         let mut cache = MixBufferCache::spawn(48_000, 1);
         *cache.level_inflight.lock().unwrap() = Some(inflight);
@@ -1115,7 +1129,13 @@ fn a_failed_level_measure_is_reported_with_its_strip_until_measured() {
     let mut project = Project::default();
     let timeline_id = project.timelines.insert(queued_timeline());
     let timeline = queued_timeline();
-    let slot = (timeline_id, vv_core::MixerChannel::Track(1), 2, 0);
+    let slot = (
+        timeline_id,
+        vv_core::MixerChannel::Track(1),
+        2,
+        0,
+        vv_core::NormalizeMode::SamplePeak,
+    );
     let nested = analysis(&project, &timeline, 2).key();
     let key = analysis(&project, &timeline, 1).key();
     cache.level(analysis(&project, &timeline, 1));

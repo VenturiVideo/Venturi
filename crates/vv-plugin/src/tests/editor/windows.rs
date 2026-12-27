@@ -49,20 +49,9 @@ fn a_resize_by_the_user_is_reported_once_and_wakes_the_app() {
     let (mut window, wakes) = window(true);
     window.idle();
     let before = wakes.load(Ordering::SeqCst);
-    let (width, height) = outer_size(window.style, (500, 350));
-    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-    // SAFETY: a live window; what dragging its border ends up calling.
-    unsafe {
-        SetWindowPos(
-            window.hwnd,
-            std::ptr::null_mut(),
-            0,
-            0,
-            width,
-            height,
-            flags,
-        )
-    };
+    // The SetWindowPos that dragging the border ends up calling, without the
+    // resizer's bookkeeping of the size the plugin asked for.
+    set_client_size(window.hwnd, window.style, (500, 350));
     assert!(wakes.load(Ordering::SeqCst) > before);
     assert_eq!(window.idle(), Some((500, 350)));
     assert_eq!(window.idle(), None);

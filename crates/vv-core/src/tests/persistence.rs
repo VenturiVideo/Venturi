@@ -306,3 +306,165 @@ fn a_title_saved_with_plain_text_loads_without_text_keyframes() {
     let text = ron::to_string(&title).unwrap();
     assert_eq!(ron::from_str::<TitleParams>(&text).unwrap(), title);
 }
+
+fn titled(name: &str) -> Project {
+    let mut project = Project::default();
+    project.timelines.insert(Timeline {
+        name: name.into(),
+        fps: Rational::new(30, 1),
+        resolution: (1920, 1080),
+        tracks: Vec::new(),
+        markers: Vec::new(),
+        master: Default::default(),
+    });
+    project
+}
+
+fn timeline_names(path: &std::path::Path) -> Vec<String> {
+    let project = load_project(path).expect("load failed");
+    project.timelines.values().map(|t| t.name.clone()).collect()
+}
+
+fn dir_entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn saving_over_a_project_replaces_it_and_leaves_no_temp_file() {
+    let dir = TempDir::new("vv-core-persistence-replace");
+    let path = dir.join("project.vvproj");
+
+    save_project(&titled("First"), &path).expect("first save failed");
+    save_project(&titled("Second"), &path).expect("second save failed");
+
+    assert_eq!(timeline_names(&path), ["Second"]);
+    assert_eq!(dir_entries(&dir), ["project.vvproj"]);
+}
+
+#[test]
+fn a_failed_save_keeps_the_previous_project_and_leaves_no_temp_file() {
+    let dir = TempDir::new("vv-core-persistence-failure");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("Kept"), &path).expect("save failed");
+    // A non-empty directory in place of the destination makes the rename fail.
+    let blocked = dir.join("blocked.vvproj");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("inside"), "x").unwrap();
+
+    assert!(save_project(&titled("Lost"), &blocked).is_err());
+
+    assert_eq!(timeline_names(&path), ["Kept"]);
+    assert_eq!(dir_entries(&dir), ["blocked.vvproj", "project.vvproj"]);
+}
+
+#[test]
+fn a_failed_save_into_a_missing_folder_writes_nothing() {
+    let dir = TempDir::new("vv-core-persistence-missing");
+    let path = dir.join("missing").join("project.vvproj");
+
+    assert!(save_project(&titled("Nowhere"), &path).is_err());
+    assert!(dir_entries(&dir).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_through_a_symlink_updates_its_target_and_keeps_the_link() {
+    let dir = TempDir::new("vv-core-persistence-symlink");
+    let real = dir.join("real.vvproj");
+    let link = dir.join("link.vvproj");
+    save_project(&titled("Before"), &real).expect("save failed");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    save_project(&titled("After"), &link).expect("save through link failed");
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(timeline_names(&real), ["After"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_project_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("vv-core-persistence-perms");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("First"), &path).expect("save failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    save_project(&titled("Second"), &path).expect("save failed");
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_read_only_project_fails_and_keeps_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("vv-core-persistence-read-only");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("Kept"), &path).expect("save failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        eprintln!("skipped: privileges bypass the file mode");
+        return;
+    }
+
+    assert!(save_project(&titled("Replaced"), &path).is_err());
+
+    assert_eq!(timeline_names(&path), ["Kept"]);
+    assert_eq!(dir_entries(&dir).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_write_only_project_replaces_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("vv-core-persistence-write-only");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("First"), &path).expect("save failed");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+    save_project(&titled("Second"), &path).expect("save failed");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(timeline_names(&path), ["Second"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_through_a_dangling_symlink_creates_its_target_and_keeps_the_link() {
+    let dir = TempDir::new("vv-core-persistence-dangling");
+    let real = dir.join("real.vvproj");
+    let link = dir.join("link.vvproj");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    save_project(&titled("Created"), &link).expect("save through link failed");
+
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(timeline_names(&real), ["Created"]);
+}
+
+#[test]
+fn a_name_as_long_as_the_filesystem_allows_still_saves() {
+    let dir = TempDir::new("vv-core-persistence-long");
+    let path = dir.join(format!("{}.vvproj", "p".repeat(248)));
+
+    save_project(&titled("Long"), &path).expect("save failed");
+
+    assert_eq!(timeline_names(&path), ["Long"]);
+}

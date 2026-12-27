@@ -2,6 +2,8 @@
 //! drag (Alt+drag stretches a single-frame marker into a range) and the
 //! note editor.
 
+use std::collections::BTreeSet;
+
 use vv_core::{ClipColor, FrameIdx, Marker, MarkerId, Project, TimelineId};
 
 use super::{
@@ -236,8 +238,17 @@ pub(super) fn show_markers(
             || state
                 .marker_editor
                 .as_ref()
-                .is_some_and(|e| e.id == marker.id);
-        paint_marker(painter, lane, x0, x1, shown.color, highlighted);
+                .is_some_and(|e| e.id == marker.id)
+            || state
+                .selected_markers()
+                .is_some_and(|ids| ids.contains(&marker.id));
+        // Those following a clip drag are painted by `paint_following`.
+        if !state
+            .moving()
+            .is_some_and(|d| d.markers.contains(&marker.id))
+        {
+            paint_marker(painter, lane, x0, x1, shown.color, highlighted);
+        }
     }
 
     if let Some(drag) = new_drag {
@@ -291,6 +302,25 @@ fn drag_preview(
         }
     }
     preview
+}
+
+/// The markers `following` a clip drag, `delta` frames from their place.
+pub(super) fn paint_following(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    content_width: f32,
+    markers: &[Marker],
+    following: &BTreeSet<MarkerId>,
+    delta: FrameIdx,
+    px_per_frame: f32,
+) {
+    let lane = lane_rect(origin, content_width);
+    let x_of = |frame: FrameIdx| origin.x + frame as f32 * px_per_frame;
+    for marker in markers.iter().filter(|m| following.contains(&m.id)) {
+        let shown = marker.shifted(delta);
+        let (x0, x1) = (x_of(shown.start), x_of(shown.end()));
+        paint_marker(painter, lane, x0, x1, shown.color, true);
+    }
 }
 
 fn paint_marker(
