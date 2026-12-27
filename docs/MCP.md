@@ -31,6 +31,13 @@ To start from an existing project, add its path:
 `vv-app mcp /path/to/project.vvproj`. The agent saves with `save_project`.
 Nothing is saved automatically.
 
+A project is open in one place at a time: opening one that is open in a
+Venturi window, or saving over it, is an error. To work on it together, attach
+to the window. While a project is open, a hidden `.~lock.<name>#` file sits
+next to it; one left by a crash does no harm. This does not protect a project
+synced between two computers, one also open in a Venturi too old to know the
+lock, or one in a folder where the lock cannot be created.
+
 In other MCP clients, the server entry looks like this:
 
 ```json
