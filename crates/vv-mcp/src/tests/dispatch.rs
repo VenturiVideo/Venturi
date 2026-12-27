@@ -253,6 +253,22 @@ fn a_failed_save_keeps_the_project_path_and_unsaved_state() {
 }
 
 #[test]
+fn a_project_open_elsewhere_is_refused_with_a_hint_to_attach() {
+    let dir = test_dir("already-open");
+    let path = dir.join("p.vvproj");
+    let mut window = Session::default();
+    window.save_to(&path).unwrap();
+
+    let open = ToolCall::OpenProject(OpenProjectArgs {
+        path: path.display().to_string(),
+    });
+    let message = error(&mut Session::default(), open);
+
+    assert!(message.contains("already open"), "{message}");
+    assert!(message.contains("--attach"), "{message}");
+}
+
+#[test]
 fn undo_and_redo_name_the_step() {
     let mut session = Session::default();
     assert_eq!(error(&mut session, ToolCall::Undo), "nothing to undo");
