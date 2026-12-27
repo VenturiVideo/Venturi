@@ -4013,6 +4013,7 @@ fn dropping_a_project_opens_it_after_the_unsaved_changes_question() {
     let mut saved = VenturiApp::default();
     saved.create_timeline("Dropped".into(), vv_core::Rational::new(25, 1), (64, 48));
     saved.save_project_to(&project_path);
+    drop(saved);
 
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 10);
@@ -4567,6 +4568,7 @@ fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     // A "new" project in memory (another clip, another
     // selection/playhead): loading must replace everything, not
     // merge.
+    drop(app);
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 999);
     app.timeline_state.playhead = 42;
