@@ -3,6 +3,7 @@
 //! the UI for seconds.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use vv_core::MediaMeta;
@@ -23,6 +24,13 @@ pub struct ImportWorker {
     paths: Vec<PathBuf>,
     next: usize,
     completed: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ImportWorker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ImportWorker {
@@ -38,6 +46,7 @@ impl ImportWorker {
         drop(job_tx);
 
         let job_rx = Arc::new(Mutex::new(job_rx));
+        let cancel = Arc::new(AtomicBool::new(false));
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -46,6 +55,7 @@ impl ImportWorker {
             let job_rx = Arc::clone(&job_rx);
             let result_tx = result_tx.clone();
             let waker = waker.clone();
+            let cancel = cancel.clone();
             std::thread::spawn(move || {
                 loop {
                     let Ok(job) = ({
@@ -54,6 +64,9 @@ impl ImportWorker {
                     }) else {
                         return;
                     };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let probed = vv_media::probe_media(&job.path);
                     if result_tx
                         .send((job.index, probed.map_err(|e| e.to_string())))
@@ -72,6 +85,7 @@ impl ImportWorker {
             paths,
             next: 0,
             completed: 0,
+            cancel,
         }
     }
 

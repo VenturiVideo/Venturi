@@ -78,6 +78,13 @@ impl Pending {
                     json!({ "media": media, "errors": errors }),
                 )))
             }
+            (Pending::Import { job, .. }, SessionEvent::ImportCancelled { job: dropped })
+                if job == dropped =>
+            {
+                Some(Err(ToolError(
+                    "the import was cancelled: another project was opened".into(),
+                )))
+            }
             (Pending::Otio { job, .. }, SessionEvent::OtioImported { job: done, result })
                 if job == done =>
             {
@@ -90,9 +97,9 @@ impl Pending {
                 },
                 SessionEvent::OtioNeedsDecision { job: waiting },
             ) if job == waiting => {
-                // Resolved by the `OtioImported` this produces.
-                session.finish_otio_import(Some(*reuse_existing_media));
-                None
+                // Not left to `OtioImported`: another project may be opened first.
+                let merged = session.finish_otio_import(*job, Some(*reuse_existing_media))?;
+                Some(Ok(ToolOutput::json(otio_json(session, &merged))))
             }
             (Pending::Otio { job, .. }, SessionEvent::OtioFailed { job: failed, error })
                 if job == failed =>
