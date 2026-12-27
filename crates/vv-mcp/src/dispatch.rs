@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use vv_core::{Rational, Timeline, Track, TrackKind};
+use vv_core::{PersistenceError, Rational, Timeline, Track, TrackKind};
 use vv_session::{JobId, OtioMerged, Session, SessionEvent};
 
 use crate::ids::{self, key_to_string};
@@ -160,7 +160,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::OpenProject(args) => {
             session
                 .open(Path::new(&args.path))
-                .map_err(|e| ToolError(format!("cannot open {}: {e}", args.path)))?;
+                .map_err(|e| file_error("open", Path::new(&args.path), &e))?;
             Ok(ToolOutput::json(project_json(session)))
         }
         ToolCall::SaveProject(args) => {
@@ -173,7 +173,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
             };
             session
                 .save_to(&path)
-                .map_err(|e| ToolError(format!("cannot save to {}: {e}", path.display())))?;
+                .map_err(|e| file_error("save to", &path, &e))?;
             Ok(ToolOutput::json(json!({ "path": path })))
         }
         ToolCall::CreateTimeline(args) => create_timeline(session, args),
@@ -233,6 +233,16 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::FindSilences(_)
         | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
     }
+}
+
+fn file_error(action: &str, path: &Path, e: &PersistenceError) -> ToolError {
+    let hint = match e {
+        PersistenceError::AlreadyOpen => {
+            "; to work in its window, connect with `vv-app mcp --attach`"
+        }
+        _ => "",
+    };
+    ToolError(format!("cannot {action} {}: {e}{hint}", path.display()))
 }
 
 fn import_media(session: &mut Session, args: ImportMediaArgs) -> Dispatch {
