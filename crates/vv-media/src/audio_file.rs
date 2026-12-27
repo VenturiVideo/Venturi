@@ -163,7 +163,14 @@ pub fn write_audio_file(
     octx.stream_mut(stream_index)
         .expect("just added")
         .set_parameters(&encoder);
-    octx.write_header()?;
+    if format == AudioFileFormat::Aac {
+        // A millisecond movie timescale can round away the last AAC samples.
+        let mut options = ffmpeg::Dictionary::new();
+        options.set("movie_timescale", &rate.to_string());
+        octx.write_header_with(options)?;
+    } else {
+        octx.write_header()?;
+    }
     let ost_time_base = octx.stream(stream_index).expect("just added").time_base();
 
     let packed = Sample::F32(SampleType::Packed);

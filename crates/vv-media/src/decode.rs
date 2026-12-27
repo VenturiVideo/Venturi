@@ -29,6 +29,14 @@ pub enum Chroma {
     Interleaved(Vec<u8>),
 }
 
+/// A frame as the decoder hands it out: on the GPU only with
+/// `Decoder::set_keep_on_gpu`.
+#[derive(Clone)]
+pub enum DecodedFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(Arc<crate::hw::HwFrame>),
+}
+
 /// 8-bit YUV 4:2:0 frame, dense planes (no row padding).
 #[derive(Clone)]
 pub struct FrameYuv420 {
@@ -70,6 +78,38 @@ impl FrameYuv420 {
             Chroma::Planar { u, v } => (u[i], v[i]),
             Chroma::Interleaved(uv) => (uv[2 * i], uv[2 * i + 1]),
         }
+    }
+
+    /// RGB of the pixel at `(x, y)`, clamped into the frame.
+    pub fn rgb_at(&self, x: u32, y: u32) -> [u8; 3] {
+        let x = x.min(self.width.saturating_sub(1)) as usize;
+        let y = y.min(self.height.saturating_sub(1)) as usize;
+        let cx = (x * self.chroma_width as usize / self.width.max(1) as usize)
+            .min(self.chroma_width.saturating_sub(1) as usize);
+        let cy = (y * self.chroma_height as usize / self.height.max(1) as usize)
+            .min(self.chroma_height.saturating_sub(1) as usize);
+        let (kr, kb) = match self.matrix {
+            ColorMatrix::Bt601 => (0.299, 0.114),
+            ColorMatrix::Bt709 => (0.2126, 0.0722),
+            ColorMatrix::Bt2020 => (0.2627, 0.0593),
+        };
+        let kg = 1.0 - kr - kb;
+        let luma = self.y[y * self.width as usize + x] as f32;
+        let (u, v) = self.chroma_at(cx, cy);
+        let (u, v) = (u as f32 - 128.0, v as f32 - 128.0);
+        let (luma, u, v) = if self.full_range {
+            (luma, u, v)
+        } else {
+            (
+                (luma - 16.0) * 255.0 / 219.0,
+                u * 255.0 / 224.0,
+                v * 255.0 / 224.0,
+            )
+        };
+        let r = luma + 2.0 * (1.0 - kr) * v;
+        let b = luma + 2.0 * (1.0 - kb) * u;
+        let g = (luma - kr * r - kb * b) / kg;
+        [r, g, b].map(|c| c.clamp(0.0, 255.0) as u8)
     }
 }
 
@@ -134,10 +174,15 @@ pub struct Decoder {
     /// Last emitted frame, repeated to fill those holes. Shared, not
     /// copied: a still stretch of a screen capture costs one frame however
     /// many CFR slots it spans.
-    held: Option<Arc<FrameYuv420>>,
+    held: Option<DecodedFrame>,
     hw: Option<crate::hw::HwState>,
+    keep_on_gpu: bool,
     _hw_lease: Option<crate::hw::Lease>,
     transfer_time: Duration,
+    /// Keyframe last read with no seek since: the next one measures a GOP.
+    last_keyframe_read: Option<FrameIdx>,
+    /// See `observed_gop`.
+    observed_gop: Option<FrameIdx>,
     #[cfg(test)]
     fail_after: Option<u32>,
 }
@@ -155,6 +200,17 @@ impl Decoder {
         path: &Path,
         hw: &[crate::hw::HwDevice],
         priority: crate::hw::HwPriority,
+    ) -> Result<Self, crate::MediaError> {
+        Self::open_with_threads(path, hw, priority, 0)
+    }
+
+    /// `software_threads`: 0 = one per core. Tests pin it so that what
+    /// depends on the thread count does not depend on the machine.
+    fn open_with_threads(
+        path: &Path,
+        hw: &[crate::hw::HwDevice],
+        priority: crate::hw::HwPriority,
+        software_threads: usize,
     ) -> Result<Self, crate::MediaError> {
         crate::probe::ensure_init();
 
@@ -186,7 +242,7 @@ impl Decoder {
         // the target, in parallel it is much faster.
         decoder_ctx.set_threading(ffmpeg::threading::Config {
             kind: ffmpeg::threading::Type::Frame,
-            count: if hw.is_some() { 1 } else { 0 },
+            count: if hw.is_some() { 1 } else { software_threads },
         });
         let decoder = decoder_ctx.video()?;
 
@@ -208,8 +264,11 @@ impl Decoder {
             emit_idx: None,
             held: None,
             hw,
+            keep_on_gpu: false,
             _hw_lease: lease,
             transfer_time: Duration::ZERO,
+            last_keyframe_read: None,
+            observed_gop: None,
             #[cfg(test)]
             fail_after: None,
         })
@@ -277,6 +336,7 @@ impl Decoder {
         const MAX_RETRIES: u32 = 20;
         for _ in 0..MAX_RETRIES {
             self.ictx.seek(ts, ..ts)?;
+            self.last_keyframe_read = None;
             self.decoder.flush();
             self.eof_sent = false;
             self.pending = None;
@@ -321,6 +381,30 @@ impl Decoder {
         if let Some(frame) = self.still_image.clone() {
             return Ok(Some((idx, frame)));
         }
+        match self.keyframe_raw(idx)? {
+            Some((key_idx, mut raw)) => Ok(Some((key_idx, self.convert(&mut raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `keyframe_before`, on the GPU with `set_keep_on_gpu`.
+    pub fn keyframe_before_any(
+        &mut self,
+        idx: FrameIdx,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
+        if let Some(frame) = self.still_image.clone() {
+            return Ok(Some((idx, DecodedFrame::Cpu(frame))));
+        }
+        match self.keyframe_raw(idx)? {
+            Some((key_idx, mut raw)) => Ok(Some((key_idx, self.convert_any(&mut raw)?))),
+            None => Ok(None),
+        }
+    }
+
+    fn keyframe_raw(
+        &mut self,
+        idx: FrameIdx,
+    ) -> Result<Option<(FrameIdx, ffmpeg::frame::Video)>, crate::MediaError> {
         self.skip_before = None;
         self.set_skip_nonref(false);
         self.pending = None;
@@ -333,6 +417,7 @@ impl Decoder {
         let mut step = i64::from(ffmpeg::ffi::AV_TIME_BASE);
         for _ in 0..20 {
             self.ictx.seek(ts, ..ts)?;
+            self.last_keyframe_read = None;
             self.decoder.flush();
             self.eof_sent = false;
             let key = loop {
@@ -362,8 +447,7 @@ impl Decoder {
             if received.is_err() {
                 return Ok(None);
             }
-            let (key_idx, mut raw) = self.raw_frame(decoded);
-            return Ok(Some((key_idx, self.convert(&mut raw)?)));
+            return Ok(Some(self.raw_frame(decoded)));
         }
         Ok(None)
     }
@@ -381,6 +465,21 @@ impl Decoder {
             return Ok(None);
         };
         let converted = self.convert(&mut raw);
+        self.pending = Some((idx, raw));
+        Ok(Some((idx, converted?)))
+    }
+
+    /// Like `landing_frame`, on the GPU with `set_keep_on_gpu`.
+    pub fn landing_any_frame(
+        &mut self,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
+        if let Some(frame) = self.still_image.clone() {
+            return Ok(Some((self.synthetic_idx, DecodedFrame::Cpu(frame))));
+        }
+        let Some((idx, mut raw)) = self.pending.take() else {
+            return Ok(None);
+        };
+        let converted = self.convert_any(&mut raw);
         self.pending = Some((idx, raw));
         Ok(Some((idx, converted?)))
     }
@@ -451,17 +550,37 @@ impl Decoder {
         (secs * self.fps.as_f64()).round() as FrameIdx
     }
 
+    /// 8-bit Vulkan frames of a `HwDevice::VulkanShared` come out of
+    /// `next_any_frame` as they are, without the download to system memory,
+    /// at full size: `HwFrame::target` carries `set_max_size`.
+    pub fn set_keep_on_gpu(&mut self, keep: bool) {
+        self.keep_on_gpu = keep;
+    }
+
     /// Decodes the next available video frame in presentation order.
     /// `Ok(None)` at the end of the stream.
     pub fn next_frame(
         &mut self,
     ) -> Result<Option<(FrameIdx, Arc<FrameYuv420>)>, crate::MediaError> {
+        match self.next_any_frame()? {
+            Some((idx, DecodedFrame::Cpu(frame))) => Ok(Some((idx, frame))),
+            Some((idx, DecodedFrame::Gpu(frame))) => {
+                Ok(Some((idx, self.convert(&mut frame.reference())?)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Like `next_frame`, on the GPU with `set_keep_on_gpu`.
+    pub fn next_any_frame(
+        &mut self,
+    ) -> Result<Option<(FrameIdx, DecodedFrame)>, crate::MediaError> {
         if let Some(frame) = self.still_image.clone() {
             // "Advances" by a synthetic frame, always the same image — see the
             // docs of `still_image`/`synthetic_idx`.
             let idx = self.synthetic_idx;
             self.synthetic_idx += 1;
-            return Ok(Some((idx, frame)));
+            return Ok(Some((idx, DecodedFrame::Cpu(frame))));
         }
         self.skip_some(usize::MAX)?;
         loop {
@@ -474,7 +593,7 @@ impl Decoder {
             let emit = *self.emit_idx.get_or_insert(decoded_idx);
             if decoded_idx == emit {
                 let (_, mut raw) = self.pending.take().unwrap();
-                let frame = self.convert(&mut raw)?;
+                let frame = self.convert_any(&mut raw)?;
                 self.emit_idx = Some(emit + 1);
                 self.held = Some(frame.clone());
                 return Ok(Some((emit, frame)));
@@ -550,9 +669,10 @@ impl Decoder {
             self.path.display()
         );
         crate::hw::mark_failed(&self.path);
-        let transfer_time = self.transfer_time;
+        let (transfer_time, observed_gop) = (self.transfer_time, self.observed_gop);
         *self = Self::open(&self.path)?;
         self.transfer_time = transfer_time;
+        self.observed_gop = observed_gop;
         Ok(())
     }
 
@@ -579,6 +699,12 @@ impl Decoder {
         }
 
         loop {
+            // Frames already decoded go out before the next packet goes in:
+            // a decoder holding more than one (dav1d with several threads)
+            // refuses packets with EAGAIN until they are read.
+            if self.decoder.receive_frame(&mut decoded).is_ok() {
+                return Ok(Some(self.raw_frame(decoded)));
+            }
             // `Packet::read` does not unref the previous packet: reusing one
             // would leak every packet read.
             let mut packet = ffmpeg::Packet::empty();
@@ -586,6 +712,11 @@ impl Decoder {
                 Ok(()) => {
                     if packet.stream() != self.video_stream_index {
                         continue;
+                    }
+                    if packet.is_key()
+                        && let Some(pts) = packet.pts()
+                    {
+                        self.note_keyframe_read(self.frame_idx(pts));
                     }
                     // A non-reference frame is needed only by itself: before
                     // `skip_before` it can go undecoded. Without a pts, decode it.
@@ -596,9 +727,6 @@ impl Decoder {
                     });
                     self.set_skip_nonref(skip);
                     self.decoder.send_packet(&packet)?;
-                    if self.decoder.receive_frame(&mut decoded).is_ok() {
-                        return Ok(Some(self.raw_frame(decoded)));
-                    }
                 }
                 Err(ffmpeg::Error::Eof) => {
                     self.decoder.send_eof()?;
@@ -613,6 +741,22 @@ impl Decoder {
         }
     }
 
+    fn note_keyframe_read(&mut self, idx: FrameIdx) {
+        if let Some(prev) = self.last_keyframe_read
+            && idx > prev
+        {
+            self.observed_gop = Some(self.observed_gop.map_or(idx - prev, |g| g.max(idx - prev)));
+        }
+        self.last_keyframe_read = Some(idx);
+    }
+
+    /// The longest distance between two keyframes read one after the other,
+    /// `None` until two have been: unlike seek landings, never a multiple of
+    /// the GOP.
+    pub fn observed_gop(&self) -> Option<FrameIdx> {
+        self.observed_gop
+    }
+
     fn raw_frame(&self, decoded: ffmpeg::frame::Video) -> (FrameIdx, ffmpeg::frame::Video) {
         (self.frame_idx(decoded.pts().unwrap_or(0)), decoded)
     }
@@ -622,6 +766,26 @@ impl Decoder {
     /// decoded at `open_image`.
     pub fn set_max_size(&mut self, max: Option<(u32, u32)>) {
         self.max_size = max;
+    }
+
+    fn convert_any(
+        &mut self,
+        decoded: &mut ffmpeg::frame::Video,
+    ) -> Result<DecodedFrame, crate::MediaError> {
+        // Another Vulkan device's image (a fallback in the device list) is
+        // invalid on the sharer's device.
+        let shared = matches!(
+            self.hw.as_ref().map(|hw| &hw.device),
+            Some(crate::hw::HwDevice::VulkanShared(_))
+        );
+        if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
+            let matrix = guess_matrix(decoded.color_space(), decoded.height());
+            let full_range = decoded.color_range() == color::Range::JPEG;
+            let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
+            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range);
+            return Ok(DecodedFrame::Gpu(Arc::new(frame)));
+        }
+        Ok(DecodedFrame::Cpu(self.convert(decoded)?))
     }
 
     fn convert(
@@ -773,6 +937,9 @@ fn yuv420_from_decoded(
         let h = scaled.plane_height(index) as usize;
         let stride = scaled.stride(index);
         let plane = scaled.data(index);
+        if stride == w {
+            return plane[..w * h].to_vec();
+        }
         let mut out = Vec::with_capacity(w * h);
         for row in 0..h {
             let start = row * stride;

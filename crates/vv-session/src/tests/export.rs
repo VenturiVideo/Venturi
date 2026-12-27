@@ -1,6 +1,233 @@
 use super::*;
 use vv_core::ClipSource;
 use vv_core::{Clip, Keyframed, Rgba, Track, TrackKind};
+use vv_media::test_support::TempDir;
+
+#[test]
+fn export_sizes_above_the_old_fixed_caps_are_limited_by_the_device() {
+    let mut settings = ExportSettings::new(PathBuf::new());
+    for size in [(8192, 4320), (10000, 2000), (16384, 16384)] {
+        for custom in [false, true] {
+            settings.custom_size = custom.then_some(size);
+            assert!(
+                settings.valid_output_size(size),
+                "{size:?}, custom={custom}"
+            );
+            assert!(settings.valid_render_size(size, 16384));
+        }
+    }
+    settings.custom_size = Some((8192, 4320));
+    assert!(!settings.valid_render_size((1920, 1080), 4096));
+}
+
+#[test]
+fn custom_export_stretches_high_precision_color_without_an_extra_quantization() {
+    let compositor =
+        vv_render::Compositor::new_headless_with_precision(vv_core::ProcessingPrecision::High);
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.custom_size = Some((16, 16));
+    settings.aspect = AspectMode::Stretch;
+    for value in [0.1234, 0.2003, 0.5011] {
+        let layers = vec![OwnedLayer {
+            content: crate::frame_provider::OwnedContent::Solid(Rgba::gray(value)),
+            transform: Default::default(),
+            opacity: 1.0,
+            filters: Vec::new(),
+            blend: Default::default(),
+            masks: Vec::new(),
+        }];
+        assert_eq!(
+            compose_export_frame(
+                &compositor,
+                &layers,
+                vv_render::OutputFrame::scaled(16, 16, (16, 8)),
+                &settings,
+            ),
+            compose_video_frame(&compositor, &layers, vv_render::OutputFrame::exact(16, 16)),
+            "a uniform color must not change when the completed image is stretched: {value}",
+        );
+    }
+}
+
+#[test]
+fn custom_export_dimensions_override_percent_and_reject_invalid_sizes() {
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.scale_percent = 25;
+    settings.custom_size = Some((1080, 1920));
+    assert_eq!(settings.output_size((1920, 1080)), (1080, 1920));
+    assert!(settings.valid_output_size((1920, 1080)));
+    for size in [(0, 1080), (3, 1080), (1920, 1), (u32::MAX, 2)] {
+        settings.custom_size = Some(size);
+        assert!(!settings.valid_output_size((1920, 1080)), "{size:?}");
+    }
+    settings.custom_size = None;
+    assert_eq!(settings.output_size((1920, 1080)), (480, 270));
+}
+
+#[test]
+fn custom_export_rejects_oversized_intermediates_before_opening_output() {
+    let dir = TempDir::new("vv-export-gpu-limit");
+    let mut timeline = timeline_with(vec![Track {
+        kind: TrackKind::Video,
+        clips: vec![solid_color_clip(1, 0, 1, red())],
+        ..Track::new(TrackKind::Video)
+    }]);
+    timeline.resolution = (8194, 8);
+    let (project, id) = project_with(timeline);
+    let mut settings = ExportSettings::new(dir.join("too-large.mp4"));
+    settings.custom_size = Some((16, 16));
+    settings.audio = None;
+    let result = export_timeline(
+        &project,
+        id,
+        &settings,
+        0..1,
+        &Mutex::new(ExportProgress::default()),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(ExportError::Failed(_))), "{result:?}");
+    assert!(!settings.output_path.exists());
+}
+
+#[test]
+fn custom_export_checks_output_and_required_intermediates_against_device_limits() {
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.custom_size = Some((5000, 2000));
+    assert!(!settings.valid_render_size((1920, 1080), 4096));
+    settings.custom_size = Some((2000, 5000));
+    assert!(!settings.valid_render_size((1920, 1080), 4096));
+    settings.custom_size = Some((640, 360));
+    assert!(!settings.valid_render_size((8192, 4096), 4096));
+    assert!(!settings.valid_render_size((4096, 8192), 4096));
+    assert!(settings.valid_render_size((8192, 4608), 4096));
+    settings.custom_size = Some((4096, 2048));
+    assert!(settings.valid_render_size((1920, 1080), 4096));
+    for size in [(0, 2), (3, 2), (u32::MAX, 2)] {
+        settings.custom_size = Some(size);
+        assert!(!settings.valid_render_size((1920, 1080), 16384));
+    }
+    settings.custom_size = None;
+    settings.scale_percent = 25;
+    assert!(settings.valid_render_size((8192, 4096), 4096));
+}
+
+fn custom_export_layers() -> Vec<OwnedLayer> {
+    let solid = |color, transform| OwnedLayer {
+        content: crate::frame_provider::OwnedContent::Solid(color),
+        transform,
+        opacity: 1.0,
+        filters: Vec::new(),
+        blend: Default::default(),
+        masks: Vec::new(),
+    };
+    vec![
+        solid(red(), Default::default()),
+        solid(
+            blue(),
+            vv_core::Transform {
+                zoom: [0.25, 0.5],
+                position: [4.0, 0.0],
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn custom_export_preserves_composition_for_fit_fill_and_stretch() {
+    let compositor = vv_render::Compositor::new_headless();
+    let layers = custom_export_layers();
+    let output = vv_render::OutputFrame::scaled(16, 16, (16, 8));
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.custom_size = Some((16, 16));
+    for mode in [AspectMode::Fit, AspectMode::Fill, AspectMode::Stretch] {
+        settings.aspect = mode;
+        let frame = compose_export_frame(&compositor, &layers, output, &settings);
+        assert_eq!(frame.len(), 16 * 16 * 3 / 2);
+        let expected = match mode {
+            AspectMode::Fit => [(2, 0, 16), (2, 7, 63), (12, 7, 32), (14, 5, 63)],
+            AspectMode::Fill => [(2, 0, 63), (2, 7, 63), (14, 7, 32), (14, 5, 32)],
+            AspectMode::Stretch => [(2, 0, 63), (2, 7, 63), (12, 7, 32), (14, 5, 63)],
+        };
+        for (x, y, luma) in expected {
+            assert!(
+                frame[y * 16 + x].abs_diff(luma) <= 2,
+                "{mode:?} at {x},{y}: {}",
+                frame[y * 16 + x]
+            );
+        }
+    }
+}
+
+#[test]
+fn percentage_presets_ignore_the_remembered_custom_aspect_mode() {
+    let compositor = vv_render::Compositor::new_headless();
+    let layers = custom_export_layers();
+    let mut settings = ExportSettings::new(PathBuf::new());
+    settings.scale_percent = 75;
+    let (width, height) = settings.output_size((18, 10));
+    let output = vv_render::OutputFrame::scaled(width, height, (18, 10));
+    assert_eq!((width, height), (12, 6));
+    for aspect in [AspectMode::Fit, AspectMode::Fill, AspectMode::Stretch] {
+        settings.aspect = aspect;
+        assert_eq!(
+            compose_export_frame(&compositor, &layers, output, &settings),
+            compose_video_frame(&compositor, &layers, output),
+            "returning to a rounded percentage preset must preserve its original composition"
+        );
+    }
+}
+
+#[test]
+fn custom_export_encodes_the_requested_dimensions_and_black_bars() {
+    let dir = TempDir::new("vv-custom-export");
+    let mut project = Project::default();
+    let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
+        kind: TrackKind::Video,
+        clips: vec![solid_color_clip(1, 0, 2, red())],
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }]);
+    timeline.resolution = (16, 8);
+    let id = project.timelines.insert(timeline);
+    let mut settings = ExportSettings::new(dir.join("custom.mp4"));
+    settings.custom_size = Some((16, 16));
+    settings.audio = None;
+    export_timeline(
+        &project,
+        id,
+        &settings,
+        0..2,
+        &Mutex::new(ExportProgress::default()),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let meta = vv_media::probe_media(&settings.output_path).unwrap();
+    assert_eq!((meta.width, meta.height), (16, 16));
+    let mut decoder = vv_media::Decoder::open(&settings.output_path).unwrap();
+    let (_, frame) = decoder.next_frame().unwrap().unwrap();
+    assert!(frame.y[2 * 16 + 8] < 25, "top bar");
+    assert!(frame.y[8 * 16 + 8] > 50, "picture");
+    settings.custom_size = Some((15, 16));
+    settings.output_path = dir.join("invalid.mp4");
+    assert!(
+        export_timeline(
+            &project,
+            id,
+            &settings,
+            0..2,
+            &Mutex::new(ExportProgress::default()),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
+    assert!(!settings.output_path.exists());
+}
 
 fn solid_color_clip(id: u64, start: FrameIdx, len: FrameIdx, color: Rgba) -> Clip {
     let mut clip = Clip::from_source_range(
@@ -71,6 +298,7 @@ fn blue() -> Rgba {
 fn render_video_frame_returns_black_in_a_gap() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -90,6 +318,7 @@ fn render_video_frame_returns_black_in_a_gap() {
 fn render_video_frame_reads_solid_color_at_the_clips_source_frame() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -117,6 +346,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (2, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 10, red())],
             muted: false,
@@ -156,6 +386,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -187,8 +418,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
 /// the next: reopening and seeking it cost about 90 ms a frame.
 #[test]
 fn the_decoders_of_nested_clips_stay_open_between_frames() {
-    let dir = std::env::temp_dir().join("vv-app-export-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("vv-app-export-test");
     let path = dir.join("nested_decoder_source.mkv");
     vv_media::test_support::ffmpeg(
         &["-f", "lavfi", "-i", "color=c=red:size=4x2:rate=25:d=1"],
@@ -215,6 +445,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -254,6 +485,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -291,6 +523,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -331,6 +564,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -341,6 +575,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![compound_clip],
             muted: false,
@@ -374,8 +609,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
 /// be preserved from decode all the way to compositing.
 #[test]
 fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
-    let dir = std::env::temp_dir().join("vv-app-export-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("vv-app-export-test");
     let path = dir.join("half_transparent.png");
     // Left half opaque red, right half fully transparent.
     vv_media::test_support::ffmpeg(
@@ -413,6 +647,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -423,6 +658,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![png_clip],
             muted: false,
@@ -459,6 +695,7 @@ fn render_video_frame_applies_the_transform_to_a_solid_color_clip() {
         ..Default::default()
     });
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip],
         muted: false,
@@ -502,6 +739,7 @@ fn render_video_frame_fails_loudly_when_the_clip_references_a_missing_media() {
     };
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![Clip::from_source_range(
             ClipId(1),
@@ -531,6 +769,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 30, red())],
             muted: false,
@@ -541,6 +780,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(2, 10, 10, blue())],
             muted: false,
@@ -574,6 +814,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 25, red())],
             muted: false,
@@ -584,6 +825,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![],
             muted: false,
@@ -608,8 +850,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
 /// nested timeline.
 #[test]
 fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
-    let dir = std::env::temp_dir().join("vv-app-export-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("vv-app-export-test");
     let path = dir.join("compound_audio_source.wav");
     vv_media::test_support::ffmpeg(
         &[
@@ -653,6 +894,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (1, 1),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![real_clip],
             muted: false,
@@ -693,6 +935,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips: vec![compound_clip],
         muted: false,
@@ -730,8 +973,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
 /// player side, not in this export).
 #[test]
 fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
-    let dir = std::env::temp_dir().join("vv-app-diag-avsync-frac");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("vv-app-diag-avsync-frac");
     let beep_path = dir.join("beep.wav");
     vv_media::test_support::ffmpeg(
         &[
@@ -777,6 +1019,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
         resolution: (64, 48),
         tracks: vec![
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![
                     solid_color_clip(10, 0, FLASH_FRAME, black()),
@@ -790,6 +1033,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
                 armed: Default::default(),
             },
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Audio,
                 clips: vec![beep_clip],
                 muted: false,
@@ -881,8 +1125,12 @@ fn white() -> Rgba {
 #[test]
 fn preferred_settings_pick_the_faster_encoders_only_when_available() {
     let settings = ExportSettings::preferred(PathBuf::from("out.mp4"));
-    let nvenc = vv_media::VideoCodec::Nvenc.is_available();
-    assert_eq!(settings.video.codec == vv_media::VideoCodec::Nvenc, nvenc);
+    let expected = vv_media::VideoCodec::preferred()
+        .iter()
+        .copied()
+        .find(|codec| codec.is_available())
+        .unwrap_or(vv_media::VideoCodec::X264);
+    assert_eq!(settings.video.codec, expected);
     assert_eq!(settings.video.preset, settings.video.codec.default_preset());
     let fdk = vv_media::AudioCodec::FdkAac.is_available();
     let audio = settings.audio.expect("audio included by default");
@@ -893,8 +1141,10 @@ fn preferred_settings_pick_the_faster_encoders_only_when_available() {
 /// correction and at 880 Hz without.
 #[test]
 fn mix_audio_track_plays_a_faster_clip_with_or_without_its_pitch() {
-    let dir = std::env::temp_dir().join("vv-app-export-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    if vv_audio::stretch::skip_without_rubberband() {
+        return;
+    }
+    let dir = TempDir::new("vv-app-export-test");
     let path = dir.join("speed_source.wav");
     vv_media::test_support::ffmpeg(
         &[
@@ -936,6 +1186,7 @@ fn mix_audio_track_plays_a_faster_clip_with_or_without_its_pitch() {
         );
         clip.pitch_correction = pitch_correction;
         let tl = timeline_with(vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![clip],
             muted: false,
@@ -974,8 +1225,7 @@ fn mix_audio_track_plays_a_faster_clip_with_or_without_its_pitch() {
 /// A range is resampled like the whole file.
 #[test]
 fn mix_audio_track_of_a_range_is_the_same_part_of_the_whole_mix() {
-    let dir = std::env::temp_dir().join("vv-app-export-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("vv-app-export-test");
     let path = dir.join("range_source.wav");
     vv_media::test_support::ffmpeg(
         &[
@@ -1025,6 +1275,7 @@ fn mix_audio_track_of_a_range_is_the_same_part_of_the_whole_mix() {
         vv_core::Rational::new(3, 2),
     );
     let track = |clips| Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips,
         muted: false,
@@ -1212,20 +1463,20 @@ fn nvidia_sample() -> Option<(Option<f64>, f64)> {
     Some((vram, util))
 }
 
-/// One scene at one precision and resolution, in this process: decode and
-/// compose `VV_BENCH_FRAMES` frames as the export does, then print a
-/// `RESULT` line for `bench_processing_precision`.
-fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, height: u32) {
-    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(120);
+/// `VV_BENCH_CLIPS` (a PATH-style list), or a synthetic 1080p clip.
+fn bench_clips() -> Vec<std::path::PathBuf> {
     let clips: Vec<std::path::PathBuf> = std::env::var("VV_BENCH_CLIPS")
         .map(|v| std::env::split_paths(&v).collect())
         .unwrap_or_default();
-    let clips = if clips.is_empty() {
+    if clips.is_empty() {
         let path = std::env::temp_dir().join("vv-precision-bench-1080p.mkv");
         if !path.exists() {
+            // Renamed when complete: tests running at once must not read it half-written.
+            let partial = std::env::temp_dir().join(format!(
+                "vv-precision-bench-1080p-{}-{:?}.mkv",
+                std::process::id(),
+                std::thread::current().id(),
+            ));
             vv_media::test_support::ffmpeg(
                 &[
                     "-f",
@@ -1237,13 +1488,25 @@ fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, hei
                     "-pix_fmt",
                     "yuv420p",
                 ],
-                &path,
+                &partial,
             );
+            std::fs::rename(&partial, &path).unwrap();
         }
         vec![path]
     } else {
         clips
-    };
+    }
+}
+
+/// One scene at one precision and resolution, in this process: decode and
+/// compose `VV_BENCH_FRAMES` frames as the export does, then print a
+/// `RESULT` line for `bench_processing_precision`.
+fn run_precision_bench(scene: &str, precision: vv_core::ProcessingPrecision, height: u32) {
+    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(120);
+    let clips = bench_clips();
     let resolution = (height * 16 / 9, height);
     let (project, timeline_id) = precision_bench_project(scene, &clips, resolution, frames);
     let timeline = &project.timelines[timeline_id];
@@ -1359,6 +1622,254 @@ fn bench_processing_precision() {
             }
         }
     }
+}
+
+/// Export of the first `VV_BENCH_CLIPS` clip (`VV_BENCH_FRAMES` frames) for
+/// each available decoder and encoder: per stage, its fps and the share of
+/// it spent copying frames between system and GPU memory (issue #124).
+/// Encoders with wrong colors are measured too (ANV's experimental encode
+/// on Gen9): only their speed matters here.
+/// `cargo test --release -p vv-session bench_export_copies -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual measurement, not a correctness assertion"]
+fn bench_export_copies() {
+    let frames: FrameIdx = std::env::var("VV_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let clips = &bench_clips()[..1];
+    let meta = vv_media::probe::probe_media(&clips[0]).expect("probe failed");
+    let resolution = (meta.width, meta.height);
+    let frames = frames.min(meta.duration_frames);
+    let (project, timeline_id) = precision_bench_project("plain", clips, resolution, frames);
+    let dir = TempDir::new("vv-bench-export-copies");
+
+    let decoders = [
+        None,
+        Some(vv_media::HwDevice::Cuda),
+        Some(vv_media::HwDevice::Vulkan(None)),
+        Some(vv_media::HwDevice::VideoToolbox),
+    ];
+    let decoders = decoders
+        .into_iter()
+        .filter(|d| d.as_ref().is_none_or(vv_media::hw::available));
+    let runs = decoders.flat_map(|decoder| {
+        let zero_copy: &[bool] = match decoder {
+            Some(vv_media::HwDevice::Vulkan(_)) => &[false, true],
+            _ => &[false],
+        };
+        zero_copy.iter().map(move |&z| (decoder.clone(), z))
+    });
+    for (decoder, zero_copy) in runs {
+        for &codec in vv_media::VideoCodec::choices() {
+            let mut settings = ExportSettings::new(dir.join("out.mp4"));
+            settings.audio = None;
+            settings.video = vv_media::VideoSettings::for_codec(codec);
+            settings.hw_decode = decoder.clone().into_iter().collect();
+            settings.zero_copy = zero_copy;
+            let progress = Mutex::new(ExportProgress::default());
+            let exported = export_timeline(
+                &project,
+                timeline_id,
+                &settings,
+                0..frames,
+                &progress,
+                &AtomicBool::new(false),
+            );
+            if let Err(e) = exported {
+                println!("SKIP decode {decoder:?} encode {codec:?}: {e}");
+                continue;
+            }
+            let p = progress.into_inner().unwrap();
+            let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.0}"));
+            let stage = |stats: &StageStats| {
+                let copy_ms = stats.copy.as_secs_f64() * 1000.0 / stats.frames.max(1) as f64;
+                format!(
+                    "{} fps, copy {}% ({copy_ms:.2} ms/frame)",
+                    fmt(stats.fps()),
+                    fmt(stats.copy_share().map(|s| s * 100.0)),
+                )
+            };
+            println!(
+                "RESULT {}x{} on {} | decode {:?} encode {codec:?} | out {} fps | decode {} | compose {} | encode {}",
+                resolution.0,
+                resolution.1,
+                p.compositor.as_deref().unwrap_or("-"),
+                p.decoders,
+                fmt(p.fps()),
+                stage(&p.decode),
+                stage(&p.compose),
+                stage(&p.encode),
+            );
+        }
+    }
+}
+
+/// Vulkan frames composed straight from the GPU match the same frames
+/// downloaded and uploaded. Skipped where the device allows no zero-copy
+/// (no Vulkan video decode; on Intel it needs `ANV_DEBUG=video-decode`).
+#[test]
+fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 12);
+    let timeline = &project.timelines[timeline_id];
+    let vulkan = [vv_media::HwDevice::Vulkan(None)];
+    let Some((compositor, importer, hw)) =
+        zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard)
+    else {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    };
+    let output = vv_render::OutputFrame::exact(1920, 1080);
+    let render = |provider: &mut StreamingFrameProvider| -> Vec<Vec<u8>> {
+        (0..12)
+            .map(|frame| {
+                let layers = decode_video_frame(
+                    &project,
+                    timeline,
+                    provider,
+                    &compositor,
+                    frame,
+                    (1920, 1080),
+                )
+                .unwrap();
+                compose_video_frame(&compositor, &layers, output)
+            })
+            .collect()
+    };
+    let mut downloaded = StreamingFrameProvider {
+        hw: hw.clone(),
+        ..Default::default()
+    };
+    let mut zero_copy = StreamingFrameProvider {
+        hw,
+        importer: Some(importer),
+        ..Default::default()
+    };
+    let expected = render(&mut downloaded);
+    assert!(downloaded.take_transfer_time() > std::time::Duration::ZERO);
+    let got = render(&mut zero_copy);
+    assert_eq!(zero_copy.take_transfer_time(), std::time::Duration::ZERO);
+    for (i, (got, expected)) in got.iter().zip(&expected).enumerate() {
+        assert!(got == expected, "frame {i} differs");
+    }
+}
+
+/// A shared decoder of another device already in the list is dropped: its
+/// frames are not this importer's to copy.
+#[test]
+fn zero_copy_setup_drops_another_devices_shared_decoder() {
+    let Some(other) = open_zero_copy(None) else {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    };
+    let foreign = other.decoder.clone();
+    let hw = [foreign.clone(), vv_media::HwDevice::Vulkan(None)];
+    let (_, _, hw) = zero_copy_setup(&hw, vv_core::ProcessingPrecision::Standard).unwrap();
+    assert_eq!(hw.len(), 1);
+    assert!(matches!(hw[0], vv_media::HwDevice::VulkanShared(_)));
+    assert_ne!(hw[0], foreign);
+}
+
+/// The whole export, its threads included, writes the same video with
+/// zero-copy decode as without. Skipped as the test above.
+#[test]
+fn zero_copy_export_writes_the_same_video() {
+    let vulkan = vec![vv_media::HwDevice::Vulkan(None)];
+    if zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard).is_none() {
+        eprintln!("no zero-copy decode here: skipped");
+        return;
+    }
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 60);
+    let dir = TempDir::new("vv-zero-copy-export");
+    let export = |zero_copy: bool| {
+        let mut settings = ExportSettings::new(dir.join(format!("zero-copy-{zero_copy}.mp4")));
+        settings.audio = None;
+        settings.hw_decode = vulkan.clone();
+        settings.zero_copy = zero_copy;
+        let progress = Mutex::new(ExportProgress::default());
+        export_timeline(
+            &project,
+            timeline_id,
+            &settings,
+            0..60,
+            &progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let used = progress.into_inner().unwrap().decoders;
+        assert_eq!(
+            matches!(used.as_slice(), [Some(vv_media::HwDevice::VulkanShared(_))]),
+            zero_copy
+        );
+        let mut decoder = vv_media::Decoder::open(&settings.output_path).unwrap();
+        std::iter::from_fn(|| decoder.next_frame().unwrap())
+            .map(|(_, frame)| frame.y.clone())
+            .collect::<Vec<_>>()
+    };
+    let expected = export(false);
+    let got = export(true);
+    assert!(expected.len() >= 59);
+    assert_eq!(got.len(), expected.len());
+    assert!(got == expected, "the videos differ");
+}
+
+/// With the Vulkan encoder on the decoder's device, the composed frame
+/// reaches it without a readback or an upload, and the video is the same.
+/// Skipped where the device cannot do both.
+#[test]
+fn zero_copy_export_to_the_vulkan_encoder_writes_the_same_video() {
+    let vulkan = vec![vv_media::HwDevice::Vulkan(None)];
+    let shares_encoder = zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard)
+        .is_some_and(|(_, _, hw)| {
+            hw.iter().any(|device| match device {
+                vv_media::HwDevice::VulkanShared(shared) => shared.encodes_h264(),
+                _ => false,
+            })
+        });
+    if !shares_encoder || !vv_media::VideoCodec::Vulkan.is_available() {
+        eprintln!("no Vulkan decode and encode on one device here: skipped");
+        return;
+    }
+    let (project, timeline_id) =
+        precision_bench_project("plain", &bench_clips()[..1], (1920, 1080), 60);
+    let dir = TempDir::new("vv-zero-copy-encode");
+    let export = |zero_copy: bool| {
+        let mut settings = ExportSettings::new(dir.join(format!("zero-copy-{zero_copy}.mp4")));
+        settings.audio = None;
+        settings.video = vv_media::VideoSettings::for_codec(vv_media::VideoCodec::Vulkan);
+        settings.hw_decode = vulkan.clone();
+        settings.zero_copy = zero_copy;
+        let progress = Mutex::new(ExportProgress::default());
+        export_timeline(
+            &project,
+            timeline_id,
+            &settings,
+            0..60,
+            &progress,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let progress = progress.into_inner().unwrap();
+        // The encoder uploads only the frames that were read back.
+        assert_eq!(progress.encode.copy.is_zero(), zero_copy);
+        let mut decoder = vv_media::Decoder::open(&settings.output_path).unwrap();
+        std::iter::from_fn(|| decoder.next_frame().unwrap())
+            .map(|(_, frame)| {
+                let chroma = match &frame.chroma {
+                    vv_media::Chroma::Planar { u, v } => [u.clone(), v.clone()],
+                    vv_media::Chroma::Interleaved(uv) => [uv.clone(), Vec::new()],
+                };
+                (frame.y.clone(), chroma)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = export(false);
+    let got = export(true);
+    assert!(expected.len() >= 59);
+    assert_eq!(got.len(), expected.len());
+    assert!(got == expected, "the videos differ");
 }
 
 fn timeline_with_plugin(enabled: bool, audio_clip: bool) -> Timeline {

@@ -2,7 +2,7 @@
 //! window, on a global budget, see plans/REFACTOR_PIPELINE.md §2.
 
 use crate::decode::FrameYuv420;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use vv_core::{FrameIdx, MediaId};
 
@@ -66,13 +66,49 @@ impl WantedRange {
     }
 }
 
+/// A cached frame, in system memory or left on the GPU.
+#[derive(Clone)]
+pub enum CachedFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(GpuFrame),
+}
+
+/// Opaque here: whoever made it downcasts `frame`.
+#[derive(Clone)]
+pub struct GpuFrame {
+    pub frame: Arc<dyn std::any::Any + Send + Sync>,
+    pub bytes: usize,
+}
+
+impl CachedFrame {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Cpu(frame) => frame.byte_len(),
+            Self::Gpu(frame) => frame.bytes,
+        }
+    }
+
+    pub fn cpu(&self) -> Option<&Arc<FrameYuv420>> {
+        match self {
+            Self::Cpu(frame) => Some(frame),
+            Self::Gpu(_) => None,
+        }
+    }
+}
+
+impl From<Arc<FrameYuv420>> for CachedFrame {
+    fn from(frame: Arc<FrameYuv420>) -> Self {
+        Self::Cpu(frame)
+    }
+}
+
 struct SharedInner {
-    entries: HashMap<(MediaId, FrameIdx), Arc<FrameYuv420>>,
+    entries: HashMap<MediaId, BTreeMap<FrameIdx, CachedFrame>>,
     bytes_used: usize,
     /// See `set_stride`; absent means 1.
     strides: HashMap<MediaId, FrameIdx>,
     /// See `set_keyframes_only`.
-    keyframes_only: std::collections::HashSet<MediaId>,
+    keyframes_only: HashSet<MediaId>,
 }
 
 /// Cache of the frames of every media in the window, keyed by
@@ -100,12 +136,13 @@ impl SharedFrameCache {
         }
     }
 
-    pub fn get(&self, media_id: MediaId, idx: FrameIdx) -> Option<Arc<FrameYuv420>> {
+    pub fn get(&self, media_id: MediaId, idx: FrameIdx) -> Option<CachedFrame> {
         self.inner
             .lock()
             .unwrap()
             .entries
-            .get(&(media_id, idx))
+            .get(&media_id)?
+            .get(&idx)
             .cloned()
     }
 
@@ -121,15 +158,12 @@ impl SharedFrameCache {
         idx: FrameIdx,
         lo: FrameIdx,
         hi: FrameIdx,
-    ) -> Option<(Arc<FrameYuv420>, Served)> {
+    ) -> Option<(CachedFrame, Served)> {
         let inner = self.inner.lock().unwrap();
+        let frames = inner.entries.get(&media_id)?;
         let stride = inner.stride(media_id);
         let clip = lo.min(idx)..=hi.max(idx);
-        let cached = |i: FrameIdx| {
-            clip.contains(&i)
-                .then(|| inner.entries.get(&(media_id, i)).cloned())
-                .flatten()
-        };
+        let cached = |i: FrameIdx| clip.contains(&i).then(|| frames.get(&i).cloned()).flatten();
         if let Some(frame) = cached(idx) {
             return Some((frame, Served::Exact));
         }
@@ -161,7 +195,7 @@ impl SharedFrameCache {
     }
 
     /// `set_keyframes_only` for exactly `media`, off for any other.
-    pub fn set_keyframes_only_media(&self, media: std::collections::HashSet<MediaId>) {
+    pub fn set_keyframes_only_media(&self, media: HashSet<MediaId>) {
         self.inner.lock().unwrap().keyframes_only = media;
     }
 
@@ -199,7 +233,8 @@ impl SharedFrameCache {
             .lock()
             .unwrap()
             .entries
-            .contains_key(&(media_id, idx))
+            .get(&media_id)
+            .is_some_and(|frames| frames.contains_key(&idx))
     }
 
     /// Bytes used, on the real size of each frame.
@@ -209,10 +244,16 @@ impl SharedFrameCache {
 
     /// Does not enforce the budget: the caller inserts in priority order and
     /// stops on its own.
-    pub fn insert(&self, media_id: MediaId, idx: FrameIdx, frame: Arc<FrameYuv420>) {
+    pub fn insert(&self, media_id: MediaId, idx: FrameIdx, frame: impl Into<CachedFrame>) {
+        let frame = frame.into();
         let mut inner = self.inner.lock().unwrap();
         let bytes = frame.byte_len();
-        if let Some(old) = inner.entries.insert((media_id, idx), frame) {
+        if let Some(old) = inner
+            .entries
+            .entry(media_id)
+            .or_default()
+            .insert(idx, frame)
+        {
             inner.bytes_used -= old.byte_len();
         }
         inner.bytes_used += bytes;
@@ -230,17 +271,11 @@ impl SharedFrameCache {
     /// file, which `reconcile` cannot tell.
     pub fn remove_media(&self, media_id: MediaId) {
         let mut inner = self.inner.lock().unwrap();
-        let inner = &mut *inner;
         inner.strides.remove(&media_id);
         inner.keyframes_only.remove(&media_id);
-        let bytes_used = &mut inner.bytes_used;
-        inner.entries.retain(|&(m, _), frame| {
-            let keep = m != media_id;
-            if !keep {
-                *bytes_used -= frame.byte_len();
-            }
-            keep
-        });
+        if let Some(frames) = inner.entries.remove(&media_id) {
+            inner.bytes_used -= frames.values().map(|f| f.byte_len()).sum::<usize>();
+        }
     }
 
     /// The only eviction policy, run every cycle before the fill.
@@ -253,38 +288,47 @@ impl SharedFrameCache {
         let inner = &mut *inner;
 
         // Tier A.
-        let entries = &mut inner.entries;
         let bytes_used = &mut inner.bytes_used;
-        entries.retain(|&(media_id, idx), frame| {
-            let keep = window
-                .iter()
-                .any(|w| w.media_id == media_id && w.contains(idx));
-            if !keep {
-                *bytes_used -= frame.byte_len();
-            }
-            keep
+        inner.entries.retain(|&media_id, frames| {
+            frames.retain(|&idx, frame| {
+                let keep = window
+                    .iter()
+                    .any(|w| w.media_id == media_id && w.contains(idx));
+                if !keep {
+                    *bytes_used -= frame.byte_len();
+                }
+                keep
+            });
+            !frames.is_empty()
         });
 
         // Tier B.
         if inner.bytes_used > budget_bytes {
             let mut scored: Vec<((MediaId, FrameIdx), (u8, FrameIdx))> = inner
                 .entries
-                .keys()
-                .map(|&(media_id, idx)| {
-                    (
-                        (media_id, idx),
-                        eviction_rank(media_id, idx, playhead, window),
-                    )
+                .iter()
+                .flat_map(|(&media_id, frames)| {
+                    frames.keys().map(move |&idx| {
+                        (
+                            (media_id, idx),
+                            eviction_rank(media_id, idx, playhead, window),
+                        )
+                    })
                 })
                 .collect();
             // Eviction works from the tail.
             scored.sort_unstable_by_key(|&(_, rank)| std::cmp::Reverse(rank));
-            for (key, _) in scored {
+            for ((media_id, idx), _) in scored {
                 if inner.bytes_used <= budget_bytes {
                     break;
                 }
-                if let Some(frame) = inner.entries.remove(&key) {
-                    inner.bytes_used -= frame.byte_len();
+                if let Some(frames) = inner.entries.get_mut(&media_id) {
+                    if let Some(frame) = frames.remove(&idx) {
+                        inner.bytes_used -= frame.byte_len();
+                    }
+                    if frames.is_empty() {
+                        inner.entries.remove(&media_id);
+                    }
                 }
             }
         }
@@ -292,24 +336,27 @@ impl SharedFrameCache {
 
     /// All the wanted frames `start..=end` of the media are cached: all of
     /// them, or with a stride its multiples (none in the range: covered).
-    /// Stops at the first missing one, without building the intervals.
+    /// Does not build the intervals.
     pub fn covers(&self, media_id: MediaId, start: FrameIdx, end: FrameIdx) -> bool {
-        let inner = self.inner.lock().unwrap();
-        let stride = inner.stride(media_id);
-        let first_multiple = start + (-start).rem_euclid(stride);
-        (first_multiple..=end)
-            .step_by(stride as usize)
-            .all(|idx| inner.entries.contains_key(&(media_id, idx)))
+        self.inner.lock().unwrap().covers(media_id, start, end)
     }
 
     /// `covers` for a whole segment to show: one with no multiple of the
     /// stride in it (a freeze frame, a clip of a frame or two) still wants
     /// its first frame, or it would show nothing.
     pub fn covers_segment(&self, media_id: MediaId, start: FrameIdx, end: FrameIdx) -> bool {
-        let stride = self.stride(media_id);
+        if start > end {
+            return true;
+        }
+        let inner = self.inner.lock().unwrap();
+        let stride = inner.stride(media_id);
         let has_multiple = start + (-start).rem_euclid(stride) <= end;
-        start > end
-            || self.covers(media_id, start, end) && (has_multiple || self.contains(media_id, start))
+        inner.covers(media_id, start, end)
+            && (has_multiple
+                || inner
+                    .entries
+                    .get(&media_id)
+                    .is_some_and(|frames| frames.contains_key(&start)))
     }
 
     /// For a media with `set_keyframes_only`, the stretches its cached frames
@@ -319,15 +366,11 @@ impl SharedFrameCache {
         if !inner.keyframes_only.contains(&media_id) {
             return Vec::new();
         }
-        let mut indices: Vec<FrameIdx> = inner
-            .entries
-            .keys()
-            .filter(|&&(m, _)| m == media_id)
-            .map(|&(_, idx)| idx)
-            .collect();
-        indices.sort_unstable();
+        let Some(frames) = inner.entries.get(&media_id) else {
+            return Vec::new();
+        };
         let mut ranges: Vec<(FrameIdx, FrameIdx)> = Vec::new();
-        for idx in indices {
+        for &idx in frames.keys() {
             match ranges.last_mut() {
                 Some((_, end)) if idx <= *end + MAX_KEYFRAME_DISTANCE => *end = idx,
                 _ => ranges.push((idx, idx)),
@@ -341,17 +384,12 @@ impl SharedFrameCache {
     /// do not split them.
     pub fn cached_ranges(&self, media_id: MediaId) -> Vec<(FrameIdx, FrameIdx)> {
         let inner = self.inner.lock().unwrap();
+        let Some(frames) = inner.entries.get(&media_id) else {
+            return Vec::new();
+        };
         let stride = inner.stride(media_id);
-        let mut indices: Vec<FrameIdx> = inner
-            .entries
-            .keys()
-            .filter(|&&(m, _)| m == media_id)
-            .map(|&(_, idx)| idx)
-            .collect();
-        indices.sort_unstable();
-
         let mut ranges: Vec<(FrameIdx, FrameIdx)> = Vec::new();
-        for idx in indices {
+        for &idx in frames.keys() {
             match ranges.last_mut() {
                 Some((_, end)) if idx <= *end + stride => *end = idx,
                 _ => ranges.push((idx, idx)),
@@ -364,6 +402,26 @@ impl SharedFrameCache {
 impl SharedInner {
     fn stride(&self, media_id: MediaId) -> FrameIdx {
         self.strides.get(&media_id).copied().unwrap_or(1)
+    }
+
+    fn covers(&self, media_id: MediaId, start: FrameIdx, end: FrameIdx) -> bool {
+        let stride = self.stride(media_id);
+        let first_multiple = start + (-start).rem_euclid(stride);
+        if first_multiple > end {
+            return true;
+        }
+        let Some(frames) = self.entries.get(&media_id) else {
+            return false;
+        };
+        if stride == 1 {
+            frames.contains_key(&start)
+                && frames.contains_key(&end)
+                && frames.range(start..=end).count() == (end - start + 1) as usize
+        } else {
+            (first_multiple..=end)
+                .step_by(stride as usize)
+                .all(|idx| frames.contains_key(&idx))
+        }
     }
 }
 

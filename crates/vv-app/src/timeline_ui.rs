@@ -8,9 +8,11 @@ use egui::emath::GuiRounding as _;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use crate::timeline_audio::ClipAudioFailure;
+
 use vv_core::{
-    Clip, ClipId, ClipSource, FadeEdge, FrameIdx, History, Keyframed, Project, TimelineId, Track,
-    TrackFlag, TrackKind, TrimEdge,
+    Clip, ClipId, ClipSource, FadeEdge, FrameIdx, History, Keyframed, MarkerId, Project,
+    TimelineId, Track, TrackFlag, TrackKind, TrimEdge,
 };
 
 #[path = "timeline_markers.rs"]
@@ -149,6 +151,9 @@ pub struct TimelineState {
     /// "Show in Media Pool" asked for this media: handled by the app.
     pub reveal_in_pool_requested: Option<vv_core::MediaId>,
     marker_drag: Option<markers::MarkerDrag>,
+    /// Markers moving with the clip selection, which is kept alongside:
+    /// they count only as long as it stays the same.
+    marker_selection: Option<(BTreeSet<ClipKey>, BTreeSet<MarkerId>)>,
     marker_editor: Option<markers::MarkerEditor>,
     /// Where each clip was drawn in the last frame: the tests aim their
     /// synthetic pointer events with it.
@@ -200,6 +205,8 @@ struct DragState {
     /// Drag started with ALT: on release copies are inserted, the
     /// originals stay where they are.
     duplicate: bool,
+    /// Markers following the clips.
+    markers: BTreeSet<MarkerId>,
 }
 
 /// Dragging the handle of a fade or of a single-edge transition: always
@@ -451,6 +458,7 @@ impl Default for TimelineState {
             silence_preview: Vec::new(),
             reveal_in_pool_requested: None,
             marker_drag: None,
+            marker_selection: None,
             marker_editor: None,
             #[cfg(test)]
             clip_rects: std::collections::HashMap::new(),
@@ -537,9 +545,32 @@ impl TimelineState {
 
     pub fn set_selection(&mut self, selected: BTreeSet<ClipKey>, anchor: Option<ClipKey>) {
         self.selected = selected;
+        self.marker_selection = None;
         self.selection_anchor = anchor;
         self.selected_gap = None;
         self.selected_transition = None;
+    }
+
+    /// Ties `markers` to the current clip selection.
+    pub fn select_markers(&mut self, markers: BTreeSet<MarkerId>) {
+        self.marker_selection = (!self.selected.is_empty() && !markers.is_empty())
+            .then(|| (self.selected.clone(), markers));
+    }
+
+    pub fn selected_markers(&self) -> Option<&BTreeSet<MarkerId>> {
+        self.marker_selection
+            .as_ref()
+            .filter(|(clips, _)| *clips == self.selected)
+            .map(|(_, markers)| markers)
+    }
+
+    /// Forgets the markers once the clip selection changed, and the deleted
+    /// ones: their ids get reused.
+    fn prune_marker_selection(&mut self, timeline: &vv_core::Timeline) {
+        self.marker_selection.take_if(|(clips, markers)| {
+            markers.retain(|&id| timeline.marker(id).is_some());
+            markers.is_empty() || *clips != self.selected
+        });
     }
 
     /// A single clip (or none), for "selection follows playhead".
@@ -577,6 +608,7 @@ impl TimelineState {
     /// Empties the selection (clips, gap and transition).
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.marker_selection = None;
         self.selection_anchor = None;
         self.selected_gap = None;
         self.selected_transition = None;
@@ -615,6 +647,8 @@ struct ClipVisual<'a> {
     locked: bool,
     /// Excluded from the output: it or its video track is disabled.
     muted: bool,
+    /// Why its audio plays silent or un-normalized.
+    warning: Option<String>,
 }
 
 /// Command collected during the drawing (which borrows `project`) and
@@ -628,6 +662,8 @@ enum PendingAction {
         new_audio_tracks: usize,
         moves: Vec<(ClipId, usize, EffectiveTrack, FrameIdx)>,
         duplicate: bool,
+        markers: Vec<MarkerId>,
+        marker_delta: FrameIdx,
     },
     /// (clip_id, track, edge, new position) for every clip, plus the stretches
     /// they take by lengthening: whatever was there gets overwritten.
@@ -946,8 +982,8 @@ fn track_drag_target(
     }
 }
 
-/// Drop on an existing track: if video is dragged onto a video
-/// track it lands there, otherwise on the usual track. `None` if it is
+/// Drop on an existing track: video onto a video track and audio-only onto
+/// an audio track land there, otherwise on the usual track. `None` if it is
 /// locked.
 fn media_pool_drop_target(
     track: usize,
@@ -957,7 +993,7 @@ fn media_pool_drop_target(
 ) -> Option<MediaDropTarget> {
     if locked {
         None
-    } else if has_video && track_kind == TrackKind::Video {
+    } else if has_video == (track_kind == TrackKind::Video) {
         Some(MediaDropTarget::Track(track))
     } else {
         Some(MediaDropTarget::Default)
@@ -1761,7 +1797,7 @@ impl TimelineDrag {
 /// (no ghost on the empty zones, no new tracks). The type shared
 /// with `EffectStack::filters` (`vv_core::FilterKind`) remains the single source
 /// of truth on "which filters exist": here their entries and labels.
-pub const FILTER_ENTRIES: [FilterEntry; 6] = [
+pub const FILTER_ENTRIES: [FilterEntry; 7] = [
     FilterEntry::plain(vv_core::FilterKind::ColorCorrection),
     FilterEntry {
         kind: vv_core::FilterKind::ColorCorrection,
@@ -1771,6 +1807,7 @@ pub const FILTER_ENTRIES: [FilterEntry; 6] = [
     FilterEntry::plain(vv_core::FilterKind::BoxBlur),
     FilterEntry::plain(vv_core::FilterKind::GaussianBlur),
     FilterEntry::plain(vv_core::FilterKind::DropShadow),
+    FilterEntry::plain(vv_core::FilterKind::ChromaKey),
 ];
 
 /// A library preset dragged from the Effects panel: like a filter, it lands
@@ -1806,6 +1843,7 @@ pub fn filter_label(kind: vv_core::FilterKind) -> std::borrow::Cow<'static, str>
         vv_core::FilterKind::GaussianBlur => t!("filter.gaussian_blur"),
         vv_core::FilterKind::Exposure => t!("filter.exposure"),
         vv_core::FilterKind::DropShadow => t!("filter.drop_shadow"),
+        vv_core::FilterKind::ChromaKey => t!("filter.chroma_key"),
     }
 }
 
@@ -1891,9 +1929,8 @@ pub enum MediaDropTarget {
     Default,
     NewVideoTrack,
     NewAudioTrack,
-    /// Existing video track under the pointer (drop of an effect or of
-    /// a media with video, when the pointer is on a video track already
-    /// present).
+    /// Existing track under the pointer: a video one for an effect or a
+    /// media with video, an audio one for an audio-only media.
     Track(usize),
 }
 
@@ -1938,6 +1975,7 @@ pub fn show_timeline(
     history: &mut History,
     timeline_id: TimelineId,
     media_labels: &dyn Fn(vv_core::MediaId) -> String,
+    audio_failures: &std::collections::HashMap<ClipId, ClipAudioFailure>,
     state: &mut TimelineState,
     snapping_enabled: bool,
     kinetic_scroll_enabled: bool,
@@ -2022,6 +2060,7 @@ pub fn show_timeline(
                     color,
                     locked: track.locked,
                     muted: clip.disabled || (track.kind == TrackKind::Video && track.muted),
+                    warning: audio_failures.get(&clip.id).map(audio_failure_text),
                 });
             }
         }
@@ -2059,6 +2098,7 @@ pub fn show_timeline(
         .collect();
     let track_locked = |track_index: usize| track_flags.get(track_index).is_some_and(|f| f.locked);
     state.drop_locked(&project.timelines[timeline_id]);
+    state.prune_marker_selection(&project.timelines[timeline_id]);
 
     let total_secs = (max_end_frames as f64 / fps + TRAILING_MARGIN_SECS).max(MIN_TIMELINE_SECS);
     // At low zoom the natural content is narrower than the panel: we force
@@ -2358,21 +2398,41 @@ pub fn show_timeline(
                 {
                     let frame = drop_frame(&drag, pos);
                     // The tracks where `vv_core::edit::insert_media` puts video and audio.
-                    let first_row = |kind| {
-                        (0..track_count)
-                            .find(|&t| track_kinds[t] == kind && !track_locked(t))
+                    let kinds = &track_kinds;
+                    let of_kind = |kind| (0..track_count).filter(move |&t| kinds[t] == kind);
+                    let rank = |t: usize| of_kind(kinds[t]).position(|i| i == t);
+                    let video_track = match target {
+                        MediaDropTarget::Track(track) if track_kinds[track] == TrackKind::Video => {
+                            Some(track)
+                        }
+                        _ => of_kind(TrackKind::Video).find(|&t| !track_locked(t)),
+                    };
+                    // The audio follows the video only for a media that has some.
+                    let audio_y = |with_video: bool| {
+                        let audio_rank = match target {
+                            MediaDropTarget::Track(track)
+                                if track_kinds[track] == TrackKind::Audio =>
+                            {
+                                rank(track)
+                            }
+                            // Every video track locked: the drop creates the next one.
+                            _ if with_video => video_track
+                                .and_then(rank)
+                                .or(Some(of_kind(TrackKind::Video).count())),
+                            _ => None,
+                        }
+                        .unwrap_or(0);
+                        of_kind(TrackKind::Audio)
+                            .skip(audio_rank)
+                            .find(|&t| !track_locked(t))
                             .map(|t| origin.y + row_y[t])
                     };
-                    let video_y = match target {
-                        MediaDropTarget::Track(track) => Some(origin.y + row_y[track]),
-                        _ => first_row(TrackKind::Video),
-                    };
-                    let audio_y = first_row(TrackKind::Audio);
+                    let video_y = video_track.map(|t| origin.y + row_y[t]);
                     for seg in drag_set_segments(project, timeline_fps, &drag) {
                         let x = origin.x + (frame + seg.offset) as f32 * px_per_frame;
                         let rows = [
                             (seg.has_video, video_y, layout.video_pane),
-                            (seg.has_audio, audio_y, layout.audio_pane),
+                            (seg.has_audio, audio_y(seg.has_video), layout.audio_pane),
                         ];
                         for (_, y, pane) in rows.into_iter().filter(|(present, _, _)| *present) {
                             let Some(y) = y else { continue };
@@ -2532,6 +2592,7 @@ pub fn show_timeline(
                             .map(|v| (v.track_index, v.clip.id))
                             .collect();
                         state.selected = expand_to_linked_groups(&visuals, hits.iter().copied());
+                        state.marker_selection = None;
                         state.selection_anchor = hits.first().copied();
                         state.selected_gap = None;
                         state.selected_transition = None;
@@ -2682,6 +2743,19 @@ pub fn show_timeline(
                     )
                     .clamp(min_start, max_start)
                 });
+
+                // Painted here: the lane is drawn before the drag position is known.
+                if let (Some(d), Some(new_start)) = (state.moving(), dragged_primary_new_start) {
+                    markers::paint_following(
+                        &painter,
+                        origin,
+                        content_width,
+                        &project.timelines[timeline_id].markers,
+                        &d.markers,
+                        new_start - d.original_start,
+                        px_per_frame,
+                    );
+                }
 
                 // As above for the edge of a trim, which changes the length too.
                 let trimmed_primary_new_value = state.trimming().map(|t| {
@@ -3074,7 +3148,13 @@ pub fn show_timeline(
                     } else {
                         0.0
                     };
-                    paint_clip_overlay(&painter, clip_rect, visual, is_proxy_backed, top_inset);
+                    let badge =
+                        paint_clip_overlay(&painter, clip_rect, visual, is_proxy_backed, top_inset);
+                    if let (Some(badge), Some(warning)) = (badge, &visual.warning)
+                        && resp.hover_pos().is_some_and(|pos| badge.contains(pos))
+                    {
+                        resp.clone().on_hover_text(warning);
+                    }
                     if retime_bar_shown {
                         let group: Vec<ClipKey> = expand_to_linked_groups(
                             &visuals,
@@ -3575,6 +3655,7 @@ pub fn show_timeline(
                                 row_height,
                             );
                             state.selected = expand_to_linked_groups(&visuals, selected);
+                            state.marker_selection = None;
                             state.selection_anchor = anchor;
                             state.selected_gap = None;
                             state.selected_transition = None;
@@ -4057,15 +4138,15 @@ fn paint_clip_label(
     painter.galley(pos, galley, color);
 }
 
-/// Label, "disabled" badge, link icon and veil of the locked
-/// tracks, on top of the waveform.
+/// Label, "disabled" and warning badges, link icon and veil of the locked
+/// tracks, on top of the waveform. Returns the warning badge's rect.
 fn paint_clip_overlay(
     painter: &egui::Painter,
     clip_rect: egui::Rect,
     visual: &ClipVisual,
     is_proxy_backed: bool,
     top_inset: f32,
-) {
+) -> Option<egui::Rect> {
     let veil_rect = clip_rect;
     let clip_rect = clip_rect.with_min_y(clip_rect.top() + top_inset);
     let label_offset_y = if is_proxy_backed {
@@ -4079,6 +4160,11 @@ fn paint_clip_overlay(
         paint_disabled_badge(painter, label_pos);
         label_pos.x += DISABLED_BADGE_SIZE + 4.0;
     }
+    let warning_badge = visual.warning.is_some().then(|| {
+        let rect = paint_warning_badge(painter, label_pos);
+        label_pos.x += DISABLED_BADGE_SIZE + 4.0;
+        rect
+    });
     let label_color = if visual.muted {
         egui::Color32::from_gray(185)
     } else {
@@ -4113,6 +4199,7 @@ fn paint_clip_overlay(
             egui::Color32::from_rgba_unmultiplied(70, 70, 70, 140),
         );
     }
+    warning_badge
 }
 
 /// Triangular shadow of the fade (from the corner towards the handle) plus the
@@ -4431,11 +4518,13 @@ fn begin_drag(
     visual: &ClipVisual,
     duplicate: bool,
 ) {
-    let drag_group = drag_group_for(
-        &state.selected,
-        visuals,
-        (visual.track_index, visual.clip.id),
-    );
+    let key = (visual.track_index, visual.clip.id);
+    let markers = state
+        .selected_markers()
+        .filter(|_| !duplicate && state.selected.contains(&key))
+        .cloned()
+        .unwrap_or_default();
+    let drag_group = drag_group_for(&state.selected, visuals, key);
     state.selected = drag_group.clone();
     state.selection_anchor = Some((visual.track_index, visual.clip.id));
 
@@ -4450,6 +4539,7 @@ fn begin_drag(
         accum_px: 0.0,
         followers,
         duplicate,
+        markers,
     }));
 }
 
@@ -5178,6 +5268,8 @@ fn finish_drag(
         new_audio_tracks,
         moves,
         duplicate: d.duplicate,
+        markers: d.markers.iter().copied().collect(),
+        marker_delta: new_start - d.original_start,
     }
 }
 
@@ -5494,6 +5586,8 @@ fn apply_pending_action(
             new_audio_tracks,
             moves,
             duplicate,
+            markers,
+            marker_delta,
         } => {
             // Creating in increasing depth order is enough: both for
             // video and for audio, the depth-th created ends up
@@ -5526,7 +5620,18 @@ fn apply_pending_action(
                 duplicate_clips(project, history, state, timeline_id, &moves);
                 return;
             }
-            vv_core::edit::move_clips(project, history, timeline_id, moves);
+            // The selection is keyed by track: it no longer matches these clips.
+            if moves.iter().any(|&(_, from, to, _)| from != to) {
+                state.marker_selection = None;
+            }
+            vv_core::edit::move_clips_and_markers(
+                project,
+                history,
+                timeline_id,
+                moves,
+                &markers,
+                marker_delta,
+            );
         }
         PendingAction::Slip { clips, delta } => {
             vv_core::edit::slip_clips(project, history, timeline_id, &clips, delta);
@@ -6190,6 +6295,30 @@ fn paint_disabled_badge(painter: &egui::Painter, top_left: egui::Pos2) {
     );
 }
 
+fn paint_warning_badge(painter: &egui::Painter, top_left: egui::Pos2) -> egui::Rect {
+    let rect = egui::Rect::from_min_size(
+        top_left + egui::vec2(0.0, 1.0),
+        egui::vec2(DISABLED_BADGE_SIZE, DISABLED_BADGE_SIZE),
+    );
+    painter.rect_filled(rect, 2.0, crate::theme::ERROR);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "!",
+        egui::FontId::proportional(DISABLED_BADGE_SIZE - 1.0),
+        egui::Color32::WHITE,
+    );
+    rect
+}
+
+fn audio_failure_text(failure: &ClipAudioFailure) -> String {
+    match failure {
+        ClipAudioFailure::Decode(error) => t!("timeline.audio_decode_failed", error = error),
+        ClipAudioFailure::Level(error) => t!("timeline.audio_level_failed", error = error),
+    }
+    .into_owned()
+}
+
 /// Rectangle of a clip in content-local coordinates: same
 /// geometry for drawing, selection rectangle and shift+click.
 fn clip_local_rect(
@@ -6263,6 +6392,9 @@ pub(crate) fn draw_clip_waveform(
         egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 90, 90, 200));
 
     let width = clip_rect.width();
+    let constant_gain = gain_db
+        .is_constant()
+        .then(|| vv_audio::mixer::db_to_linear(gain_db.default));
     let mut x = vis.min.x;
     while x < vis.max.x {
         let frac = ((x - clip_rect.min.x) / width) as f64;
@@ -6275,9 +6407,12 @@ pub(crate) fn draw_clip_waveform(
         );
         // The gain lives in *source* frames, as in the mixer: the shape
         // drawn is the one that will really be heard, clipping included.
-        let secs = clip_start_secs + frac * (clip_end_secs - clip_start_secs);
-        let source_frame = (secs * media_fps).floor() as FrameIdx;
-        let amplified = peaks[bin] * vv_audio::mixer::db_to_linear(gain_db.value_at(source_frame));
+        let gain = constant_gain.unwrap_or_else(|| {
+            let secs = clip_start_secs + frac * (clip_end_secs - clip_start_secs);
+            let source_frame = (secs * media_fps).floor() as FrameIdx;
+            vv_audio::mixer::db_to_linear(gain_db.value_at(source_frame))
+        });
+        let amplified = peaks[bin] * gain;
         let h = (half_height * amplified.min(1.0)).max(0.5);
         painter.line_segment(
             [egui::pos2(x, center_y - h), egui::pos2(x, center_y + h)],

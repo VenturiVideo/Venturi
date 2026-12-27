@@ -5,7 +5,6 @@ use super::*;
 const DISCORD_INVITE: &str = "https://discord.gg/3v2xjXFnZv";
 
 impl VenturiApp {
-    /// Handles configured keyboard shortcuts using the current UI frame.
     pub(crate) fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
         // Copy/paste are handled outside `ui.input`: `ctx.copy_text` takes
         // the same lock and would deadlock inside it.
@@ -14,7 +13,10 @@ impl VenturiApp {
         let mut set_fullscreen = None;
         // Keys typed into a text field (e.g. the title) are not shortcuts:
         // "T" would cut the clips, Backspace would delete them.
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        // The transcript is read-only text: it keeps only the keys that
+        // move and select in it.
+        let transcript_text = self.transcript_panel.text_focused;
+        let typing = ui.ctx().egui_wants_keyboard_input() && !transcript_text;
         // An open menu owns the keyboard: its letters jump to items.
         let menu_open = egui::Popup::is_any_open(ui.ctx());
         if let Some(timeline_id) = self.timeline_id {
@@ -39,19 +41,36 @@ impl VenturiApp {
             arrow_input.1 = i.time;
             // Mouse "back" button, as in a web browser.
             exit_compound = i.pointer.button_pressed(egui::PointerButton::Extra1);
-            if typing || capturing_shortcut || menu_open {
+            if capturing_shortcut || menu_open {
+                return;
+            }
+            // Keep plain keys available for typing, including remapped save shortcuts.
+            if !typing || i.modifiers.command {
+                if keymap.pressed(Action::SaveProject, i) {
+                    self.save_requested = true;
+                }
+                if keymap.pressed(Action::SaveProjectAs, i) {
+                    self.save_project_as();
+                }
+            }
+            if typing {
                 return;
             }
             let pressed = |action| keymap.pressed(action, i);
             arrow_input.0 = match (
-                keymap.down(Action::StepBackward, i),
-                keymap.down(Action::StepForward, i),
+                keymap.down(Action::StepBackward, i) && !transcript_text,
+                keymap.down(Action::StepForward, i) && !transcript_text,
             ) {
                 (true, false) => Some(-1),
                 (false, true) => Some(1),
                 _ => None,
             };
-            if pressed(Action::Delete) {
+            // Del in the transcript never reaches the clips, even with
+            // nothing selected there.
+            let delete = pressed(Action::Delete) || pressed(Action::RippleDelete);
+            if delete && transcript_text {
+                self.cut_transcript_selection();
+            } else if pressed(Action::Delete) {
                 // The panel that got the last click decides who deletes:
                 // keyframe editor, media pool or timeline.
                 if self.keyframe_editor.owns_delete() {
@@ -64,7 +83,7 @@ impl VenturiApp {
                     self.delete_selected();
                 }
             }
-            if pressed(Action::RippleDelete) {
+            if pressed(Action::RippleDelete) && !transcript_text {
                 self.ripple_delete_selected();
             }
             if pressed(Action::Split) {
@@ -100,10 +119,19 @@ impl VenturiApp {
             if pressed(Action::MarkOut) {
                 self.mark_at_playhead(false);
             }
+            if pressed(Action::ClearIn) {
+                self.clear_in_point();
+            }
+            if pressed(Action::ClearOut) {
+                self.clear_out_point();
+            }
+            if pressed(Action::ClearInOut) {
+                self.clear_in_and_out();
+            }
             if pressed(Action::FastPlayback) {
                 self.handle_fast_playback_key();
             }
-            if pressed(Action::SelectAll) {
+            if pressed(Action::SelectAll) && !transcript_text {
                 // Same rule as Del: the panel with the last click
                 // decides what Ctrl+A selects.
                 if self.media_pool_state.focused && library_tab {
@@ -126,12 +154,6 @@ impl VenturiApp {
             }
             if pressed(Action::ImportMedia) {
                 self.import_media_dialog();
-            }
-            if pressed(Action::SaveProject) {
-                self.save_project();
-            }
-            if pressed(Action::SaveProjectAs) {
-                self.save_project_as();
             }
             if pressed(Action::NewProject) {
                 self.request_project_switch(ProjectSwitch::New);
@@ -160,7 +182,7 @@ impl VenturiApp {
                 (Action::Paste, egui::Event::Paste(pasted_text)),
             ] {
                 let from_menu = menu_paste && matches!(event, egui::Event::Paste(_));
-                if pressed(action) || from_menu {
+                if (pressed(action) && !transcript_text) || from_menu {
                     clipboard_events.push(event);
                 }
             }
@@ -191,7 +213,10 @@ impl VenturiApp {
                 self.viewer_zoom
                     .set_scale(1.0, area, frame_px, i.pixels_per_point);
             }
-            if pressed(Action::FullscreenViewer) {
+            // Ctrl+F by default: in the transcript it finds instead.
+            if pressed(Action::FullscreenViewer) && self.transcript_panel.focused {
+                self.transcript_panel.find_requested = true;
+            } else if pressed(Action::FullscreenViewer) {
                 set_fullscreen = Some(!self.viewer_fullscreen);
             }
             if self.viewer_fullscreen && i.key_pressed(egui::Key::Escape) {
@@ -526,6 +551,48 @@ impl VenturiApp {
                             self.add_marker_at_playhead();
                             ui.close();
                         }
+                        let (can_mark, marks) = self
+                            .mark_target()
+                            .map(|target| (target.total > 0, Some(*target.marks)))
+                            .unwrap_or((false, None));
+                        for (action, is_in) in [(Action::MarkIn, true), (Action::MarkOut, false)] {
+                            if ui
+                                .add_enabled(
+                                    can_mark,
+                                    egui::Button::new(keymap.menu_label(&action.label(), action)),
+                                )
+                                .clicked()
+                            {
+                                self.mark_at_playhead(is_in);
+                                ui.close();
+                            }
+                        }
+                        let has_in = marks.is_some_and(|m| m.mark_in.is_some());
+                        let has_out = marks.is_some_and(|m| m.mark_out.is_some());
+                        for (action, enabled, clear) in [
+                            (
+                                Action::ClearIn,
+                                has_in,
+                                Self::clear_in_point as fn(&mut Self),
+                            ),
+                            (Action::ClearOut, has_out, Self::clear_out_point),
+                            (
+                                Action::ClearInOut,
+                                has_in || has_out,
+                                Self::clear_in_and_out,
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new(keymap.menu_label(&action.label(), action)),
+                                )
+                                .clicked()
+                            {
+                                clear(self);
+                                ui.close();
+                            }
+                        }
                     })
                     .response,
                 );
@@ -632,6 +699,18 @@ impl VenturiApp {
                         "about.author",
                         author = "Moreno Razzoli a.k.a. Morrolinux"
                     ));
+                });
+                ui.add_space(8.0);
+                ui.collapsing(t!("about.transcription_model"), |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(vv_session::transcript::NOTICE)
+                                    .small()
+                                    .monospace(),
+                            );
+                        });
                 });
             });
     }
@@ -787,6 +866,7 @@ fn command_label(label: vv_core::CommandLabel) -> std::borrow::Cow<'static, str>
         L::MoveAudioEffect => t!("history.move_audio_effect"),
         L::EditAudioEffect => t!("history.edit_audio_effect"),
         L::ToggleAudioEffect => t!("history.toggle_audio_effect"),
+        L::ApplyAudioChain => t!("history.apply_audio_chain"),
         L::Title => t!("history.title"),
         L::ResetTransform => t!("history.reset_transform"),
         L::ClipColor => t!("history.clip_color"),
@@ -808,6 +888,7 @@ fn command_label(label: vv_core::CommandLabel) -> std::borrow::Cow<'static, str>
         L::ClipSpeed => t!("history.clip_speed"),
         L::FreezeFrame => t!("history.freeze_frame"),
         L::RemoveSilences => t!("history.remove_silences"),
+        L::CutWords => t!("history.cut_words"),
         L::AddMarker => t!("history.add_marker"),
         L::EditMarker => t!("history.edit_marker"),
         L::MoveMarker => t!("history.move_marker"),

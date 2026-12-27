@@ -1,10 +1,7 @@
 use super::*;
 
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vv-app-library-ui-test-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> vv_media::test_support::TempDir {
+    vv_media::test_support::TempDir::new(&format!("vv-app-library-ui-test-{name}"))
 }
 
 /// A library holding one asset, `music.mp3`.
@@ -86,5 +83,29 @@ fn an_unsaved_project_gets_its_copies_when_saved() {
     assert_eq!(
         saved.media_pool[media].path, copy,
         "with nothing else unsaved, the file is written again"
+    );
+}
+
+#[test]
+fn a_refused_save_copies_nothing_into_the_other_project() {
+    let dir = temp_dir("refused");
+    let project_file = dir.join("project").join("show.vvproj");
+    std::fs::create_dir_all(project_file.parent().unwrap()).unwrap();
+    let mut elsewhere = vv_session::Session::default();
+    elsewhere.save_to(&project_file).unwrap();
+    let mut app = VenturiApp::default();
+    app.library = library_with_asset(&dir);
+    let asset = app.library.assets[0].id.clone();
+    let media = app.import_library_asset(&asset)[0];
+
+    app.save_project_to(&project_file);
+    app.wait_for_library_copies();
+
+    assert!(app.project_error.is_some());
+    assert!(!dir.join("project").join("library").exists());
+    assert!(
+        app.session.project.media_pool[media]
+            .path
+            .starts_with(dir.join("library"))
     );
 }

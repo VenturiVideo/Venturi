@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use vv_core::{Rational, Timeline, Track, TrackKind};
+use vv_core::{PersistenceError, Rational, Timeline, Track, TrackKind};
 use vv_session::{JobId, OtioMerged, Session, SessionEvent};
 
 use crate::ids::{self, key_to_string};
 use crate::json::*;
+use crate::progress::Progress;
 use crate::tools::*;
 use crate::{edit_tools, media_tools};
 
@@ -27,20 +28,32 @@ pub enum Pending {
     },
     /// Work on a thread of its own: the host checks it with `poll`.
     Worker(std::sync::mpsc::Receiver<ToolResult>),
+    /// Work on a thread of its own that ends on the session.
+    ThenSession(std::sync::mpsc::Receiver<Result<SessionStep, ToolError>>),
 }
 
+/// What a `ThenSession` call does on the session once its work is done.
+pub type SessionStep = Box<dyn FnOnce(&mut Session) -> ToolResult + Send>;
+
 impl Pending {
-    /// The result of a `Worker`, once there.
-    pub fn poll(&self) -> Option<ToolResult> {
-        let Pending::Worker(result) = self else {
-            return None;
-        };
-        match result.try_recv() {
-            Ok(result) => Some(result),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err(ToolError("the work failed unexpectedly".into())))
-            }
+    /// The result of a `Worker` or a `ThenSession`, once there; the latter
+    /// waits while `can_edit` is false (the user is mid-gesture).
+    pub fn poll(&self, session: &mut Session, can_edit: bool) -> Option<ToolResult> {
+        use std::sync::mpsc::TryRecvError;
+        let failed = || Some(Err(ToolError("the work failed unexpectedly".into())));
+        match self {
+            Pending::Worker(result) => match result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => failed(),
+            },
+            Pending::ThenSession(step) if can_edit => match step.try_recv() {
+                Ok(Ok(step)) => Some(step(session)),
+                Ok(Err(e)) => Some(Err(e)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => failed(),
+            },
+            _ => None,
         }
     }
 
@@ -65,6 +78,13 @@ impl Pending {
                     json!({ "media": media, "errors": errors }),
                 )))
             }
+            (Pending::Import { job, .. }, SessionEvent::ImportCancelled { job: dropped })
+                if job == dropped =>
+            {
+                Some(Err(ToolError(
+                    "the import was cancelled: another project was opened".into(),
+                )))
+            }
             (Pending::Otio { job, .. }, SessionEvent::OtioImported { job: done, result })
                 if job == done =>
             {
@@ -77,9 +97,9 @@ impl Pending {
                 },
                 SessionEvent::OtioNeedsDecision { job: waiting },
             ) if job == waiting => {
-                // Resolved by the `OtioImported` this produces.
-                session.finish_otio_import(Some(*reuse_existing_media));
-                None
+                // Not left to `OtioImported`: another project may be opened first.
+                let merged = session.finish_otio_import(*job, Some(*reuse_existing_media))?;
+                Some(Ok(ToolOutput::json(otio_json(session, &merged))))
             }
             (Pending::Otio { job, .. }, SessionEvent::OtioFailed { job: failed, error })
                 if job == failed =>
@@ -96,12 +116,15 @@ impl Pending {
     }
 }
 
-pub fn dispatch(session: &mut Session, call: ToolCall) -> Dispatch {
+pub fn dispatch(session: &mut Session, call: ToolCall, progress: Progress) -> Dispatch {
     match call {
         ToolCall::ImportMedia(args) => import_media(session, args),
         ToolCall::ImportOtio(args) => import_otio(session, args),
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
+        ToolCall::Transcribe(args) => media_tools::transcribe(session, args, progress),
+        ToolCall::FindSilences(args) => media_tools::find_silences(session, args, progress),
+        ToolCall::CutWords(args) => media_tools::cut_words(session, args, progress),
         call => Dispatch::Handled(run(session, call)),
     }
 }
@@ -111,7 +134,20 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::GetProject => Ok(ToolOutput::json(project_json(session))),
         ToolCall::GetTimeline(args) => {
             let timeline = ids::timeline_id(&session.project, &args.timeline_id)?;
-            Ok(ToolOutput::json(timeline_detail_json(session, timeline)))
+            let only = args
+                .tracks
+                .map(|names| {
+                    names
+                        .iter()
+                        .map(|name| ids::track_index(&session.project, timeline, name))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()?;
+            Ok(ToolOutput::json(timeline_detail_json(
+                session,
+                timeline,
+                only.as_deref(),
+            )))
         }
         ToolCall::GetClip(args) => {
             let project = &session.project;
@@ -131,7 +167,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::OpenProject(args) => {
             session
                 .open(Path::new(&args.path))
-                .map_err(|e| ToolError(format!("cannot open {}: {e}", args.path)))?;
+                .map_err(|e| file_error("open", Path::new(&args.path), &e))?;
             Ok(ToolOutput::json(project_json(session)))
         }
         ToolCall::SaveProject(args) => {
@@ -144,7 +180,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
             };
             session
                 .save_to(&path)
-                .map_err(|e| ToolError(format!("cannot save to {}: {e}", path.display())))?;
+                .map_err(|e| file_error("save to", &path, &e))?;
             Ok(ToolOutput::json(json!({ "path": path })))
         }
         ToolCall::CreateTimeline(args) => create_timeline(session, args),
@@ -199,8 +235,21 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         ToolCall::ImportMedia(_)
         | ToolCall::ImportOtio(_)
         | ToolCall::RenderFrame(_)
-        | ToolCall::GetAudioLevels(_) => Err(ToolError("deferred call run as immediate".into())),
+        | ToolCall::GetAudioLevels(_)
+        | ToolCall::Transcribe(_)
+        | ToolCall::FindSilences(_)
+        | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
     }
+}
+
+fn file_error(action: &str, path: &Path, e: &PersistenceError) -> ToolError {
+    let hint = match e {
+        PersistenceError::AlreadyOpen => {
+            "; to work in its window, connect with `vv-app mcp --attach`"
+        }
+        _ => "",
+    };
+    ToolError(format!("cannot {action} {}: {e}{hint}", path.display()))
 }
 
 fn import_media(session: &mut Session, args: ImportMediaArgs) -> Dispatch {

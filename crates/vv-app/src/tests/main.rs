@@ -306,6 +306,49 @@ fn deleting_a_compound_clip_while_editing_it_goes_back_to_the_parent_timeline() 
     assert!(!app.session.project.timelines.contains_key(nested_id));
 }
 
+#[test]
+fn deleting_a_timeline_around_the_open_compound_clip_drops_it_from_the_breadcrumb() {
+    // Root, middle and inner, each opened from the one before: which ones are
+    // deleted, and what is left of the breadcrumb.
+    for (deleted, left) in [(vec![0], vec![1]), (vec![1], vec![0]), (vec![0, 1], vec![])] {
+        let mut app = VenturiApp::default();
+        let root = app.ensure_timeline();
+        let mut ids = vec![root];
+        for name in ["Middle", "Inner"] {
+            let mut timeline = app.session.project.timelines[root].clone();
+            timeline.name = name.into();
+            let id = app.session.project.timelines.insert(timeline);
+            insert_compound_media(&mut app, id);
+            ids.push(id);
+        }
+        app.timeline_state.playhead = 42;
+        app.enter_compound_timeline(ids[1], 0, Some(ClipId(1)));
+        app.enter_compound_timeline(ids[2], 0, Some(ClipId(2)));
+
+        let pool = &app.session.project.media_pool;
+        let media = |id| {
+            let item = pool.iter().find(|(_, item)| item.compound == Some(id));
+            item.expect("every timeline has a pool item").0
+        };
+        app.media_pool_state.selected = deleted.iter().map(|&i| media(ids[i])).collect();
+        app.delete_selected_media();
+        // What saving does: it looks up every timeline of the breadcrumb.
+        app.store_view();
+
+        let left: Vec<_> = left.into_iter().map(|i: usize| ids[i]).collect();
+        assert_eq!(app.timeline_id, Some(ids[2]), "{deleted:?}");
+        assert_eq!(app.timeline_stack, left, "{deleted:?}");
+        assert_eq!(app.entered_from.len(), left.len(), "{deleted:?}");
+
+        let view = &app.session.project.view;
+        let outermost = left.first().copied().unwrap_or(ids[2]);
+        assert_eq!(view.active_timeline, Some(outermost), "{deleted:?}");
+        if deleted == [1] {
+            assert_eq!(view.playheads[&root], 42, "where the root was left");
+        }
+    }
+}
+
 /// A compound clip has no file to decode: the peaks are
 /// composed from those of its nested audio clips.
 #[test]
@@ -687,8 +730,9 @@ fn the_prefetch_window_shrinks_to_what_the_cache_budget_holds() {
 
     let (ahead, behind) = app.effective_window_secs(timeline_id);
 
+    // The portrait one fits the timeline at 0.45: decoded a √2 step above.
     let frame_bytes =
-        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(1080, 2400);
+        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(540, 1200);
     let needed = (ahead + behind) * 60.0 * frame_bytes as f64;
     assert!(
         needed <= app.settings.cache_budget_bytes as f64,
@@ -965,7 +1009,7 @@ fn select_all_media_selects_every_media_in_the_pool() {
 /// the same name, in some subdirectory.
 #[test]
 fn relink_media_finds_offline_files_by_name_under_the_base_folder() {
-    let dir = std::env::temp_dir().join(format!("vv-app-relink-test-{}", std::process::id()));
+    let dir = vv_media::test_support::TempDir::new("vv-app-relink-test");
     let nested = dir.join("project").join("clip");
     std::fs::create_dir_all(&nested).unwrap();
     let found_path = nested.join("interview.mp4");
@@ -1036,17 +1080,13 @@ fn relink_media_finds_offline_files_by_name_under_the_base_folder() {
         PathBuf::from("/this/path/no/longer/exists/interview.mp4"),
         "undo must bring the path back to the one before the relink"
     );
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The media a relink by name misses are offered to the forced relink, and
 /// what it finds is applied to those alone, in one undo step.
 #[test]
 fn media_not_found_by_name_can_be_force_relinked() {
-    let dir =
-        std::env::temp_dir().join(format!("vv-app-forced-relink-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-forced-relink-test");
     std::fs::write(dir.join("found.mp4"), b"aa").unwrap();
     let converted = dir.join("renamed.mkv");
     std::fs::write(&converted, b"b").unwrap();
@@ -1081,7 +1121,10 @@ fn media_not_found_by_name_can_be_force_relinked() {
     });
     app.relink_media(&dir, &[found, lost]);
     app.wait_for_relink();
-    assert_eq!(app.forced_relink_offer, Some((dir.clone(), vec![lost])));
+    assert_eq!(
+        app.forced_relink_offer,
+        Some((dir.to_path_buf(), vec![lost]))
+    );
 
     let references = vec![forced_relink::Reference {
         media_id: lost,
@@ -1122,19 +1165,13 @@ fn media_not_found_by_name_can_be_force_relinked() {
         dir.join("found.mp4"),
         "the forced relink is its own undo step"
     );
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// `relink_media` touches only the `targets` passed explicitly, never
 /// the rest of the pool — even if relinkable.
 #[test]
 fn relink_media_with_a_selection_only_touches_the_selected_media() {
-    let dir = std::env::temp_dir().join(format!(
-        "vv-app-relink-selection-test-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-relink-selection-test");
     let found_path = dir.join("a.mp4");
     std::fs::write(&found_path, b"a").unwrap();
     let other_found_path = dir.join("b.mp4");
@@ -1176,8 +1213,6 @@ fn relink_media_with_a_selection_only_touches_the_selected_media() {
         PathBuf::from("/missing/b.mp4"),
         "not selected, it is not relinked even if findable"
     );
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Only `relink_media_dialog` (the entry point from the context menu) skips
@@ -1600,11 +1635,11 @@ fn ripple_delete_of_two_unlinked_clips_on_the_same_range_closes_it_once() {
     app.ripple_delete_selected();
 
     let tl = &app.session.project.timelines[timeline_id];
-    for track in 0..2 {
-        assert_eq!(tl.tracks[track].clips.len(), 2);
-        assert_eq!(tl.tracks[track].clips[0].timeline_start, 0);
+    for track in &tl.tracks[..2] {
+        assert_eq!(track.clips.len(), 2);
+        assert_eq!(track.clips[0].timeline_start, 0);
         assert_eq!(
-            tl.tracks[track].clips[1].timeline_start, 10,
+            track.clips[1].timeline_start, 10,
             "moved back by 10, not 20"
         );
     }
@@ -1777,8 +1812,7 @@ fn delete_selected_does_not_shift_other_tracks() {
 /// via command is read from its effects.
 #[test]
 fn loading_a_media_clip_sets_active_clip_and_gain() {
-    let dir = std::env::temp_dir().join("vv-app-main-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-main-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -2028,6 +2062,69 @@ fn editing_one_param_on_several_clips_keeps_their_other_values_and_moves_positio
     assert_eq!(
         clips[1].effects.transform.value_at(0).position,
         [60.0, 85.0]
+    );
+}
+
+#[test]
+fn a_fade_set_on_several_clips_fits_each_and_undoes_at_once() {
+    let mut app = VenturiApp::default();
+    let long = make_timeline_with_clip(&mut app, 1, 0, 50);
+    let short = make_timeline_with_clip(&mut app, 1, 60, 10);
+    let timeline_id = app.timeline_id.unwrap();
+    let target = |clip_id, timeline_start| PanelTarget {
+        timeline: timeline_id,
+        track_index: 1,
+        clip_id,
+        source_frame: 0,
+        timeline_start,
+        is_solid_color: false,
+        is_text: false,
+    };
+    let targets = [target(long, 0), target(short, 60)];
+    let fades = |app: &VenturiApp| {
+        let clips = &app.session.project.timelines[timeline_id].tracks[1].clips;
+        clips
+            .iter()
+            .map(|c| (c.fade_in, c.fade_out))
+            .collect::<Vec<_>>()
+    };
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::In, 25);
+    app.apply_effect_changes(commands, false);
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5);
+    app.apply_effect_changes(commands, false);
+    assert_eq!(
+        fades(&app),
+        [(25, 5), (10, 5)],
+        "a fade longer than a clip is shortened to it"
+    );
+
+    let tl = Some(&app.session.project.timelines[timeline_id]);
+    assert!(
+        fade_commands(tl, &targets, vv_core::FadeEdge::Out, 5).is_empty(),
+        "clips that already have the fade get no command"
+    );
+
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "one undo takes the fade off every clip"
+    );
+
+    for (frames, pointer_down) in [(3, true), (6, true), (8, false)] {
+        let tl = Some(&app.session.project.timelines[timeline_id]);
+        let commands = fade_commands(tl, &targets, vv_core::FadeEdge::Out, frames);
+        app.apply_effect_changes(commands, pointer_down);
+    }
+    assert_eq!(fades(&app), [(25, 8), (10, 8)]);
+    app.session.history.undo(&mut app.session.project);
+    assert_eq!(
+        fades(&app),
+        [(25, 0), (10, 0)],
+        "a drag over several clips is one undo step"
     );
 }
 
@@ -2435,6 +2532,12 @@ fn the_auto_balance_needs_one_clip_under_the_playhead() {
     );
     assert!(!app.can_auto_balance(&[target(clip_a), target(clip_b)]));
     assert!(!app.can_auto_balance(&[]));
+
+    app.preview_paused_for_export = true;
+    assert!(
+        !app.can_auto_balance(&[target(clip_a)]),
+        "its render would replace the frozen viewer's frame"
+    );
 }
 
 /// Bug: "playback starts only if I select the clip".
@@ -2532,6 +2635,9 @@ fn wait_for_playback_speed(app: &mut VenturiApp, speed: f64) {
 /// space bar always pauses and brings it back to 1x.
 #[test]
 fn fast_playback_key_cycles_speed_and_space_always_resets_it() {
+    if vv_audio::stretch::skip_without_rubberband() {
+        return;
+    }
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 5000);
 
@@ -2557,6 +2663,9 @@ fn fast_playback_key_cycles_speed_and_space_always_resets_it() {
 
 #[test]
 fn fast_playback_advances_the_playhead_faster() {
+    if vv_audio::stretch::skip_without_rubberband() {
+        return;
+    }
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 5000);
     app.toggle_playback();
@@ -2575,8 +2684,10 @@ fn fast_playback_advances_the_playhead_faster() {
 /// (the audio always came from the media of the video clip).
 #[test]
 fn preview_mix_follows_audio_clip_edits() {
-    let dir = std::env::temp_dir().join("vv-app-preview-mix-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    if vv_audio::stretch::skip_without_rubberband() {
+        return;
+    }
+    let dir = vv_media::test_support::TempDir::new("vv-app-preview-mix-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -2876,6 +2987,26 @@ fn select_clips_from_playhead_skips_the_ones_that_already_ended() {
         BTreeSet::from([(0, after), (1, under)])
     );
     assert!(!app.timeline_state.selected.contains(&(0, before)));
+}
+
+#[test]
+fn select_clips_from_playhead_takes_the_markers_from_there_on() {
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 100);
+    for frame in [10, 25, 60] {
+        app.timeline_state.playhead = frame;
+        app.add_marker_at_playhead();
+    }
+    let timeline_id = app.timeline_id.unwrap();
+    let markers = &app.session.project.timelines[timeline_id].markers;
+    let expected: BTreeSet<_> = markers[1..].iter().map(|m| m.id).collect();
+
+    app.timeline_state.playhead = 25;
+    app.select_clips_from_playhead();
+    assert_eq!(app.timeline_state.selected_markers(), Some(&expected));
+
+    app.select_all_clips();
+    assert_eq!(app.timeline_state.selected_markers(), None);
 }
 
 #[test]
@@ -3453,8 +3584,7 @@ fn paste_splitting_a_linked_group_relinks_the_new_halves_to_each_other() {
 /// within its own timeline limits.
 #[test]
 fn buffered_timeline_ranges_reports_the_clip_under_the_playheads_decoded_frames() {
-    let dir = std::env::temp_dir().join("vv-app-buffered-ranges-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-buffered-ranges-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -3514,8 +3644,7 @@ fn buffered_timeline_ranges_reports_the_clip_under_the_playheads_decoded_frames(
 /// cached frames are those of the media of the nested timeline.
 #[test]
 fn buffered_timeline_ranges_covers_a_compound_clip_through_its_nested_timeline() {
-    let dir = std::env::temp_dir().join("vv-app-buffered-ranges-compound-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-buffered-ranges-compound-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -3602,8 +3731,7 @@ fn buffered_timeline_ranges_covers_a_compound_clip_through_its_nested_timeline()
 /// off.
 #[test]
 fn proxy_timeline_ranges_covers_the_whole_clip_once_the_proxy_is_ready() {
-    let dir = std::env::temp_dir().join("vv-app-proxy-ranges-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-proxy-ranges-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -3678,8 +3806,7 @@ fn proxy_timeline_ranges_covers_the_whole_clip_once_the_proxy_is_ready() {
 
 #[test]
 fn import_media_files_imports_every_file_and_queues_their_proxies() {
-    let dir = std::env::temp_dir().join("vv-app-multi-import-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-multi-import-test");
     let paths: Vec<PathBuf> = ["a.mp4", "b.mp4"]
         .iter()
         .map(|name| {
@@ -3737,8 +3864,7 @@ fn import_media_files_imports_every_file_and_queues_their_proxies() {
 
 #[test]
 fn imported_media_end_up_selected_in_the_pool() {
-    let dir = std::env::temp_dir().join("vv-app-import-selection-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-import-selection-test");
     let paths: Vec<PathBuf> = ["x.mp4", "y.mp4"]
         .iter()
         .map(|name| {
@@ -3779,7 +3905,7 @@ fn imported_media_end_up_selected_in_the_pool() {
 /// media already there is selected again.
 #[test]
 fn importing_an_already_present_path_is_skipped() {
-    let path = make_wav("already-present.wav");
+    let (_dir_path, path) = make_wav("already-present.wav");
     let mut app = VenturiApp::default();
     app.import_media(path.clone());
     let pool_count = |app: &VenturiApp| {
@@ -3811,7 +3937,8 @@ fn importing_an_already_present_path_is_skipped() {
         .join("..")
         .join(path.parent().unwrap().file_name().unwrap())
         .join("already-present.wav");
-    app.import_media_files(vec![path.clone(), detour, make_wav("new.wav")]);
+    let (_new_dir, new) = make_wav("new.wav");
+    app.import_media_files(vec![path.clone(), detour, new]);
     app.wait_for_import();
     assert_eq!(pool_count(&app), 2);
 }
@@ -3849,7 +3976,7 @@ fn drop_files(app: &mut VenturiApp, paths: &[PathBuf]) {
 /// from the file dialog.
 #[test]
 fn dropping_a_file_from_the_file_manager_imports_it_into_the_pool() {
-    let path = make_wav("dropped.wav");
+    let (_dir_path, path) = make_wav("dropped.wav");
     let mut app = VenturiApp::default();
 
     drop_files(&mut app, std::slice::from_ref(&path));
@@ -3881,19 +4008,17 @@ fn dropping_a_file_from_the_file_manager_imports_it_into_the_pool() {
 /// File → Open; media dropped along with it are not imported.
 #[test]
 fn dropping_a_project_opens_it_after_the_unsaved_changes_question() {
-    let dir = std::env::temp_dir().join("vv-app-drop-project-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-drop-project-test");
     let project_path = dir.join("dropped.vvproj");
     let mut saved = VenturiApp::default();
     saved.create_timeline("Dropped".into(), vv_core::Rational::new(25, 1), (64, 48));
     saved.save_project_to(&project_path);
+    drop(saved);
 
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 10);
-    drop_files(
-        &mut app,
-        &[make_wav("dropped-with-project.wav"), project_path.clone()],
-    );
+    let (_dropped_dir, dropped) = make_wav("dropped-with-project.wav");
+    drop_files(&mut app, &[dropped, project_path.clone()]);
     assert_eq!(
         app.pending_project_switch,
         Some(ProjectSwitch::OpenPath(project_path.clone()))
@@ -3917,8 +4042,7 @@ fn dropping_a_project_opens_it_after_the_unsaved_changes_question() {
 /// A dropped `.otio` is imported as from Timeline → Import.
 #[test]
 fn dropping_an_otio_imports_it_as_a_timeline() {
-    let dir = std::env::temp_dir().join("vv-app-drop-otio-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-drop-otio-test");
     let otio_path = dir.join("Dropped.OTIO");
     let otio = serde_json::json!({
         "OTIO_SCHEMA": "Timeline.1",
@@ -3942,8 +4066,7 @@ fn dropping_an_otio_imports_it_as_a_timeline() {
 /// (or changing quality) the media already in the pool go back into the queue.
 #[test]
 fn disabling_proxies_stops_generation_and_enabling_requeues_the_pool() {
-    let dir = std::env::temp_dir().join("vv-app-proxy-toggle-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-proxy-toggle-test");
     let path = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -4013,9 +4136,8 @@ fn export_pauses_the_proxy_queue_and_resumes_it_afterwards() {
     );
 }
 
-fn browse_fixture(name: &str) -> (VenturiApp, MediaId) {
-    let dir = std::env::temp_dir().join("vv-app-browse-test");
-    std::fs::create_dir_all(&dir).unwrap();
+fn browse_fixture(name: &str) -> (vv_media::test_support::TempDir, VenturiApp, MediaId) {
+    let dir = vv_media::test_support::TempDir::new("vv-app-browse-test");
     let path = dir.join(name);
     vv_media::test_support::ffmpeg(
         &[
@@ -4040,12 +4162,12 @@ fn browse_fixture(name: &str) -> (VenturiApp, MediaId) {
     let media_id = app.add_media_to_pool(path).unwrap();
     app.preview_media(media_id);
     app.browsing = Some(Browsed::Media(media_id));
-    (app, media_id)
+    (dir, app, media_id)
 }
 
 #[test]
 fn space_plays_the_media_pool_preview_instead_of_leaving_it() {
-    let (mut app, media_id) = browse_fixture("space.mp4");
+    let (_dir, mut app, media_id) = browse_fixture("space.mp4");
     app.toggle_playback();
     assert_eq!(app.browsing, Some(Browsed::Media(media_id)));
     assert!(app.is_timeline_playing());
@@ -4063,7 +4185,7 @@ fn space_plays_the_media_pool_preview_instead_of_leaving_it() {
 
 #[test]
 fn preview_plays_the_media_audio_and_leaving_it_restores_the_timeline_mix() {
-    let (mut app, _) = browse_fixture("audio.mp4");
+    let (_dir, mut app, _) = browse_fixture("audio.mp4");
     let fps = app.browse_fps();
     app.timeline_audio();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -4100,7 +4222,7 @@ fn preview_plays_the_media_audio_and_leaving_it_restores_the_timeline_mix() {
 
 #[test]
 fn in_out_marks_on_the_preview_trim_the_clip_dropped_on_the_timeline() {
-    let (mut app, media_id) = browse_fixture("marks.mp4");
+    let (_dir, mut app, media_id) = browse_fixture("marks.mp4");
     app.seek_browse(10);
     app.mark_at_playhead(true);
     app.seek_browse(29);
@@ -4130,12 +4252,28 @@ fn in_out_marks_on_the_preview_trim_the_clip_dropped_on_the_timeline() {
 }
 
 #[test]
+fn clearing_preview_marks_uses_the_active_valid_preview() {
+    let (_dir, mut app, _) = browse_fixture("marks.mp4");
+    let total = app.browse_total_frames();
+    app.browse_marks.set_in(10, total);
+    app.browse_marks.set_out(29, total);
+
+    app.preview_error = Some("preview failed".into());
+    app.clear_in_point();
+    assert_eq!(app.browse_marks.resolve(total), (10, 30));
+
+    app.preview_error = None;
+    app.clear_in_point();
+    assert_eq!(app.browse_marks.resolve(total), (0, 30));
+}
+
+#[test]
 fn video_only_and_audio_only_drags_insert_just_that_stream() {
     for (streams, kind) in [
         (timeline_ui::DragStreams::VideoOnly, TrackKind::Video),
         (timeline_ui::DragStreams::AudioOnly, TrackKind::Audio),
     ] {
-        let (mut app, media_id) = browse_fixture("streams.mp4");
+        let (_dir, mut app, media_id) = browse_fixture("streams.mp4");
         let meta = app.session.project.media_pool[media_id].meta.clone();
         app.add_media_to_timeline_at(
             timeline_ui::MediaDrag {
@@ -4166,6 +4304,53 @@ fn in_out_keys_on_the_timeline_set_the_export_range() {
     assert_eq!(app.timeline_state.export_marks.resolve(100), (20, 60));
 }
 
+#[test]
+fn clearing_in_out_actions_restore_the_timeline_export_range() {
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 100);
+    app.timeline_state.playhead = 20;
+    app.mark_at_playhead(true);
+    app.timeline_state.playhead = 59;
+    app.mark_at_playhead(false);
+
+    app.clear_in_point();
+    assert_eq!(app.timeline_state.export_marks.resolve(100), (0, 60));
+
+    app.timeline_state.playhead = 40;
+    app.mark_at_playhead(true);
+    app.clear_out_point();
+    assert_eq!(app.timeline_state.export_marks.resolve(100), (40, 100));
+
+    app.timeline_state.playhead = 59;
+    app.mark_at_playhead(false);
+    app.clear_in_and_out();
+    assert_eq!(app.timeline_state.export_marks.resolve(100), (0, 100));
+}
+
+#[test]
+fn clearing_marks_works_on_an_empty_timeline() {
+    let mut app = VenturiApp::default();
+    app.ensure_timeline();
+    app.timeline_state.export_marks.mark_in = Some(10);
+    app.timeline_state.export_marks.mark_out = Some(20);
+
+    app.mark_at_playhead(true);
+    assert_eq!(
+        app.timeline_state.export_marks,
+        transport::MarkRange {
+            mark_in: Some(10),
+            mark_out: Some(20),
+        }
+    );
+
+    app.clear_in_and_out();
+
+    assert_eq!(
+        app.timeline_state.export_marks,
+        transport::MarkRange::default()
+    );
+}
+
 /// End-to-end test of the reported bug ("the buffer always stops at the
 /// edge of the next clip"): unlike the old per-clip
 /// system, `render_ahead` must buffer *past* the end of the
@@ -4174,8 +4359,7 @@ fn in_out_keys_on_the_timeline_set_the_export_range() {
 /// case needed.
 #[test]
 fn buffered_timeline_ranges_covers_the_next_clip_before_the_playhead_reaches_it() {
-    let dir = std::env::temp_dir().join("vv-app-buffered-ranges-cut-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-buffered-ranges-cut-test");
     let path_a = dir.join("clip_a.mp4");
     let path_b = dir.join("clip_b.mp4");
     for (path, duration) in [(&path_a, 2), (&path_b, 1)] {
@@ -4247,6 +4431,125 @@ fn buffered_timeline_ranges_covers_the_next_clip_before_the_playhead_reaches_it(
     }
 }
 
+fn save_shortcut_with_title_focus(focus: bool, plain: bool) {
+    let dir = vv_media::test_support::TempDir::new("vv-save-focused-title");
+    let path = dir.join("sample.vvproj");
+    let mut app = VenturiApp::default();
+    let clip = make_timeline_with_clip(&mut app, 0, 0, 20);
+    let id = app.timeline_id.unwrap();
+    app.save_project_to(&path);
+    assert!(!app.has_unsaved_changes());
+    app.session.apply(set_gain_default((id, 0, clip), -3.0));
+    app.add_generator_to_timeline_at(
+        timeline_ui::Generator::Text,
+        30,
+        timeline_ui::MediaDropTarget::Default,
+    );
+    assert!(app.has_unsaved_changes());
+    let title_ref = app.session.project.timelines[id]
+        .tracks
+        .iter()
+        .enumerate()
+        .find_map(|(track, t)| {
+            t.clips
+                .iter()
+                .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+                .map(|c| (id, track, c.id))
+        })
+        .unwrap();
+    let ctx = egui::Context::default();
+    let mut text = String::new();
+    let mut previous = ctx.run_ui(Default::default(), |ui| {
+        let field = ui.add(egui::TextEdit::multiline(&mut text));
+        if focus {
+            field.request_focus();
+        }
+    });
+    previous.textures_delta.clear();
+    let modifiers = if plain {
+        app.settings.keymap.assign(
+            Action::SaveProject,
+            Some(0),
+            settings::Shortcut::plain(egui::Key::S),
+        );
+        egui::Modifiers::NONE
+    } else {
+        egui::Modifiers::COMMAND | egui::Modifiers::CTRL
+    };
+    let mut input = egui::RawInput::default();
+    input.events.push(egui::Event::ModifiersChanged(modifiers));
+    input.events.push(egui::Event::Key {
+        key: egui::Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    let mut output = ctx.run_ui(input, |ui| {
+        assert_eq!(ctx.egui_wants_keyboard_input(), focus);
+        app.handle_shortcuts(ui);
+        ui.add(egui::TextEdit::multiline(&mut text));
+        // What the properties panel applies later in the same frame.
+        let title = vv_core::TitleParams {
+            content: vv_core::Keyframed::constant("Edited".into()),
+            ..Default::default()
+        };
+        app.session
+            .apply(properties_panel::set_title(title_ref, title));
+    });
+    output.textures_delta.clear();
+    app.save_if_requested();
+    assert!(app.project_error.is_none(), "{:?}", app.project_error);
+    let on_disk = vv_core::load_project(&path).unwrap();
+    let timeline = &on_disk.timelines[id];
+    let saved_gain = timeline.tracks[0].clips[0].effects.gain_db.default;
+    let saved_title = timeline
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .find(|c| matches!(c.source, vv_core::ClipSource::Text))
+        .and_then(|c| c.effects.title.as_ref())
+        .map(|t| t.content.default.clone());
+    if plain && focus {
+        assert_eq!(saved_gain, 0.0);
+        assert_eq!(saved_title, None);
+        assert!(app.has_unsaved_changes());
+        return;
+    }
+    assert_eq!(saved_gain, -3.0);
+    assert_eq!(saved_title.as_deref(), Some("Edited"));
+    assert!(!app.has_unsaved_changes());
+}
+
+#[test]
+fn a_save_requested_with_new_project_does_not_save_the_new_one() {
+    let dir = vv_media::test_support::TempDir::new("vv-save-then-new");
+    let path = dir.join("sample.vvproj");
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 20);
+    app.save_project_to(&path);
+    app.save_requested = true;
+    app.request_project_switch(ProjectSwitch::New);
+    app.save_if_requested();
+    assert!(app.pending_dialog.is_none());
+    assert!(app.session.path().is_none());
+}
+
+#[test]
+fn save_title_with_focus() {
+    save_shortcut_with_title_focus(true, false);
+}
+
+#[test]
+fn save_title_without_focus() {
+    save_shortcut_with_title_focus(false, false);
+}
+
+#[test]
+fn plain_save_binding_does_not_save_while_typing() {
+    save_shortcut_with_title_focus(true, true);
+}
+
 #[test]
 fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     let mut app = VenturiApp::default();
@@ -4255,8 +4558,7 @@ fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     app.timeline_state.selected = BTreeSet::from([(0, clip_id)]);
     app.timeline_state.playhead = 5;
 
-    let dir = std::env::temp_dir().join("vv-app-persistence-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-persistence-test");
     let path = dir.join("project.vvproj");
 
     app.save_project_to(&path);
@@ -4266,6 +4568,7 @@ fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     // A "new" project in memory (another clip, another
     // selection/playhead): loading must replace everything, not
     // merge.
+    drop(app);
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 999);
     app.timeline_state.playhead = 42;
@@ -4312,8 +4615,7 @@ fn export_otio_to_writes_the_file_and_reports_failures() {
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 10);
     let timeline_id = app.timeline_id.unwrap();
-    let dir = std::env::temp_dir().join("vv-app-otio-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-otio-test");
     let path = dir.join("timeline.otio");
 
     app.export_otio_to(timeline_id, &path);
@@ -4330,8 +4632,7 @@ fn export_otio_to_writes_the_file_and_reports_failures() {
 
 #[test]
 fn import_otio_from_adds_a_timeline_and_reports_skipped_clips() {
-    let dir = std::env::temp_dir().join("vv-app-otio-import-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-otio-import-test");
     let media = dir.join("clip.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -4447,8 +4748,7 @@ fn import_otio_from_adds_a_timeline_and_reports_skipped_clips() {
 /// chooses between reusing them and a new folder.
 #[test]
 fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
-    let dir = std::env::temp_dir().join("vv-app-otio-reuse-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-otio-reuse-test");
     let otio = serde_json::json!({
         "OTIO_SCHEMA": "Timeline.1",
         "name": "Edit",
@@ -4484,12 +4784,12 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    let (_, matches) = app
+    let (job, _, matches) = app
         .session
         .otio_awaiting_decision()
         .expect("a.mp4 is already there");
     assert_eq!(matches, 1);
-    app.finish_otio_import(Some(true));
+    app.finish_otio_import(job, Some(true));
 
     assert_eq!(
         app.session.project.media_pool.len(),
@@ -4506,8 +4806,8 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    assert!(app.session.otio_awaiting_decision().is_some());
-    app.finish_otio_import(Some(false));
+    let (job, ..) = app.session.otio_awaiting_decision().unwrap();
+    app.finish_otio_import(job, Some(false));
     assert_eq!(app.session.project.media_pool.len(), pool_len + 3);
     assert_eq!(app.session.project.folders.len(), 2);
 }
@@ -4519,8 +4819,7 @@ fn unsaved_changes_follow_edits_and_saves() {
     make_timeline_with_clip(&mut app, 0, 0, 10);
     assert!(app.has_unsaved_changes());
 
-    let dir = std::env::temp_dir().join("vv-app-unsaved-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-unsaved-test");
     app.save_project_to(&dir.join("p.vvproj"));
     assert!(!app.has_unsaved_changes());
 
@@ -4577,8 +4876,7 @@ fn new_project_discards_after_confirmation() {
 /// opening the project regenerates it.
 #[test]
 fn opening_a_project_regenerates_missing_waveforms() {
-    let dir = std::env::temp_dir().join("vv-app-waveform-on-load-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-waveform-on-load-test");
     let media = dir.join("tone.mp4");
     vv_media::test_support::ffmpeg(
         &[
@@ -4631,9 +4929,8 @@ fn opening_a_project_regenerates_missing_waveforms() {
     let _ = std::fs::remove_file(vv_media::waveform::waveform_path_for(content_hash, 0));
 }
 
-fn make_wav(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("vv-app-audio-only-test");
-    std::fs::create_dir_all(&dir).unwrap();
+fn make_wav(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {
+    let dir = vv_media::test_support::TempDir::new("vv-app-audio-only-test");
     let path = dir.join(name);
     vv_media::test_support::ffmpeg(
         &[
@@ -4644,14 +4941,14 @@ fn make_wav(name: &str) -> PathBuf {
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 /// An audio-only media enters the pool without a proxy or thumbnail, and on the
 /// timeline it becomes only an audio clip (creating the track if missing).
 #[test]
 fn an_audio_only_file_imports_and_drops_as_an_audio_clip() {
-    let path = make_wav("tone.wav");
+    let (_dir_path, path) = make_wav("tone.wav");
     let mut app = VenturiApp::default();
     app.import_media_files(vec![path]);
     app.wait_for_import();
@@ -4704,9 +5001,8 @@ fn an_audio_only_file_imports_and_drops_as_an_audio_clip() {
     assert_eq!(clip.timeline_len, 50, "2 s a 25 fps");
 }
 
-fn make_png(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("vv-app-image-test");
-    std::fs::create_dir_all(&dir).unwrap();
+fn make_png(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {
+    let dir = vv_media::test_support::TempDir::new("vv-app-image-test");
     let path = dir.join(name);
     vv_media::test_support::ffmpeg(
         &[
@@ -4721,7 +5017,7 @@ fn make_png(name: &str) -> PathBuf {
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 /// An image enters the pool as a video media without audio, without
@@ -4732,7 +5028,7 @@ fn make_png(name: &str) -> PathBuf {
 /// sentinel.
 #[test]
 fn an_image_file_imports_and_drops_as_a_five_second_clip_without_audio() {
-    let path = make_png("still.png");
+    let (_dir_path, path) = make_png("still.png");
     let mut app = VenturiApp::default();
     app.import_media_files(vec![path.clone()]);
     app.wait_for_import();
@@ -4875,8 +5171,7 @@ fn closing_the_window_asks_to_save_unsaved_changes() {
 /// group — see the docs of `insert_media_clip`.
 #[test]
 fn add_media_to_timeline_creates_one_audio_clip_per_audio_stream() {
-    let dir = std::env::temp_dir().join("vv-app-multi-audio-import-test");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-multi-audio-import-test");
     let path = dir.join("two_audio_streams.mp4");
 
     vv_media::test_support::ffmpeg(
@@ -4956,7 +5251,9 @@ fn add_media_to_timeline_creates_one_audio_clip_per_audio_stream() {
 
 #[test]
 fn undoing_an_import_removes_its_media_and_the_timeline_it_created() {
-    let paths = vec![make_wav("undo-a.wav"), make_wav("undo-b.wav")];
+    let (_dir_a, a) = make_wav("undo-a.wav");
+    let (_dir_b, b) = make_wav("undo-b.wav");
+    let paths = vec![a, b];
     let mut app = VenturiApp::default();
     app.import_media_files(paths);
     app.wait_for_import();
@@ -4982,7 +5279,8 @@ fn undoing_an_import_removes_its_media_and_the_timeline_it_created() {
 #[test]
 fn a_single_file_import_and_its_timeline_are_one_undo_step() {
     let mut app = VenturiApp::default();
-    app.import_media(make_wav("undo-single.wav"));
+    let (_dir, wav) = make_wav("undo-single.wav");
+    app.import_media(wav);
     assert!(app.timeline_id.is_some());
 
     assert_eq!(
@@ -5283,7 +5581,8 @@ fn window_frame_bytes_counts_the_media_inside_a_compound_clip() {
 
     assert_eq!(
         app.window_frame_bytes(root, 0, 500),
-        vv_media::yuv420_frame_bytes(4516, 1080)
+        vv_media::yuv420_frame_bytes(2258, 540),
+        "fitted into the 1080p compound clip, not into the root timeline"
     );
 }
 
@@ -5314,7 +5613,7 @@ fn window_frame_bytes_maps_the_window_into_the_compound_clip() {
     );
     assert_eq!(
         app.window_frame_bytes(root, 1150, 1300),
-        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(3840, 2160)
+        vv_media::yuv420_frame_bytes(1920, 1080) + vv_media::yuv420_frame_bytes(1920, 1080)
     );
 }
 
@@ -5324,6 +5623,33 @@ fn window_frame_bytes_follows_the_preview_resolution() {
     let media = hd_media(&mut app, 1, (1920, 1080));
     let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
     app.settings.preview_resolution = crate::settings::PreviewResolution::Half;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(960, 540)
+    );
+}
+
+#[test]
+fn window_frame_bytes_never_counts_a_media_above_its_own_size() {
+    let mut app = VenturiApp::default();
+    let small = hd_media(&mut app, 1, (640, 360));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, small, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Full;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(640, 360)
+    );
+}
+
+#[test]
+fn auto_preview_resolution_follows_the_viewer_scale() {
+    let mut app = VenturiApp::default();
+    let media = hd_media(&mut app, 1, (1920, 1080));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Auto;
+    app.viewer_scale = 0.4;
 
     assert_eq!(
         app.window_frame_bytes(root, 0, 100),
@@ -5348,7 +5674,7 @@ fn a_text_edit_leaves_the_animated_text_of_other_titles_to_keyframes() {
 
 #[test]
 fn a_library_asset_previews_without_joining_the_project_until_dragged() {
-    let (source, media_id) = browse_fixture("library-asset.mp4");
+    let (_dir, source, media_id) = browse_fixture("library-asset.mp4");
     let path = source.session.project.media_pool[media_id].path.clone();
     let mut app = VenturiApp::default();
     let origin = app.clipboard_origin();
@@ -5388,9 +5714,8 @@ fn headless_startup_seeds_the_installed_list_from_the_cached_settings() {
         path: PathBuf::from("/p/cached.vst3"),
         ..vv_plugin::testing::fixture_info()
     };
-    let path = std::env::temp_dir()
-        .join(format!("vv-headless-seed-{}", std::process::id()))
-        .join("settings.json");
+    let dir = vv_media::test_support::TempDir::new("vv-headless-seed");
+    let path = dir.join("settings.json");
     let settings = settings::Settings {
         vst3_plugins: Some(vec![plugin.clone()]),
         ..Default::default()
@@ -5520,8 +5845,7 @@ fn a_finished_plugin_scan_is_published_by_logic_without_a_ui_pass() {
 
 #[test]
 fn a_crash_marker_survives_a_quit_when_no_scan_is_running() {
-    let dir = std::env::temp_dir().join(format!("vv-quit-marker-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-quit-marker");
     let mut app = VenturiApp::default();
     app.settings_path = Some(dir.join("settings.json"));
     let marker = app.plugin_scan_marker();
@@ -5533,7 +5857,84 @@ fn a_crash_marker_survives_a_quit_when_no_scan_is_running() {
     app.plugin_scan_rx = Some(rx);
     app.abandon_plugin_scan();
     let removed = !marker.exists();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(kept);
     assert!(removed);
+}
+
+fn app_with_av_media(
+    tracks: &[TrackKind],
+    has_video: bool,
+    audio_streams: u16,
+) -> (VenturiApp, MediaId, TimelineId) {
+    let (mut app, _) = app_with_media_at(
+        vv_core::Rational::new(25, 1),
+        vv_core::Rational::new(25, 1),
+        50,
+    );
+    let media_id = app.session.project.media_pool.insert(vv_core::MediaItem {
+        path: "/tmp/vv-av.mp4".into(),
+        meta: vv_core::MediaMeta {
+            duration_frames: 50,
+            fps: vv_core::Rational::new(25, 1),
+            width: 320,
+            height: 240,
+            has_video,
+            has_audio: true,
+            sample_rate: 48000,
+            channels: 2,
+            audio_streams,
+            file: Default::default(),
+        },
+        content_hash: 9,
+        compound: None,
+        folder: None,
+    });
+    let timeline_id = app.timeline_id.unwrap();
+    app.session.project.timelines[timeline_id].tracks =
+        tracks.iter().map(|&k| Track::new(k)).collect();
+    (app, media_id, timeline_id)
+}
+
+fn clip_counts(app: &VenturiApp, timeline_id: TimelineId) -> Vec<usize> {
+    app.session.project.timelines[timeline_id]
+        .tracks
+        .iter()
+        .map(|t| t.clips.len())
+        .collect()
+}
+
+#[test]
+fn an_audio_only_media_dropped_on_a2_lands_on_a2() {
+    let (mut app, media_id, timeline_id) = app_with_av_media(
+        &[TrackKind::Video, TrackKind::Audio, TrackKind::Audio],
+        false,
+        1,
+    );
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::Track(2),
+    );
+
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1]);
+}
+
+#[test]
+fn every_stream_dropped_on_the_new_audio_track_zone_gets_a_new_track() {
+    let (mut app, media_id, timeline_id) =
+        app_with_av_media(&[TrackKind::Video, TrackKind::Audio], true, 2);
+    let meta = app.session.project.media_pool[media_id].meta.clone();
+
+    app.add_media_to_timeline_at(
+        timeline_ui::MediaDrag::whole(media_id, &meta),
+        0,
+        timeline_ui::MediaDropTarget::NewAudioTrack,
+    );
+
+    // A2 new, V2 for the video, then A3.
+    assert_eq!(clip_counts(&app, timeline_id), vec![0, 0, 1, 1, 1]);
+    let tl = &app.session.project.timelines[timeline_id];
+    assert_eq!(tl.tracks[3].kind, TrackKind::Video);
 }

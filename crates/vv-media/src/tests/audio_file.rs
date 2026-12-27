@@ -1,13 +1,5 @@
 use super::*;
 
-struct Fixture(std::path::PathBuf);
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// One second of a 440 Hz tone, stereo, at `rate`.
 fn tone(rate: u32) -> Vec<f32> {
     (0..rate)
@@ -20,8 +12,7 @@ fn tone(rate: u32) -> Vec<f32> {
 
 #[test]
 fn every_available_format_writes_a_file_that_reads_back_at_its_length() {
-    let dir = std::env::temp_dir().join(format!("vv-audio-file-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_support::TempDir::new("vv-audio-file");
     let available = AudioFileFormat::available();
     assert!(available.contains(&AudioFileFormat::Wav));
     for format in available {
@@ -37,7 +28,6 @@ fn every_available_format_writes_a_file_that_reads_back_at_its_length() {
         let peak = decoded.samples.iter().fold(0f32, |p, s| p.max(s.abs()));
         assert!((0.4..0.6).contains(&peak), "{format:?}: peak {peak}");
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -59,9 +49,7 @@ fn an_unavailable_choice_falls_back_to_mp3_then_wav() {
 
 #[test]
 fn short_final_audio_frames_preserve_the_recorded_sample_count() {
-    let root = std::env::temp_dir().join(format!("vv-audio-tail-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let fixture = Fixture(root);
+    let fixture = crate::test_support::TempDir::new("vv-audio-tail");
     for format in [
         AudioFileFormat::Wav,
         AudioFileFormat::Flac,
@@ -75,7 +63,7 @@ fn short_final_audio_frames_preserve_the_recorded_sample_count() {
             let samples = &tone(48_000)[..frames.min(48_000) * 2];
             let mut samples = samples.to_vec();
             samples.resize(frames * 2, 0.25);
-            let path = fixture.0.join(format!("{frames}.{}", format.extension()));
+            let path = fixture.join(format!("{frames}.{}", format.extension()));
             write_audio_file(&path, format, &samples, 48_000, 2).unwrap();
             let decoded = crate::decode_audio_track(&path, 0).unwrap().unwrap();
             assert_eq!(decoded.sample_rate, 48_000);
@@ -90,9 +78,7 @@ fn short_final_audio_frames_preserve_the_recorded_sample_count() {
 
 #[test]
 fn recording_encoders_match_reference_decoded_lengths() {
-    let root = std::env::temp_dir().join(format!("vv-audio-reference-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let dir = Fixture(root);
+    let dir = crate::test_support::TempDir::new("vv-audio-tail");
     let cli = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
         .output()
@@ -119,25 +105,25 @@ fn recording_encoders_match_reference_decoded_lengths() {
     for frames in [1_337, 48_000, 48_001] {
         let mut samples = tone(48_000);
         samples.resize(frames * 2, 0.25);
-        let source = dir.0.join(format!("{frames}-source.wav"));
+        let source = dir.join(format!("{frames}-source.wav"));
         write_audio_file(&source, AudioFileFormat::Wav, &samples, 48_000, 2).unwrap();
         for &format in &formats {
-            let path = dir.0.join(format!("{frames}.{}", format.extension()));
-            let reference = dir
-                .0
-                .join(format!("{frames}-reference.{}", format.extension()));
+            let path = dir.join(format!("{frames}.{}", format.extension()));
+            let reference = dir.join(format!("{frames}-reference.{}", format.extension()));
             write_audio_file(&path, format, &samples, 48_000, 2).unwrap();
-            crate::test_support::ffmpeg(
-                &[
-                    "-i",
-                    source.to_str().unwrap(),
-                    "-c:a",
-                    format.encoder_name(),
-                    "-b:a",
-                    &format.bit_rate().to_string(),
-                ],
-                &reference,
-            );
+            let bit_rate = format.bit_rate().to_string();
+            let mut args = vec![
+                "-i",
+                source.to_str().unwrap(),
+                "-c:a",
+                format.encoder_name(),
+                "-b:a",
+                &bit_rate,
+            ];
+            if format == AudioFileFormat::Aac {
+                args.extend(["-movie_timescale", "48000"]);
+            }
+            crate::test_support::ffmpeg(&args, &reference);
             let decoded = crate::decode_audio_track(&path, 0).unwrap().unwrap();
             let expected = crate::decode_audio_track(&reference, 0).unwrap().unwrap();
             assert_eq!(decoded.sample_rate, expected.sample_rate, "{format:?}");

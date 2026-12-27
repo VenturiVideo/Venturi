@@ -2,9 +2,12 @@ use super::*;
 use vv_core::{Clip, ClipId, MediaItem, MediaMeta, Rational, Track, TrackKind};
 use vv_media::HwPriority;
 
-fn make_test_clip(dir_name: &str, file_name: &str, duration_secs: u32) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(dir_name);
-    std::fs::create_dir_all(&dir).unwrap();
+fn make_test_clip(
+    dir_name: &str,
+    file_name: &str,
+    duration_secs: u32,
+) -> (vv_media::test_support::TempDir, std::path::PathBuf) {
+    let dir = vv_media::test_support::TempDir::new(dir_name);
     let path = dir.join(file_name);
     vv_media::test_support::ffmpeg(
         &[
@@ -19,12 +22,14 @@ fn make_test_clip(dir_name: &str, file_name: &str, duration_secs: u32) -> std::p
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
-fn make_test_image(dir_name: &str, file_name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(dir_name);
-    std::fs::create_dir_all(&dir).unwrap();
+fn make_test_image(
+    dir_name: &str,
+    file_name: &str,
+) -> (vv_media::test_support::TempDir, std::path::PathBuf) {
+    let dir = vv_media::test_support::TempDir::new(dir_name);
     let path = dir.join(file_name);
     vv_media::test_support::ffmpeg(
         &[
@@ -39,7 +44,7 @@ fn make_test_image(dir_name: &str, file_name: &str) -> std::path::PathBuf {
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 /// End-to-end regression for image support
@@ -51,7 +56,7 @@ fn make_test_image(dir_name: &str, file_name: &str) -> std::path::PathBuf {
 /// for the rest of the clip.
 #[test]
 fn walk_and_fill_decodes_a_stretched_image_clip_past_its_only_real_frame() {
-    let path = make_test_image("vv-app-render-ahead-image-test", "still.png");
+    let (_dir_path, path) = make_test_image("vv-app-render-ahead-image-test", "still.png");
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -76,6 +81,7 @@ fn walk_and_fill_decodes_a_stretched_image_clip_past_its_only_real_frame() {
     // for a reason independent of this test (the lookahead, not the
     // image support).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 60)],
         muted: false,
@@ -130,9 +136,8 @@ fn make_test_clip_with_short_gop(
     file_name: &str,
     duration_secs: u32,
     gop: u32,
-) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(dir_name);
-    std::fs::create_dir_all(&dir).unwrap();
+) -> (vv_media::test_support::TempDir, std::path::PathBuf) {
+    let dir = vv_media::test_support::TempDir::new(dir_name);
     let path = dir.join(file_name);
     vv_media::test_support::ffmpeg(
         &[
@@ -151,7 +156,7 @@ fn make_test_clip_with_short_gop(
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 /// Enough for the pure tests of `collect_media_segments`, which do not
@@ -203,6 +208,12 @@ fn dummy_frame() -> FrameYuv420 {
         alpha: None,
     }
 }
+
+/// Every media at its own size.
+static NATIVE_SIZES: std::sync::LazyLock<DecodeSizes> = std::sync::LazyLock::new(|| DecodeSizes {
+    divisor: 1,
+    shown: HashMap::new(),
+});
 
 fn media_clip(id: u64, media_id: MediaId, start: FrameIdx, len: FrameIdx) -> Clip {
     Clip::from_source_range(
@@ -262,6 +273,7 @@ fn timeline_with(tracks: Vec<Track>) -> Timeline {
 fn collect_media_segments_walks_across_a_straight_cut_between_two_media() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),
@@ -287,6 +299,7 @@ fn collect_media_segments_walks_across_a_straight_cut_between_two_media() {
 fn collect_media_segments_skips_gaps_and_solid_color_without_decoding() {
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 10),
@@ -320,6 +333,7 @@ fn collect_media_segments_covers_every_video_track_topmost_first() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(1, media_a, 0, 50)],
             muted: false,
@@ -330,6 +344,7 @@ fn collect_media_segments_covers_every_video_track_topmost_first() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(2, media_b, 0, 50)],
             muted: false,
@@ -360,6 +375,7 @@ fn collect_media_segments_is_empty_for_a_timeline_with_no_clips() {
 fn collect_media_segments_behind_walks_across_a_straight_cut_between_two_media() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),
@@ -390,6 +406,7 @@ fn collect_media_segments_behind_walks_across_a_straight_cut_between_two_media()
 fn collect_media_segments_behind_skips_gaps_and_solid_color_without_decoding() {
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 10),
@@ -428,6 +445,7 @@ fn collect_media_segments_behind_stops_at_the_start_frame_bound() {
     // of the clip.
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 200)],
         muted: false,
@@ -458,6 +476,7 @@ fn project_with_compound_clip() -> (Project, Timeline, MediaId, MediaId) {
         fps: Rational::new(25, 1),
         resolution: (320, 240),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(100, real_media, 0, 40)],
             muted: false,
@@ -489,6 +508,7 @@ fn project_with_compound_clip() -> (Project, Timeline, MediaId, MediaId) {
         folder: None,
     });
     let root = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, compound_media, 0, 40)],
         muted: false,
@@ -567,6 +587,7 @@ fn collect_media_segments_stops_at_a_cyclic_compound_clip_instead_of_overflowing
     });
     // The timeline references itself through its own entry in the pool.
     project.timelines[timeline_id].tracks.push(Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_id, 0, 100)],
         muted: false,
@@ -736,8 +757,8 @@ fn without_already_cached_chunks_drops_only_fully_covered_chunks() {
 /// clip level").
 #[test]
 fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
-    let path_a = make_test_clip("vv-app-render-ahead-test", "a.mp4", 2);
-    let path_b = make_test_clip("vv-app-render-ahead-test", "b.mp4", 2);
+    let (_dir_path_a, path_a) = make_test_clip("vv-app-render-ahead-test", "a.mp4", 2);
+    let (_dir_path_b, path_b) = make_test_clip("vv-app-render-ahead-test", "b.mp4", 2);
 
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -777,6 +798,7 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),  // [0,50)
@@ -818,6 +840,39 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
     }
 }
 
+#[test]
+fn a_paused_render_ahead_decodes_nothing_until_resumed() {
+    let (_dir, path) = make_test_clip("vv-app-render-ahead-test", "paused.mp4", 2);
+    let (project, media, timeline_id) = single_media_project(path);
+    let render_ahead = RenderAhead::spawn(
+        project,
+        timeline_id,
+        100_000_000,
+        None,
+        DEFAULT_LOOKAHEAD_SECS,
+        DEFAULT_BEHIND_SECS,
+    );
+    render_ahead.set_paused(true);
+    // Whatever the worker decoded before it saw the pause goes with the
+    // caches the new size empties.
+    render_ahead.set_preview_divisor(2);
+    render_ahead.set_target(10);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(render_ahead.cached_ranges_for(media).is_empty());
+    assert!(!render_ahead.is_filling());
+    assert!(
+        !render_ahead.is_changing_divisor(),
+        "applied while paused too"
+    );
+
+    render_ahead.set_paused(false);
+    let start = std::time::Instant::now();
+    while render_ahead.cached_ranges_for(media).is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "never resumed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// End-to-end reproduction of the bug reported by the user: during a
 /// crossing transition, `held_timeline_frame` (`frame_provider.rs`)
 /// asks, for the "lent" side, for a stretch of source frames that
@@ -832,8 +887,8 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
 /// start of `clip_b`.
 #[test]
 fn render_ahead_keeps_both_sides_of_a_crossing_readable_through_the_whole_window() {
-    let path_a = make_test_clip("vv-app-render-ahead-test", "crossing_a.mp4", 2);
-    let path_b = make_test_clip("vv-app-render-ahead-test", "crossing_b.mp4", 2);
+    let (_dir_path_a, path_a) = make_test_clip("vv-app-render-ahead-test", "crossing_a.mp4", 2);
+    let (_dir_path_b, path_b) = make_test_clip("vv-app-render-ahead-test", "crossing_b.mp4", 2);
 
     let mut project = Project::default();
     let item = |path: std::path::PathBuf| MediaItem {
@@ -861,6 +916,7 @@ fn render_ahead_keeps_both_sides_of_a_crossing_readable_through_the_whole_window
     let clip_b = media_clip_trimmed(2, media_b, 30, 5, 30); // timeline [30,60), source_in=5
 
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip_a, clip_b],
         muted: false,
@@ -946,7 +1002,7 @@ fn render_ahead_keeps_both_sides_of_a_crossing_readable_through_the_whole_window
 /// shrink repeatedly.
 #[test]
 fn render_ahead_does_not_loop_when_the_playhead_sits_still_just_before_a_cut() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "stationary_before_cut.mp4",
         20,
@@ -975,6 +1031,7 @@ fn render_ahead_does_not_loop_when_the_playhead_sits_still_just_before_a_cut() {
     // same file (a plain split, not a trim with a hole in between):
     // source [0,50) and then [50,150).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 50),
@@ -1034,7 +1091,7 @@ fn render_ahead_does_not_loop_when_the_playhead_sits_still_just_before_a_cut() {
 /// observations yet, so it uses the default fallback.
 #[test]
 fn open_decoder_seek_threshold_uses_the_default_fallback_before_any_observation() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_fresh.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_fresh.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let od = OpenDecoder::fresh(decoder, path.clone(), false);
     assert_eq!(od.seek_threshold_frames(), DEFAULT_SEEK_THRESHOLD_FRAMES);
@@ -1044,7 +1101,7 @@ fn open_decoder_seek_threshold_uses_the_default_fallback_before_any_observation(
 /// to the distance observed between them.
 #[test]
 fn open_decoder_records_the_observed_gap_between_two_consecutive_landings() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_observed.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_observed.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let mut od = OpenDecoder::fresh(decoder, path.clone(), false);
 
@@ -1060,7 +1117,7 @@ fn open_decoder_records_the_observed_gap_between_two_consecutive_landings() {
 /// narrows it further, never the opposite.
 #[test]
 fn open_decoder_gop_estimate_never_grows_from_a_wider_observation() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_min.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_min.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let mut od = OpenDecoder::fresh(decoder, path.clone(), false);
 
@@ -1084,7 +1141,7 @@ fn open_decoder_gop_estimate_never_grows_from_a_wider_observation() {
 /// the same keyframe and start over, as at 2x on a 250-frame GOP.
 #[test]
 fn open_decoder_threshold_covers_the_stretch_a_seek_had_to_cross() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_crossed.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_crossed.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let mut od = OpenDecoder::fresh(decoder, path.clone(), false);
 
@@ -1106,7 +1163,7 @@ fn open_decoder_threshold_covers_the_stretch_a_seek_had_to_cross() {
 /// one arrives.
 #[test]
 fn open_decoder_gop_estimate_is_capped_even_on_the_first_observation() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_cap.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_cap.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let mut od = OpenDecoder::fresh(decoder, path.clone(), false);
 
@@ -1127,7 +1184,7 @@ fn open_decoder_gop_estimate_is_capped_even_on_the_first_observation() {
 /// more than the time between two ticks of a fast scrub.
 #[test]
 fn open_decoder_ignores_the_learned_gop_estimate_for_an_all_intra_proxy() {
-    let path = make_test_clip("vv-app-render-ahead-test", "gop_proxy_bypass.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "gop_proxy_bypass.mp4", 2);
     let decoder = Decoder::open(&path).unwrap();
     let mut od = OpenDecoder::fresh(decoder, path.clone(), true);
     assert_eq!(od.seek_threshold_frames(), PROXY_SEEK_THRESHOLD_FRAMES);
@@ -1166,7 +1223,7 @@ fn open_decoder_ignores_the_learned_gop_estimate_for_an_all_intra_proxy() {
 /// exactly this).
 #[test]
 fn position_decoder_reuses_the_open_decoder_for_a_real_seek_instead_of_reopening_the_file() {
-    let path = make_test_clip("vv-app-render-ahead-test", "reuse.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "reuse.mp4", 3);
     let (media_a, _) = two_media_ids();
 
     let caches = SharedFrameCache::new();
@@ -1214,8 +1271,8 @@ fn position_decoder_reuses_the_open_decoder_for_a_real_seek_instead_of_reopening
 /// seek.
 #[test]
 fn position_decoder_reopens_when_the_resolved_path_changes_even_without_a_seek() {
-    let path_a = make_test_clip("vv-app-render-ahead-test", "swap_a.mp4", 2);
-    let path_b = make_test_clip("vv-app-render-ahead-test", "swap_b.mp4", 2);
+    let (_dir_path_a, path_a) = make_test_clip("vv-app-render-ahead-test", "swap_a.mp4", 2);
+    let (_dir_path_b, path_b) = make_test_clip("vv-app-render-ahead-test", "swap_b.mp4", 2);
     let (media_a, _) = two_media_ids();
 
     let caches = SharedFrameCache::new();
@@ -1272,7 +1329,7 @@ fn position_decoder_reopens_when_the_resolved_path_changes_even_without_a_seek()
 /// `next_frame` and return `Reused` over a hole.
 #[test]
 fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_has() {
-    let path = make_test_clip("vv-app-render-ahead-test", "stale_next_frame.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "stale_next_frame.mp4", 3);
     let (media_a, _) = two_media_ids();
 
     let caches = SharedFrameCache::new();
@@ -1363,7 +1420,7 @@ fn position_decoder_reseeks_when_next_frame_claims_coverage_the_cache_no_longer_
 /// "going in circles" without ever advancing steadily.
 #[test]
 fn position_decoder_does_not_reseek_when_already_usefully_ahead_of_the_segment_start() {
-    let path = make_test_clip("vv-app-render-ahead-test", "steady.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "steady.mp4", 3);
     let (media_a, _) = two_media_ids();
 
     let caches = SharedFrameCache::new();
@@ -1435,7 +1492,7 @@ fn position_decoder_does_not_reseek_when_already_usefully_ahead_of_the_segment_s
 /// all and signal so.
 #[test]
 fn walk_and_fill_reports_caught_up_when_the_whole_window_fits_the_budget() {
-    let path = make_test_clip("vv-app-render-ahead-test", "caught_up.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "caught_up.mp4", 3);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -1456,6 +1513,7 @@ fn walk_and_fill_reports_caught_up_when_the_whole_window_fits_the_budget() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 75)],
         muted: false,
@@ -1500,7 +1558,7 @@ fn walk_and_fill_reports_caught_up_when_the_whole_window_fits_the_budget() {
 /// the start of the clip would have nothing to retain behind it.
 #[test]
 fn walk_and_fill_decodes_the_behind_window_on_a_fresh_area() {
-    let path = make_test_clip("vv-app-render-ahead-test", "fresh_behind.mp4", 4);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "fresh_behind.mp4", 4);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -1521,6 +1579,7 @@ fn walk_and_fill_decodes_the_behind_window_on_a_fresh_area() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1590,7 +1649,7 @@ fn walk_and_fill_decodes_the_behind_window_nearest_frames_first_under_a_tight_bu
     // *before* the target, making the computation below fragile
     // without adding anything to what is under test (the priority
     // order of the chunks, not how much it costs to get there).
-    let path =
+    let (_dir_path, path) =
         make_test_clip_with_short_gop("vv-app-render-ahead-test", "behind_priority.mp4", 4, 1);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -1612,6 +1671,7 @@ fn walk_and_fill_decodes_the_behind_window_nearest_frames_first_under_a_tight_bu
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1677,7 +1737,7 @@ fn walk_and_fill_decodes_the_behind_window_nearest_frames_first_under_a_tight_bu
 /// "it did not touch the decoder" from "it redid work".
 #[test]
 fn walk_and_fill_does_not_reseek_an_already_complete_behind_window_when_idle() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "behind_idle_stability.mp4",
         4,
@@ -1703,6 +1763,7 @@ fn walk_and_fill_does_not_reseek_an_already_complete_behind_window_when_idle() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1785,7 +1846,7 @@ fn walk_and_fill_does_not_reseek_an_already_complete_behind_window_when_idle() {
 /// the retention one, see the test above).
 #[test]
 fn walk_and_fill_buffers_only_a_minimal_margin_when_configured_to_zero_seconds() {
-    let path = make_test_clip("vv-app-render-ahead-test", "no_read_ahead.mp4", 4);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "no_read_ahead.mp4", 4);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -1806,6 +1867,7 @@ fn walk_and_fill_buffers_only_a_minimal_margin_when_configured_to_zero_seconds()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1873,7 +1935,7 @@ fn walk_and_fill_buffers_only_a_minimal_margin_when_configured_to_zero_seconds()
 #[test]
 fn walk_and_fill_prioritizes_frames_near_the_playhead_when_the_budget_is_too_small_for_the_full_window()
  {
-    let path = make_test_clip("vv-app-render-ahead-test", "small_budget.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "small_budget.mp4", 3);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -1894,6 +1956,7 @@ fn walk_and_fill_prioritizes_frames_near_the_playhead_when_the_budget_is_too_sma
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 75)],
         muted: false,
@@ -1947,7 +2010,7 @@ fn walk_and_fill_prioritizes_frames_near_the_playhead_when_the_budget_is_too_sma
 /// window a prefetch that is by now obsolete.
 #[test]
 fn walk_and_fill_stops_early_and_reports_true_when_the_live_target_has_already_drifted() {
-    let path =
+    let (_dir_path, path) =
         make_test_clip_with_short_gop("vv-app-render-ahead-test", "reactivity_drift.mp4", 20, 25);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -1969,6 +2032,7 @@ fn walk_and_fill_stops_early_and_reports_true_when_the_live_target_has_already_d
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -2032,7 +2096,7 @@ fn walk_and_fill_stops_early_and_reports_true_when_the_live_target_has_already_d
 #[test]
 fn walk_and_fill_does_not_invalidate_one_segment_while_processing_another_segment_of_the_same_media()
  {
-    let path =
+    let (_dir_path, path) =
         make_test_clip_with_short_gop("vv-app-render-ahead-test", "same_media_cut.mp4", 20, 25);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -2058,6 +2122,7 @@ fn walk_and_fill_does_not_invalidate_one_segment_while_processing_another_segmen
     // point much further into the source [200,300) — exactly
     // like cutting away a middle part of the same file.
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 60),
@@ -2123,7 +2188,7 @@ fn walk_and_fill_does_not_invalidate_one_segment_while_processing_another_segmen
 #[test]
 fn walk_and_fill_does_not_let_one_segment_of_a_media_evict_another_via_capacity_when_the_budget_is_tight()
  {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "same_media_cut_tight_budget.mp4",
         20,
@@ -2150,6 +2215,7 @@ fn walk_and_fill_does_not_let_one_segment_of_a_media_evict_another_via_capacity_
     });
     // Same cut as the previous test: [0,60) then [200,300).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 60),
@@ -2224,7 +2290,8 @@ fn walk_and_fill_does_not_let_one_segment_of_a_media_evict_another_via_capacity_
 /// same media, not that threshold).
 #[test]
 fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in_two_segments() {
-    let path = make_test_clip("vv-app-render-ahead-test", "same_media_two_segments.mp4", 3);
+    let (_dir_path, path) =
+        make_test_clip("vv-app-render-ahead-test", "same_media_two_segments.mp4", 3);
     let (media_a, _) = two_media_ids();
     let caches = SharedFrameCache::new();
     let mut open: HashMap<MediaId, OpenDecoder> = HashMap::new();
@@ -2312,8 +2379,8 @@ fn position_decoder_does_not_reseek_across_cycles_when_the_same_media_appears_in
 /// buffer *more* frames (no longer capacity, but real coverage).
 #[test]
 fn walk_and_fill_buffers_more_of_a_media_once_fewer_distinct_media_share_the_budget() {
-    let path_a = make_test_clip("vv-app-render-ahead-test", "resize_a.mp4", 2);
-    let path_b = make_test_clip("vv-app-render-ahead-test", "resize_b.mp4", 15);
+    let (_dir_path_a, path_a) = make_test_clip("vv-app-render-ahead-test", "resize_a.mp4", 2);
+    let (_dir_path_b, path_b) = make_test_clip("vv-app-render-ahead-test", "resize_b.mp4", 15);
 
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -2353,6 +2420,7 @@ fn walk_and_fill_buffers_more_of_a_media_once_fewer_distinct_media_share_the_bud
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 40),   // [0,40)
@@ -2439,7 +2507,7 @@ fn walk_and_fill_buffers_more_of_a_media_once_fewer_distinct_media_share_the_bud
 /// it would stay stuck past the new target forever.
 #[test]
 fn render_ahead_catches_up_after_a_large_backward_seek() {
-    let path = make_test_clip("vv-app-render-ahead-test", "backward_seek.mp4", 4);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "backward_seek.mp4", 4);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -2460,6 +2528,7 @@ fn render_ahead_catches_up_after_a_large_backward_seek() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -2530,7 +2599,8 @@ fn render_ahead_catches_up_after_a_large_backward_seek() {
 /// is unreachable by decoding only forwards.
 #[test]
 fn render_ahead_catches_up_after_a_backward_seek_beyond_the_retention_window() {
-    let path = make_test_clip("vv-app-render-ahead-test", "small_backward_seek.mp4", 6);
+    let (_dir_path, path) =
+        make_test_clip("vv-app-render-ahead-test", "small_backward_seek.mp4", 6);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -2551,6 +2621,7 @@ fn render_ahead_catches_up_after_a_backward_seek_beyond_the_retention_window() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 150)],
         muted: false,
@@ -2633,7 +2704,7 @@ fn render_ahead_catches_up_after_a_backward_seek_beyond_the_retention_window() {
 /// decoding the frame can overrun.
 #[test]
 fn render_ahead_reacts_to_each_target_change_faster_than_the_old_poll_interval() {
-    let path = make_test_clip("vv-app-render-ahead-test", "wake_on_change.mp4", 2);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "wake_on_change.mp4", 2);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -2654,6 +2725,7 @@ fn render_ahead_reacts_to_each_target_change_faster_than_the_old_poll_interval()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 50)],
         muted: false,
@@ -2706,7 +2778,7 @@ fn render_ahead_reacts_to_each_target_change_faster_than_the_old_poll_interval()
 /// single isolated backwards jump.
 #[test]
 fn walk_and_fill_catches_up_after_a_backward_seek_above_the_historical_minimum() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "backward_above_historical_min.mp4",
         20,
@@ -2732,6 +2804,7 @@ fn walk_and_fill_catches_up_after_a_backward_seek_above_the_historical_minimum()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -2839,7 +2912,7 @@ fn walk_and_fill_catches_up_after_a_backward_seek_above_the_historical_minimum()
 /// survives.
 #[test]
 fn walk_and_fill_does_not_redecode_the_already_buffered_tail_after_a_small_backward_seek() {
-    let path = make_test_clip("vv-app-render-ahead-test", "reconnect.mp4", 20);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "reconnect.mp4", 20);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -2860,6 +2933,7 @@ fn walk_and_fill_does_not_redecode_the_already_buffered_tail_after_a_small_backw
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -2957,7 +3031,7 @@ fn walk_and_fill_does_not_redecode_the_already_buffered_tail_after_a_small_backw
 /// (presumed) position of the decoder.
 #[test]
 fn walk_and_fill_does_not_loop_forever_after_reconnecting_early_from_a_backward_seek() {
-    let path = make_test_clip("vv-app-render-ahead-test", "reconnect_loop.mp4", 20);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "reconnect_loop.mp4", 20);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -2978,6 +3052,7 @@ fn walk_and_fill_does_not_loop_forever_after_reconnecting_early_from_a_backward_
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -3073,7 +3148,8 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
     // Explicit GOP=10: keyframes at 0,10,20,... — it only needs to make
     // one predictable near the start of the requested segment, no
     // other requirement on the distance between the two islands below.
-    let path = make_test_clip_with_short_gop("vv-app-render-ahead-test", "bridge_gap.mp4", 4, 10);
+    let (_dir_path, path) =
+        make_test_clip_with_short_gop("vv-app-render-ahead-test", "bridge_gap.mp4", 4, 10);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
         path,
@@ -3123,11 +3199,12 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
         cache_budget_bytes: usize::MAX,
         from_frame: 5,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target: &LiveTarget::still(5),
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3154,7 +3231,7 @@ fn fill_segments_bridges_the_gap_between_two_disconnected_cached_islands() {
 /// the transit preceding it too must still manage to fill it.
 #[test]
 fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wanted_range() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "transit_budget.mp4",
         4,
@@ -3202,11 +3279,12 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
         cache_budget_bytes: tight_budget,
         from_frame: 80,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target: &LiveTarget::still(80),
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3241,7 +3319,7 @@ fn fill_segments_does_not_let_transit_frames_exhaust_the_budget_before_the_wante
 /// estimate of how much transit it takes to get there.
 #[test]
 fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_would_be_large() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "transit_estimate_does_not_block.mp4",
         4,
@@ -3304,11 +3382,12 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
         cache_budget_bytes: budget_enough_for_the_wanted_range_but_not_the_full_transit,
         from_frame: 24,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target: &LiveTarget::still(24),
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3349,7 +3428,8 @@ fn fill_segments_does_not_block_a_reachable_segment_just_because_its_transit_wou
 /// exactly there.
 #[test]
 fn walk_and_fill_keeps_the_buffer_front_at_the_playhead_even_without_a_real_reseek() {
-    let path = make_test_clip("vv-app-render-ahead-test", "front_tracks_target.mp4", 20);
+    let (_dir_path, path) =
+        make_test_clip("vv-app-render-ahead-test", "front_tracks_target.mp4", 20);
 
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -3371,6 +3451,7 @@ fn walk_and_fill_keeps_the_buffer_front_at_the_playhead_even_without_a_real_rese
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -3450,7 +3531,7 @@ fn walk_and_fill_keeps_the_buffer_front_at_the_playhead_even_without_a_real_rese
 /// unless another wanted range (here the window behind) covers it.
 #[test]
 fn fill_segments_caches_only_the_transit_some_window_wants() {
-    let path = make_test_clip_with_short_gop(
+    let (_dir_path, path) = make_test_clip_with_short_gop(
         "vv-app-render-ahead-test",
         "transit_outside_window.mp4",
         4,
@@ -3494,11 +3575,12 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
         cache_budget_bytes: usize::MAX,
         from_frame: 80,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target: &LiveTarget::still(80),
         jumps: 0,
         window: &window,
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3513,7 +3595,7 @@ fn fill_segments_caches_only_the_transit_some_window_wants() {
 /// it was heading to belong to a position no longer wanted.
 #[test]
 fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
-    let path =
+    let (_dir_path, path) =
         make_test_clip_with_short_gop("vv-app-render-ahead-test", "jump_interrupts.mp4", 4, 25);
     let mut project = Project::default();
     let media_a = project.media_pool.insert(MediaItem {
@@ -3553,11 +3635,12 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
         cache_budget_bytes: usize::MAX,
         from_frame: 10,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target: &target,
         jumps: 0,
         window: std::slice::from_ref(&segment),
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: false,
         pacing: &pacing,
         decide_by: None,
@@ -3568,9 +3651,12 @@ fn fill_segments_is_interrupted_by_a_jump_below_the_seek_threshold() {
     assert!(!caches.covers(media_a, 10, 60));
 }
 
-fn make_color_clip(dir_name: &str, file_name: &str, color: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(dir_name);
-    std::fs::create_dir_all(&dir).unwrap();
+fn make_color_clip(
+    dir_name: &str,
+    file_name: &str,
+    color: &str,
+) -> (vv_media::test_support::TempDir, std::path::PathBuf) {
+    let dir = vv_media::test_support::TempDir::new(dir_name);
     let path = dir.join(file_name);
     vv_media::test_support::ffmpeg(
         &[
@@ -3585,7 +3671,7 @@ fn make_color_clip(dir_name: &str, file_name: &str, color: &str) -> std::path::P
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 fn single_media_project(path: std::path::PathBuf) -> (Project, MediaId, TimelineId) {
@@ -3609,6 +3695,7 @@ fn single_media_project(path: std::path::PathBuf) -> (Project, MediaId, Timeline
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, 50)],
         muted: false,
@@ -3635,8 +3722,8 @@ fn wait_caught_up(render_ahead: &RenderAhead) {
 #[test]
 fn a_replaced_project_never_shows_the_previous_projects_frames() {
     let dir = "vv-app-render-ahead-replace-test";
-    let path_a = make_test_clip(dir, "a.mp4", 2);
-    let path_b = make_color_clip(dir, "b.mp4", "red");
+    let (_dir_path_a, path_a) = make_test_clip(dir, "a.mp4", 2);
+    let (_dir_path_b, path_b) = make_color_clip(dir, "b.mp4", "red");
     let (project_a, media_a, timeline_a) = single_media_project(path_a);
     let (project_b, media_b, timeline_b) = single_media_project(path_b.clone());
     assert_eq!(
@@ -3667,7 +3754,7 @@ fn a_replaced_project_never_shows_the_previous_projects_frames() {
 
 #[test]
 fn a_preview_divisor_caches_smaller_frames_and_a_change_drops_the_old_ones() {
-    let path = make_test_clip("vv-app-render-ahead-divisor-test", "divisor.mp4", 1);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-divisor-test", "divisor.mp4", 1);
     let (project, media, timeline_id) = single_media_project(path);
     let render_ahead = RenderAhead::spawn(project, timeline_id, 100_000_000, None, 1.0, 0.0);
     render_ahead.set_preview_divisor(2);
@@ -3686,7 +3773,7 @@ fn a_preview_divisor_caches_smaller_frames_and_a_change_drops_the_old_ones() {
 /// unchanged window must not undo it, or an idle editor redraws forever.
 #[test]
 fn an_unchanged_window_keeps_render_ahead_caught_up() {
-    let path = make_test_clip("vv-app-render-ahead-idle-test", "idle.mp4", 1);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-idle-test", "idle.mp4", 1);
     let (project, _, timeline_id) = single_media_project(path);
     let render_ahead = RenderAhead::spawn(project, timeline_id, 100_000_000, None, 1.0, 0.5);
     render_ahead.set_target(0);
@@ -3726,7 +3813,7 @@ fn opened_media(
 
 #[test]
 fn an_edit_that_keeps_the_media_keeps_its_decoder_and_frames() {
-    let path = make_test_clip("vv-app-render-ahead-forget-test", "keep.mp4", 1);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-forget-test", "keep.mp4", 1);
     let (old, media, timeline_id) = single_media_project(path.clone());
     let mut new = old.clone();
     new.timelines[timeline_id].tracks[0].clips[0]
@@ -3738,14 +3825,14 @@ fn an_edit_that_keeps_the_media_keeps_its_decoder_and_frames() {
     let (caches, mut open) = opened_media(media, &path);
     let mut open_behind = HashMap::new();
 
-    forget_changed_media(&old, &new, &caches, &mut open, &mut open_behind);
+    forget_changed_media(&old, &new, &caches, &mut [&mut open, &mut open_behind]);
     assert!(open.contains_key(&media));
     assert!(caches.contains(media, 0));
 }
 
 #[test]
 fn a_media_naming_another_file_loses_its_decoder_and_frames() {
-    let path = make_test_clip("vv-app-render-ahead-forget-test", "before.mp4", 1);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-forget-test", "before.mp4", 1);
     let (old, media, _) = single_media_project(path.clone());
     let mut relinked = old.clone();
     relinked.media_pool[media].path = "elsewhere.mp4".into();
@@ -3755,7 +3842,7 @@ fn a_media_naming_another_file_loses_its_decoder_and_frames() {
     for new in [relinked, removed] {
         let (caches, mut open) = opened_media(media, &path);
         let mut open_behind = HashMap::new();
-        forget_changed_media(&old, &new, &caches, &mut open, &mut open_behind);
+        forget_changed_media(&old, &new, &caches, &mut [&mut open, &mut open_behind]);
         assert!(!open.contains_key(&media));
         assert!(!caches.contains(media, 0));
         assert_eq!(caches.bytes_used(), 0);
@@ -3787,6 +3874,7 @@ fn bench_black_frames_after_repositioning_during_playback() {
         folder: None,
     });
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
         muted: false,
@@ -3883,6 +3971,7 @@ fn bench_backward_scrub_with_proxy() {
         folder: None,
     });
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
         muted: false,
@@ -3960,8 +4049,13 @@ fn source_stride_follows_the_clip_rate_and_is_one_without_a_stride() {
 fn project_with_one_clip(
     file_name: &str,
     clip: impl FnOnce(MediaId) -> Clip,
-) -> (Project, TimelineId, MediaId) {
-    let path = make_test_clip("vv-app-render-ahead-test", file_name, 3);
+) -> (
+    Project,
+    TimelineId,
+    MediaId,
+    vv_media::test_support::TempDir,
+) {
+    let (dir, path) = make_test_clip("vv-app-render-ahead-test", file_name, 3);
     let mut project = Project::default();
     let media = project.media_pool.insert(MediaItem {
         path,
@@ -3987,7 +4081,7 @@ fn project_with_one_clip(
         clips: vec![clip],
         ..Track::new(TrackKind::Video)
     }]));
-    (project, timeline_id, media)
+    (project, timeline_id, media, dir)
 }
 
 fn fill_once(
@@ -4024,7 +4118,7 @@ fn strided_target(frame: FrameIdx, stride: FrameIdx) -> LiveTarget {
 
 #[test]
 fn walk_and_fill_with_a_stride_caches_only_its_multiples() {
-    let (project, timeline_id, media) =
+    let (project, timeline_id, media, _dir) =
         project_with_one_clip("stride_multiples.mp4", |m| media_clip(1, m, 0, 60));
     let caches = SharedFrameCache::new();
 
@@ -4047,7 +4141,7 @@ fn walk_and_fill_with_a_stride_caches_only_its_multiples() {
 /// filled and no neighbour stands in for the exact frame any more.
 #[test]
 fn walk_and_fill_fills_the_gaps_when_the_stride_goes_back_to_one() {
-    let (project, timeline_id, media) =
+    let (project, timeline_id, media, _dir) =
         project_with_one_clip("stride_back.mp4", |m| media_clip(1, m, 0, 60));
     let caches = SharedFrameCache::new();
     fill_once(&project, timeline_id, &caches, 0, &strided_target(0, 2));
@@ -4067,7 +4161,7 @@ fn walk_and_fill_fills_the_gaps_when_the_stride_goes_back_to_one() {
 /// decoded, or the layer would vanish during fast playback.
 #[test]
 fn walk_and_fill_with_a_stride_still_decodes_a_freeze_frame() {
-    let (project, timeline_id, media) = project_with_one_clip("stride_freeze.mp4", |m| {
+    let (project, timeline_id, media, _dir) = project_with_one_clip("stride_freeze.mp4", |m| {
         let mut clip = media_clip(1, m, 0, 40);
         clip.freeze = Some(13);
         clip
@@ -4084,16 +4178,17 @@ fn walk_and_fill_with_a_stride_still_decodes_a_freeze_frame() {
 /// 2x every source frame is still shown, none may be skipped.
 #[test]
 fn walk_and_fill_keeps_every_frame_of_a_conformed_clip_at_2x() {
-    let (mut project, timeline_id, media) = project_with_one_clip("stride_conformed.mp4", |m| {
-        Clip::from_source_range(
-            ClipId(1),
-            ClipSource::Media(m),
-            0,
-            40,
-            0,
-            Rational::new(2, 1),
-        )
-    });
+    let (mut project, timeline_id, media, _dir) =
+        project_with_one_clip("stride_conformed.mp4", |m| {
+            Clip::from_source_range(
+                ClipId(1),
+                ClipSource::Media(m),
+                0,
+                40,
+                0,
+                Rational::new(2, 1),
+            )
+        });
     project.timelines[timeline_id].fps = Rational::new(50, 1);
     let caches = SharedFrameCache::new();
 
@@ -4107,9 +4202,10 @@ fn walk_and_fill_keeps_every_frame_of_a_conformed_clip_at_2x() {
 /// or the other clip would miss frames it shows.
 #[test]
 fn walk_and_fill_gives_a_media_the_smallest_stride_of_its_clips() {
-    let (mut project, timeline_id, media) = project_with_one_clip("stride_two_rates.mp4", |m| {
-        media_clip_trimmed(1, m, 0, 0, 20)
-    });
+    let (mut project, timeline_id, media, _dir) =
+        project_with_one_clip("stride_two_rates.mp4", |m| {
+            media_clip_trimmed(1, m, 0, 0, 20)
+        });
     let fast = Clip::from_source_range(
         ClipId(2),
         ClipSource::Media(media),
@@ -4127,8 +4223,15 @@ fn walk_and_fill_gives_a_media_the_smallest_stride_of_its_clips() {
 }
 
 /// 8 s at 25 fps with a keyframe every 25 frames, one clip over all of it.
-fn project_with_gop_25(file_name: &str) -> (Project, TimelineId, MediaId) {
-    let path = make_test_clip_with_short_gop("vv-app-render-ahead-test", file_name, 8, 25);
+fn project_with_gop_25(
+    file_name: &str,
+) -> (
+    Project,
+    TimelineId,
+    MediaId,
+    vv_media::test_support::TempDir,
+) {
+    let (dir, path) = make_test_clip_with_short_gop("vv-app-render-ahead-test", file_name, 8, 25);
     let mut project = Project::default();
     let media = project.media_pool.insert(MediaItem {
         path,
@@ -4153,7 +4256,7 @@ fn project_with_gop_25(file_name: &str) -> (Project, TimelineId, MediaId) {
         clips: vec![media_clip(1, media, 0, 200)],
         ..Track::new(TrackKind::Video)
     }]));
-    (project, timeline_id, media)
+    (project, timeline_id, media, dir)
 }
 
 fn playing_target(frame: FrameIdx, speed: f64) -> LiveTarget {
@@ -4183,11 +4286,12 @@ fn fill_paced(
         320 * 240 * 4 * 400,
         false,
         None,
-        1,
+        &NATIVE_SIZES,
         DEFAULT_LOOKAHEAD_SECS,
         0.0,
         target,
         pacing,
+        None,
     )
 }
 
@@ -4209,7 +4313,7 @@ fn decide(
 
 #[test]
 fn keyframes_only_follows_the_measured_throughput_above_1x() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_throughput.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_throughput.mp4");
     let caches = SharedFrameCache::new();
     caches.insert(media, 0, Arc::new(dummy_frame()));
     let mut pacing = Pacing::default();
@@ -4266,7 +4370,7 @@ fn missing_all_along(pacing: &mut Pacing, media: MediaId, secs: u64) {
 /// the media to keyframes, and the next playback at that speed starts there.
 #[test]
 fn keyframes_only_starts_when_the_frame_at_the_playhead_stays_missing() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_stall.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_stall.mp4");
     let caches = SharedFrameCache::new();
     let mut pacing = Pacing::default();
 
@@ -4300,7 +4404,7 @@ fn keyframes_only_starts_when_the_frame_at_the_playhead_stays_missing() {
 /// cut, the disk): keyframes for the rest of it would be worse.
 #[test]
 fn keyframes_only_ignores_a_one_off_freeze() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_one_off.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_one_off.mp4");
     let caches = SharedFrameCache::new();
     let mut pacing = Pacing::default();
     let now = Instant::now();
@@ -4332,7 +4436,7 @@ fn keyframes_only_ignores_a_one_off_freeze() {
 /// decoder keeping up: 2 s of the media's playback are watched first.
 #[test]
 fn keyframes_only_ignores_a_freeze_at_the_start_of_a_clip() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_clip_start.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_clip_start.mp4");
     let caches = SharedFrameCache::new();
     let mut pacing = Pacing::default();
     let now = Instant::now();
@@ -4362,7 +4466,7 @@ fn presence_counts_the_time_the_frame_was_missing() {
 /// 2.5 s, so a shorter freeze in normal playback is still the lesser evil.
 #[test]
 fn keyframes_only_waits_for_a_freeze_longer_than_the_gap_between_keyframes() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_long_gop.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_long_gop.mp4");
     let caches = SharedFrameCache::new();
     let mut pacing = Pacing::default();
     let timeline = &project.timelines[timeline_id];
@@ -4394,7 +4498,7 @@ fn keyframes_only_waits_for_a_freeze_longer_than_the_gap_between_keyframes() {
 
 #[test]
 fn keyframes_only_is_off_when_disabled_and_for_images() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_disabled.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_disabled.mp4");
     let caches = SharedFrameCache::new();
     let mut pacing = Pacing::default();
     pacing.fell_behind.insert((media, 4.0f64.to_bits()));
@@ -4416,7 +4520,7 @@ fn keyframes_only_is_off_when_disabled_and_for_images() {
         .is_empty()
     );
 
-    let path = make_test_image("vv-app-render-ahead-test", "kf_still.png");
+    let (_dir_path, path) = make_test_image("vv-app-render-ahead-test", "kf_still.png");
     let mut project = Project::default();
     let image = project.media_pool.insert(MediaItem {
         path,
@@ -4449,7 +4553,7 @@ fn keyframes_only_is_off_when_disabled_and_for_images() {
 /// no frame in between; the one before survives the next cycle's eviction.
 #[test]
 fn walk_and_fill_in_keyframe_mode_caches_only_keyframes() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_fill.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_fill.mp4");
     let caches = SharedFrameCache::new();
     let mut open = HashMap::new();
     let pacing = RefCell::new(Pacing::default());
@@ -4492,12 +4596,24 @@ fn walk_and_fill_in_keyframe_mode_caches_only_keyframes() {
     );
 }
 
-fn landed_at_50(file_name: &str) -> (Project, MediaId, OpenDecoder) {
-    let (project, _, media) = project_with_gop_25(file_name);
+fn landed_at_50(
+    file_name: &str,
+) -> (
+    vv_media::test_support::TempDir,
+    Project,
+    MediaId,
+    OpenDecoder,
+) {
+    let (project, _, media, dir) = project_with_gop_25(file_name);
     let path = project.media_pool[media].path.clone();
     let mut decoder = Decoder::open(&path).unwrap();
     decoder.seek_to_time(70.0 / 25.0).unwrap();
-    (project, media, OpenDecoder::fresh(decoder, path, false))
+    (
+        dir,
+        project,
+        media,
+        OpenDecoder::fresh(decoder, path, false),
+    )
 }
 
 fn paused_context<'a>(
@@ -4513,11 +4629,12 @@ fn paused_context<'a>(
         cache_budget_bytes: usize::MAX,
         from_frame: 70,
         proxy: None,
-        preview_divisor: 1,
+        sizes: &NATIVE_SIZES,
         target,
         jumps: 0,
         window: &[],
         hw_priority: HwPriority::Normal,
+        zero_copy: None,
         keyframe_first: true,
         pacing,
         decide_by: None,
@@ -4528,7 +4645,8 @@ fn paused_context<'a>(
 /// landed on first, as a stand-in.
 #[test]
 fn a_slow_seek_while_paused_shows_its_keyframe_first() {
-    let (project, media, mut od) = landed_at_50("kf_scrub.mp4");
+    // The directory comes first so it drops after the decoder.
+    let (_dir, project, media, mut od) = landed_at_50("kf_scrub.mp4");
     let caches = SharedFrameCache::new();
     let pacing = RefCell::new(Pacing::default());
     pacing.borrow_mut().throughput.insert((media, 1), 10.0);
@@ -4549,7 +4667,8 @@ fn a_slow_seek_while_paused_shows_its_keyframe_first() {
 
 #[test]
 fn a_quick_seek_while_paused_goes_straight_to_the_frame() {
-    let (project, media, mut od) = landed_at_50("kf_scrub_quick.mp4");
+    // The directory comes first so it drops after the decoder.
+    let (_dir, project, media, mut od) = landed_at_50("kf_scrub_quick.mp4");
     let caches = SharedFrameCache::new();
     let pacing = RefCell::new(Pacing::default());
     pacing.borrow_mut().throughput.insert((media, 1), 10_000.0);
@@ -4569,7 +4688,7 @@ fn a_quick_seek_while_paused_goes_straight_to_the_frame() {
 /// Once every frame of the window is there no keyframe stands in any more.
 #[test]
 fn a_settled_window_while_paused_drops_the_stand_in() {
-    let (project, timeline_id, media) = project_with_gop_25("kf_scrub_settled.mp4");
+    let (project, timeline_id, media, _dir) = project_with_gop_25("kf_scrub_settled.mp4");
     let caches = SharedFrameCache::new();
     let mut open = HashMap::new();
     let pacing = RefCell::new(Pacing::default());
@@ -4645,7 +4764,7 @@ fn keyframe_spans_answer_only_where_a_seek_proved_no_keyframe() {
 /// already at 40. Taking it for one sought back a GOP every cycle.
 #[test]
 fn position_decoder_sees_no_hole_in_the_frames_a_stride_skips() {
-    let path = make_test_clip("vv-app-render-ahead-test", "stride_hole.mp4", 3);
+    let (_dir_path, path) = make_test_clip("vv-app-render-ahead-test", "stride_hole.mp4", 3);
     let (media, _) = two_media_ids();
     let caches = SharedFrameCache::new();
     caches.set_stride(media, 4);
@@ -4669,4 +4788,479 @@ fn position_decoder_sees_no_hole_in_the_frames_a_stride_skips() {
     );
 
     assert_eq!(positioned, Positioned::Reused);
+}
+
+fn video_media(project: &mut Project, width: u32, height: u32) -> MediaId {
+    project.media_pool.insert(MediaItem {
+        path: format!("{width}x{height}.mkv").into(),
+        meta: MediaMeta {
+            duration_frames: 1000,
+            fps: Rational::new(25, 1),
+            width,
+            height,
+            has_video: true,
+            has_audio: false,
+            sample_rate: 0,
+            channels: 0,
+            audio_streams: 0,
+            file: Default::default(),
+        },
+        content_hash: 0,
+        compound: None,
+        folder: None,
+    })
+}
+
+fn video_track(clips: Vec<Clip>) -> Track {
+    Track {
+        id: vv_core::TrackId::fresh(),
+        kind: TrackKind::Video,
+        clips,
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }
+}
+
+fn timeline_at(resolution: (u32, u32), clips: Vec<Clip>) -> Timeline {
+    Timeline {
+        resolution,
+        ..timeline_with(vec![video_track(clips)])
+    }
+}
+
+#[test]
+fn shown_sizes_fit_a_4k_media_into_a_720p_timeline_a_step_above() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let timeline = project
+        .timelines
+        .insert(timeline_at((1280, 720), vec![media_clip(1, media, 0, 100)]));
+    // A third of the size, rounded up to the √2 step: 2^-1.5.
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (1358, 764));
+    assert_eq!(
+        shown_sizes(&project, timeline, 0.5)[&media],
+        (1358, 764),
+        "a viewer smaller than the timeline still decodes at its resolution"
+    );
+    assert_eq!(shown_sizes(&project, timeline, 2.0)[&media], (2716, 1528));
+    assert_eq!(shown_sizes(&project, timeline, 4.0)[&media], (5431, 3055));
+}
+
+#[test]
+fn shown_sizes_follow_the_largest_zoom_of_any_clip_of_the_media() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut zoomed = media_clip(2, media, 100, 100);
+    zoomed
+        .effects
+        .transform
+        .track_mut(vv_core::TransformParam::ZoomX)
+        .upsert(10, 3.0, vv_core::Interpolation::Linear);
+    let timeline = project.timelines.insert(timeline_at(
+        (1280, 720),
+        vec![media_clip(1, media, 0, 100), zoomed],
+    ));
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (3840, 2160));
+}
+
+#[test]
+fn an_adjustment_zoom_above_a_clip_raises_its_size() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut adjustment = Clip::from_source_range(
+        ClipId(2),
+        vv_core::ClipSource::Adjustment,
+        0,
+        100,
+        0,
+        Rational::one(),
+    );
+    adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+    timeline.tracks.push(video_track(vec![adjustment]));
+    let timeline = project.timelines.insert(timeline);
+    assert_eq!(shown_sizes(&project, timeline, 1.0)[&media], (3840, 2160));
+}
+
+#[test]
+fn an_adjustment_zoom_out_lowers_the_size_only_if_it_covers_the_whole_clip() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |frames| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(2),
+            vv_core::ClipSource::Adjustment,
+            0,
+            frames,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |adjustment| {
+        let mut timeline = timeline_at((1920, 1080), vec![media_clip(1, media, 0, 100)]);
+        timeline.tracks.push(video_track(vec![adjustment]));
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    assert_eq!(size_under(zoomed_out(100)), (960, 540));
+    assert_eq!(size_under(zoomed_out(50)), (1920, 1080));
+}
+
+#[test]
+fn an_adjustment_zoom_out_keeps_the_size_where_the_clip_still_shows_through() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let next = video_media(&mut project, 3840, 2160);
+    let zoomed_out = |opacity| {
+        let mut adjustment = Clip::from_source_range(
+            ClipId(9),
+            vv_core::ClipSource::Adjustment,
+            0,
+            100,
+            0,
+            Rational::one(),
+        );
+        adjustment.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+            zoom: [0.5, 0.5],
+            opacity,
+            ..Default::default()
+        });
+        adjustment
+    };
+    let mut size_under = |track: Track, adjustment| {
+        let mut timeline = timeline_at((1920, 1080), Vec::new());
+        timeline.tracks = vec![track, video_track(vec![adjustment])];
+        let timeline = project.timelines.insert(timeline);
+        shown_sizes(&project, timeline, 1.0)[&media]
+    };
+    let alone = || video_track(vec![media_clip(1, media, 0, 100)]);
+    assert_eq!(size_under(alone(), zoomed_out(100.0)), (960, 540));
+    assert_eq!(
+        size_under(alone(), zoomed_out(50.0)),
+        (1920, 1080),
+        "half transparent"
+    );
+    let mut crossing = video_track(vec![
+        media_clip(1, media, 0, 100),
+        media_clip(2, next, 100, 100),
+    ]);
+    crossing.crossings.push(vv_core::CrossTransition {
+        left_clip: ClipId(1),
+        right_clip: ClipId(2),
+        transition: vv_core::Transition {
+            kind: vv_core::TransitionKind::CrossDissolve,
+            duration: 16,
+            direction: vv_core::PushDirection::Right,
+            ease: vv_core::Ease::None,
+            curve: 0.0,
+        },
+    });
+    assert_eq!(
+        size_under(crossing, zoomed_out(100.0)),
+        (1920, 1080),
+        "shown past its end by the dissolve, where the adjustment stops"
+    );
+}
+
+#[test]
+fn decode_sizes_never_grow_a_media_above_its_own_size() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 640, 360);
+    let timeline = project.timelines.insert(timeline_at(
+        (1920, 1080),
+        vec![media_clip(1, media, 0, 100)],
+    ));
+    let sizes = DecodeSizes {
+        divisor: 1,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(sizes.max_size(media, &project.media_pool[media]), None);
+}
+
+#[test]
+fn a_zoom_keeps_detail_under_a_preview_divisor() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let mut zoomed = media_clip(1, media, 0, 100);
+    zoomed.effects.transform = vv_core::TransformTracks::constant(vv_core::Transform {
+        zoom: [2.0, 2.0],
+        ..Default::default()
+    });
+    let timeline = project
+        .timelines
+        .insert(timeline_at((3840, 2160), vec![zoomed]));
+    let sizes = DecodeSizes {
+        divisor: 4,
+        shown: shown_sizes(&project, timeline, 1.0),
+    };
+    assert_eq!(
+        sizes.max_size(media, &project.media_pool[media]),
+        Some((1920, 1080))
+    );
+}
+
+#[test]
+fn shown_sizes_inside_a_compound_clip_use_its_timeline_whatever_the_viewer() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let nested = project.timelines.insert(timeline_at(
+        (1920, 1080),
+        vec![media_clip(1, media, 0, 100)],
+    ));
+    let compound = video_media(&mut project, 1920, 1080);
+    project.media_pool[compound].compound = Some(nested);
+    let root = project.timelines.insert(timeline_at(
+        (1280, 720),
+        vec![media_clip(1, compound, 0, 100)],
+    ));
+    assert_eq!(shown_sizes(&project, root, 1.0)[&media], (1920, 1080));
+    assert_eq!(shown_sizes(&project, root, 8.0)[&media], (1920, 1080));
+    assert!(!shown_sizes(&project, root, 1.0).contains_key(&compound));
+}
+
+#[test]
+fn decode_sizes_divide_the_shown_size_and_leave_a_native_one_alone() {
+    let mut project = Project::default();
+    let media = video_media(&mut project, 3840, 2160);
+    let item = project.media_pool[media].clone();
+    let shown = HashMap::from([(media, (1358, 764))]);
+    let full = DecodeSizes {
+        divisor: 1,
+        shown: shown.clone(),
+    };
+    assert_eq!(full.max_size(media, &item), Some((1358, 764)));
+    let half = DecodeSizes { divisor: 2, shown };
+    assert_eq!(half.max_size(media, &item), Some((679, 382)));
+    let native = DecodeSizes {
+        divisor: 1,
+        shown: HashMap::from([(media, (3840, 2160))]),
+    };
+    assert_eq!(native.max_size(media, &item), None);
+}
+
+/// 1x playback as the viewer does it, on a real file: each 60 Hz refresh
+/// sets the target, builds the layers and composes them. Prints the share
+/// of refreshes with the frame at the playhead and the UI-thread cost.
+/// `VV_BENCH_CLIP=<path> VV_BENCH_HW=off|nvdec|vulkan VV_BENCH_DIVISOR=n cargo test --release -p vv-app bench_playback -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual measurement, not a correctness assertion"]
+fn bench_playback() {
+    let Ok(path) = std::env::var("VV_BENCH_CLIP") else {
+        return;
+    };
+    let mode = std::env::var("VV_BENCH_HW").unwrap_or_else(|_| "auto".into());
+    crate::hw_decode::apply(crate::hw_decode::HwDecodeMode::from_id(&mode).unwrap());
+    let secs: f64 = std::env::var("VV_BENCH_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(15.0);
+    let path = std::path::PathBuf::from(path);
+    let meta = vv_media::probe(&path).unwrap();
+    let mut project = Project::default();
+    let media = project.media_pool.insert(MediaItem {
+        content_hash: vv_media::content_fingerprint(&path).unwrap(),
+        path,
+        meta: meta.clone(),
+        compound: None,
+        folder: None,
+    });
+    let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
+        kind: TrackKind::Video,
+        clips: vec![media_clip(1, media, 0, meta.duration_frames)],
+        muted: false,
+        solo: false,
+        locked: false,
+        crossings: Vec::new(),
+        mix: Default::default(),
+        armed: Default::default(),
+    }]);
+    timeline.fps = meta.fps;
+    timeline.resolution = (meta.width, meta.height);
+    let fps = meta.fps.as_f64();
+    let timeline_id = project.timelines.insert(timeline.clone());
+    let budget = crate::DEFAULT_CACHE_BUDGET_BYTES;
+    let frame_bytes = vv_media::yuv420_frame_bytes(meta.width, meta.height) as f64;
+    let affordable_secs = budget as f64 * 0.85 / (frame_bytes * fps);
+    let scale = (affordable_secs / (DEFAULT_LOOKAHEAD_SECS + DEFAULT_BEHIND_SECS)).min(1.0);
+    // As the app: the compositor on the device the Vulkan decoder shares.
+    let zero_copy =
+        std::env::var_os("VV_BENCH_ZERO_COPY").and_then(|_| crate::export::open_zero_copy(None));
+    let compositor = match &zero_copy {
+        Some(z) => vv_render::Compositor::new(
+            &z.adapter,
+            Arc::new(z.device.clone()),
+            Arc::new(z.queue.clone()),
+            Default::default(),
+        ),
+        None => vv_render::Compositor::new_headless(),
+    };
+    let zero_copy = zero_copy.map(|z| ZeroCopy {
+        at_full_size: z.adapter.get_info().device_type
+            != vv_render::wgpu::DeviceType::IntegratedGpu,
+        importer: Arc::new(z.importer),
+        decoder: z.decoder,
+        enabled: Arc::new(true.into()),
+    });
+    let mode = format!(
+        "{mode}{}",
+        if zero_copy.is_some() {
+            " zero-copy"
+        } else {
+            ""
+        }
+    );
+    let mut render_ahead = RenderAhead::spawn_zero_copy(
+        project.clone(),
+        timeline_id,
+        budget,
+        None,
+        DEFAULT_LOOKAHEAD_SECS * scale,
+        DEFAULT_BEHIND_SECS * scale,
+        zero_copy,
+    );
+    let clip = timeline.tracks[0].clips[0].clone();
+    let divisor: u32 = std::env::var("VV_BENCH_DIVISOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let output = vv_render::OutputFrame::exact(meta.width, meta.height).reduced(divisor);
+    render_ahead.set_preview_divisor(divisor);
+
+    render_ahead.jump_to(0);
+    std::thread::sleep(Duration::from_secs(2));
+    let t0 = std::time::Instant::now();
+    let (mut shown, mut refreshes, mut miss_run, mut longest_miss) = (0, 0, 0, 0);
+    let (mut ui, mut layers_ms, mut render_ms) = (Vec::new(), 0.0, 0.0);
+    while t0.elapsed().as_secs_f64() < secs {
+        let tick = refreshes as f64 / fps;
+        if let Some(wait) = Duration::from_secs_f64(tick).checked_sub(t0.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        let playhead = (t0.elapsed().as_secs_f64() * fps) as FrameIdx;
+        render_ahead.set_target(playhead);
+        let start = std::time::Instant::now();
+        let mut provider =
+            vv_session::frame_provider::GpuCompounds::new(&mut render_ahead, &compositor)
+                .with_preview_divisor(divisor);
+        let layers = vv_session::frame_provider::track_layers_at(
+            &project,
+            &timeline,
+            0,
+            &clip,
+            playhead,
+            timeline.resolution,
+            &mut provider,
+        )
+        .unwrap();
+        let hit = !layers.is_empty();
+        let layers = vv_session::frame_provider::stack_layers(
+            [(None, layers)],
+            &mut provider,
+            timeline.resolution,
+        );
+        let render: Vec<vv_render::Layer> = layers
+            .iter()
+            .map(vv_session::frame_provider::OwnedLayer::as_render)
+            .collect();
+        let built = std::time::Instant::now();
+        let texture = compositor.render_layers_to_texture(&render, output);
+        let rendered = std::time::Instant::now();
+        compositor.read_rgba_texture(&texture, 1, 1);
+        layers_ms += (built - start).as_secs_f64() * 1000.0;
+        render_ms += (rendered - built).as_secs_f64() * 1000.0;
+        ui.push(start.elapsed().as_secs_f64() * 1000.0);
+        refreshes += 1;
+        if hit {
+            shown += 1;
+            miss_run = 0;
+        } else {
+            if miss_run == 0 {
+                eprintln!("miss from refresh {refreshes} (playhead {playhead})");
+            }
+            miss_run += 1;
+            longest_miss = longest_miss.max(miss_run);
+        }
+    }
+    ui.sort_by(f64::total_cmp);
+    let late = ((t0.elapsed().as_secs_f64() * fps) as usize).saturating_sub(refreshes);
+    eprintln!(
+        "RESULT {mode} /{divisor} {}x{}@{fps:.0}: layers {:.1} ms, render call {:.1} ms, shown {shown}/{refreshes}, longest miss {longest_miss}, refreshes dropped {late}, UI ms mean {:.1} p50 {:.1} p95 {:.1} max {:.1}",
+        meta.width,
+        meta.height,
+        layers_ms / ui.len() as f64,
+        render_ms / ui.len() as f64,
+        ui.iter().sum::<f64>() / ui.len() as f64,
+        ui[ui.len() / 2],
+        ui[ui.len() * 95 / 100],
+        ui[ui.len() - 1],
+    );
+}
+
+/// GPU cost of uploading one 4K NV12/I420 frame as the viewer does (three
+/// plane textures), alone.
+#[test]
+#[ignore = "manual measurement"]
+fn bench_upload_4k() {
+    let compositor = vv_render::Compositor::new_headless();
+    let device = compositor.device();
+    let queue = compositor.queue();
+    let (w, h) = (3840u32, 2160u32);
+    let planes = [(w, h), (w / 2, h / 2), (w / 2, h / 2)].map(|(w, h)| {
+        let t = device.create_texture(&eframe::wgpu::TextureDescriptor {
+            label: None,
+            size: eframe::wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: eframe::wgpu::TextureDimension::D2,
+            format: eframe::wgpu::TextureFormat::R8Unorm,
+            usage: eframe::wgpu::TextureUsages::COPY_DST
+                | eframe::wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        (t, vec![7u8; (w * h) as usize])
+    });
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let t = std::time::Instant::now();
+        for (texture, bytes) in &planes {
+            let size = texture.size();
+            queue.write_texture(
+                texture.as_image_copy(),
+                bytes,
+                eframe::wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width),
+                    rows_per_image: Some(size.height),
+                },
+                size,
+            );
+        }
+        queue.submit([]);
+        device
+            .poll(eframe::wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "RESULT upload 4K I420: p50 {:.1} ms p95 {:.1} ms",
+        times[30], times[57]
+    );
 }

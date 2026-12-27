@@ -1,31 +1,51 @@
-//! Properties panel: Video/Audio tabs, parameter rows with keyframes,
+//! Properties panel: Video/Audio/Transcript tabs, parameter rows with keyframes,
 //! title editor.
 
 use std::borrow::Cow;
 
 use super::*;
 
-/// Panel tabs: icon and label, the active one underlined.
+/// Panel tabs: icon and label, the active one underlined. In a narrow
+/// panel the inactive tabs show only their icon.
 pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab) {
     let tabs = [
         (PropertiesTab::Video, t!("props.tab_video")),
         (PropertiesTab::Audio, t!("props.tab_audio")),
+        (PropertiesTab::Transcript, t!("props.tab_transcript")),
         (PropertiesTab::Selection, t!("props.tab_selection")),
     ];
     const TAB_HEIGHT: f32 = 26.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (tab, label) in tabs {
-            let active = *current == tab;
-            let galley = ui.painter().layout_no_wrap(
+    const TAB_PADDING: f32 = 24.0;
+    let galleys: Vec<_> = tabs
+        .iter()
+        .map(|(_, label)| {
+            ui.painter().layout_no_wrap(
                 label.to_string(),
                 egui::FontId::proportional(13.0),
                 egui::Color32::PLACEHOLDER,
-            );
+            )
+        })
+        .collect();
+    let full_width: f32 = galleys
+        .iter()
+        .map(|g| TAB_ICON_WIDTH + g.size().x + TAB_PADDING)
+        .sum();
+    let compact = full_width > ui.available_width();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for ((tab, label), galley) in tabs.into_iter().zip(galleys) {
+            let active = *current == tab;
+            let show_label = active || !compact;
+            let label_width = if show_label { galley.size().x } else { 0.0 };
             let (rect, response) = ui.allocate_exact_size(
-                egui::vec2(TAB_ICON_WIDTH + galley.size().x + 24.0, TAB_HEIGHT),
+                egui::vec2(TAB_ICON_WIDTH + label_width + TAB_PADDING, TAB_HEIGHT),
                 egui::Sense::click(),
             );
+            let response = if show_label {
+                response
+            } else {
+                response.on_hover_text(label)
+            };
             if response.clicked() {
                 *current = tab;
             }
@@ -36,7 +56,7 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
             } else {
                 ui.visuals().weak_text_color()
             };
-            let content_left = rect.center().x - (TAB_ICON_WIDTH + galley.size().x) / 2.0;
+            let content_left = rect.center().x - (TAB_ICON_WIDTH + label_width) / 2.0;
             paint_tab_icon(
                 ui.painter(),
                 tab,
@@ -47,7 +67,9 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
                 content_left + TAB_ICON_WIDTH,
                 rect.center().y - galley.size().y / 2.0,
             );
-            ui.painter().galley(text_pos, galley, color);
+            if show_label {
+                ui.painter().galley(text_pos, galley, color);
+            }
             if active {
                 let y = rect.bottom() - 1.0;
                 ui.painter().line_segment(
@@ -61,7 +83,8 @@ pub(crate) fn properties_tab_bar(ui: &mut egui::Ui, current: &mut PropertiesTab)
 
 const TAB_ICON_WIDTH: f32 = 18.0;
 
-/// Film frame, waveform or list, drawn by hand like the other icons.
+/// Film frame, waveform, speech bubble or list, drawn by hand like the
+/// other icons.
 fn paint_tab_icon(
     painter: &egui::Painter,
     tab: PropertiesTab,
@@ -91,6 +114,33 @@ fn paint_tab_icon(
                     stroke,
                 );
             }
+        }
+        // A speech bubble with a line of text.
+        PropertiesTab::Transcript => {
+            let bubble =
+                egui::Rect::from_center_size(center + egui::vec2(0.0, -1.0), egui::vec2(12.0, 8.5));
+            painter.rect_stroke(bubble, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 2.5, bubble.bottom() - 0.5),
+                    egui::pos2(bubble.left() + 1.5, bubble.bottom() + 3.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 1.5, bubble.bottom() + 3.0),
+                    egui::pos2(bubble.left() + 5.5, bubble.bottom() - 0.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(bubble.left() + 3.0, bubble.center().y),
+                    egui::pos2(bubble.right() - 3.0, bubble.center().y),
+                ],
+                stroke,
+            );
         }
         PropertiesTab::Selection => {
             for dy in [-3.5, 0.0, 3.5] {
@@ -528,6 +578,78 @@ pub(crate) fn color_row(ui: &mut egui::Ui, label: &str, color: &mut vv_core::Rgb
     })
 }
 
+/// Swatch, hex field and eyedropper toggle of a key color: all three read
+/// and write `color`, so a pick shows up in the field and a typed value in
+/// the swatch.
+pub(crate) fn key_color_field(
+    ui: &mut egui::Ui,
+    clip: ClipId,
+    color: &mut vv_core::Rgba,
+    picking: &mut bool,
+) -> bool {
+    // The model holds sRGB values: the `_rgb` picker would take them as linear.
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut srgb = [byte(color.r), byte(color.g), byte(color.b)];
+    let mut changed = ui.color_edit_button_srgb(&mut srgb).changed();
+    if changed {
+        let [r, g, b] = srgb.map(|c| c as f32 / 255.0);
+        *color = vv_core::Rgba { r, g, b, a: 1.0 };
+    }
+    changed |= hex_field(ui, clip, color);
+    let hint = if *picking {
+        t!("key.eyedropper_active")
+    } else {
+        t!("key.eyedropper")
+    };
+    crate::icon_toggle(ui, picking, crate::ToolbarIcon::Eyedropper).on_hover_text(hint);
+    changed
+}
+
+/// `#RRGGBB` of `color`. A full `#RRGGBB` applies while typing; other
+/// forms once the field lets go of the focus, also when it left the frame
+/// with it (another tab); anything else reverts. The draft belongs to
+/// `clip`, so it never lands on another one.
+fn hex_field(ui: &mut egui::Ui, clip: ClipId, color: &mut vv_core::Rgba) -> bool {
+    let id = egui::Id::new(("key_color_hex", clip));
+    let draft = id.with("draft");
+    // Read even without focus: another widget can take it earlier in the
+    // frame, and the focus loss must still apply the draft. The draft keeps
+    // the color it was typed over: if that changed meanwhile (an Undo while
+    // the field was hidden), the draft is stale.
+    let saved = ui
+        .data(|d| d.get_temp::<(String, String)>(draft))
+        .filter(|(_, base)| *base == color.to_hex());
+    let had_draft = saved.is_some();
+    let mut text = saved.map_or_else(|| color.to_hex(), |(text, _)| text);
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(&mut text)
+                .id(id)
+                .desired_width(64.0)
+                .char_limit(7)
+                .font(egui::TextStyle::Monospace),
+        )
+        .on_hover_text(t!("key.hex_hint"));
+    // `Response::has_focus` is also false while the window is in the
+    // background, where egui keeps the field focused.
+    let focused = ui.memory(|m| m.has_focus(id));
+    let complete = text.trim().strip_prefix('#').is_some_and(|d| d.len() == 6);
+    let commit = response.lost_focus() || (had_draft && !focused);
+    let typed = vv_core::Rgba::from_hex(&text)
+        .filter(|_| (response.changed() && complete) || commit)
+        .filter(|c| c.to_hex() != color.to_hex());
+    if let Some(typed) = typed {
+        *color = typed;
+    }
+    if focused {
+        let base = color.to_hex();
+        ui.data_mut(|d| d.insert_temp(draft, (text, base)));
+    } else {
+        ui.data_mut(|d| d.remove::<(String, String)>(draft));
+    }
+    typed.is_some()
+}
+
 /// Header of a toggleable section: switch and title, whose context menu
 /// resets the whole section (`true` if chosen).
 pub(crate) fn title_section_header(ui: &mut egui::Ui, title: &str, enabled: &mut bool) -> bool {
@@ -554,6 +676,240 @@ pub(crate) fn title_section_header_with(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
     reset
+}
+
+/// A filter being dragged: its place in the clip's stack, so that two
+/// filters of the same kind stay distinct.
+#[derive(Clone, Copy)]
+struct FilterDrag {
+    index: usize,
+    kind: vv_core::FilterKind,
+}
+
+#[derive(Default)]
+struct FilterHeader {
+    reset: bool,
+    remove: bool,
+    open: bool,
+}
+
+fn filter_header(
+    ui: &mut egui::Ui,
+    index: usize,
+    kind: vv_core::FilterKind,
+    title: &str,
+    enabled: &mut bool,
+    trailing: impl FnOnce(&mut egui::Ui),
+) -> FilterHeader {
+    let open_id = egui::Id::new(("properties_filter", kind));
+    let mut out = FilterHeader {
+        open: ui.data_mut(|d| *d.get_persisted_mut_or(open_id, true)),
+        ..Default::default()
+    };
+    ui.horizontal(|ui| {
+        toggle_switch(ui, enabled);
+        let (chevron, chevron_response) =
+            ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
+        let label = ui
+            .add(
+                egui::Label::new(egui::RichText::new(title).strong())
+                    // Not selectable: a drag from the name must not select
+                    // the text of the labels it passes over.
+                    .selectable(false)
+                    .sense(egui::Sense::click_and_drag()),
+            )
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        let mut open = out.open;
+        if label.clicked() || chevron_response.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_persisted(open_id, open));
+            // Folded from the next frame: the parameters still get this one
+            // to apply a typed hex color or revert a dropdown preview.
+            ui.memory_mut(|m| m.stop_text_input());
+        }
+        paint_chevron(
+            ui.painter(),
+            chevron.center(),
+            open,
+            ui.visuals().text_color(),
+        );
+        if label.drag_started() {
+            label.dnd_set_drag_payload(FilterDrag { index, kind });
+        }
+        if label.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            paint_filter_drag_ghost(ui, title);
+        }
+        label.context_menu(|ui| {
+            if ui.button(t!("props.filter_remove")).clicked() {
+                out.remove = true;
+                ui.close();
+            }
+            if ui.button(t!("props.reset_section")).clicked() {
+                out.reset = true;
+                ui.close();
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
+    });
+    out
+}
+
+/// Gap before the filter at `slot` (the stack length for the end): always
+/// allocated, so the layout does not move when a drag shows its drop line.
+fn filter_drop_slot(
+    ui: &mut egui::Ui,
+    drag: Option<FilterDrag>,
+    slot: usize,
+) -> Option<FilterDrag> {
+    let size = egui::vec2(ui.available_width(), 12.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let drag = drag?;
+    crate::mixer_panel::moved_to(drag.index, slot)?;
+    let stroke = if response.dnd_hover_payload::<FilterDrag>().is_some() {
+        egui::Stroke::new(2.0, crate::theme::ACCENT)
+    } else {
+        egui::Stroke::new(1.0, ui.visuals().weak_text_color())
+    };
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+    response.dnd_release_payload::<FilterDrag>().map(|d| *d)
+}
+
+/// The filter shown at `index` in the panel, on a clip whose stack may
+/// differ: that place if it holds `kind`, else the filter of that kind.
+fn filter_position(
+    mut kinds: impl Iterator<Item = vv_core::FilterKind> + Clone,
+    index: usize,
+    kind: vv_core::FilterKind,
+) -> Option<usize> {
+    if kinds.clone().nth(index) == Some(kind) {
+        Some(index)
+    } else {
+        kinds.position(|k| k == kind)
+    }
+}
+
+fn kinds(filters: &[vv_core::ClipFilter]) -> impl Iterator<Item = vv_core::FilterKind> + Clone {
+    filters.iter().map(|f| f.kind)
+}
+
+fn remove_filter_commands(
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+    index: usize,
+    kind: vv_core::FilterKind,
+) -> Vec<BoxedCommand> {
+    targets
+        .iter()
+        .filter_map(|t| {
+            let mut filters = target_effects(tl, t)?.filters.clone();
+            filters.remove(filter_position(kinds(&filters), index, kind)?);
+            Some(set_filters((t.timeline, t.track_index, t.clip_id), filters))
+        })
+        .collect()
+}
+
+/// Moves the dragged filter before `before` (place and kind in the panel,
+/// `None` for the end) on each target.
+fn move_filter_commands(
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+    drag: FilterDrag,
+    before: Option<(usize, vv_core::FilterKind)>,
+) -> Vec<BoxedCommand> {
+    targets
+        .iter()
+        .filter_map(|t| {
+            let filters = &target_effects(tl, t)?.filters;
+            let from = filter_position(kinds(filters), drag.index, drag.kind)?;
+            let slot = match before {
+                Some((index, kind)) => filter_position(kinds(filters), index, kind)?,
+                None => filters.len(),
+            };
+            let to = crate::mixer_panel::moved_to(from, slot)?;
+            let mut moved = filters.clone();
+            let filter = moved.remove(from);
+            moved.insert(to, filter);
+            Some(set_filters((t.timeline, t.track_index, t.clip_id), moved))
+        })
+        .collect()
+}
+
+fn filter_drag_active(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<FilterDrag>(ctx)
+}
+
+/// egui ignores the wheel over a scroll area while any widget is dragged, so
+/// a filter drag scrolls the panel itself: by wheel, or held near an edge
+/// (the only way on a touchscreen).
+fn filter_drag_scroll(ui: &egui::Ui) {
+    if !filter_drag_active(ui.ctx()) {
+        return;
+    }
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let view = ui.clip_rect();
+    if !view.x_range().contains(pointer.x) {
+        return;
+    }
+    let (wheel, dt) = ui.input(|i| (i.smooth_scroll_delta().y, i.stable_dt));
+    let mut delta = if view.contains(pointer) { wheel } else { 0.0 };
+    let speed = edge_scroll_speed(pointer.y, view.y_range());
+    if speed != 0.0 {
+        // Capped: a stalled frame must not jump the panel.
+        delta += speed * dt.min(0.1);
+        ui.ctx().request_repaint();
+    }
+    if delta != 0.0 {
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, delta),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
+}
+
+/// Points per second to scroll (positive reveals what is above) with the
+/// pointer at `y`, faster the deeper into the edge band or past the edge.
+fn edge_scroll_speed(y: f32, view: egui::Rangef) -> f32 {
+    const BAND: f32 = 40.0;
+    const MAX_SPEED: f32 = 900.0;
+    let band = BAND.min(view.span() / 4.0);
+    if band <= 0.0 {
+        return 0.0;
+    }
+    let up = (view.min + band - y) / band;
+    let down = (y - (view.max - band)) / band;
+    if up > 0.0 {
+        MAX_SPEED * up.min(1.0)
+    } else if down > 0.0 {
+        -MAX_SPEED * down.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn paint_filter_drag_ghost(ui: &egui::Ui, title: &str) {
+    let Some(pointer) = ui.ctx().pointer_interact_pos() else {
+        return;
+    };
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("filter_drag"),
+    ));
+    let rect = egui::Rect::from_center_size(pointer, egui::vec2(120.0, 22.0));
+    painter.rect_filled(
+        rect,
+        3.0,
+        ui.visuals().widgets.active.bg_fill.gamma_multiply(0.85),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(13.0),
+        ui.visuals().strong_text_color(),
+    );
 }
 
 pub(crate) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
@@ -793,6 +1149,98 @@ pub(crate) fn toggle_filter_commands(
         .collect()
 }
 
+/// Sets the `edge` fade of the `targets` to `frames`, shortened to fit each
+/// clip; the clips already there get no command.
+pub(crate) fn fade_commands(
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+    edge: vv_core::FadeEdge,
+    frames: FrameIdx,
+) -> Vec<BoxedCommand> {
+    targets
+        .iter()
+        .filter_map(|t| {
+            let clip = tl?.clip(t.track_index, t.clip_id)?;
+            let current = match edge {
+                vv_core::FadeEdge::In => clip.fade_in,
+                vv_core::FadeEdge::Out => clip.fade_out,
+            };
+            let frames = frames.clamp(0, clip.timeline_len);
+            (frames != current).then(|| {
+                Box::new(vv_core::SetClipFade::new(
+                    t.timeline,
+                    t.track_index,
+                    t.clip_id,
+                    edge,
+                    frames,
+                )) as BoxedCommand
+            })
+        })
+        .collect()
+}
+
+/// Fade in/out rows of the audio tab: the commands of a change, for every
+/// target.
+fn fade_rows(
+    ui: &mut egui::Ui,
+    tl: Option<&vv_core::Timeline>,
+    targets: &[PanelTarget],
+) -> Vec<BoxedCommand> {
+    let mut commands = Vec::new();
+    let clips: Vec<&vv_core::Clip> = targets
+        .iter()
+        .filter_map(|t| tl?.clip(t.track_index, t.clip_id))
+        .collect();
+    let (Some(timeline), Some(first)) = (tl, clips.first()) else {
+        return commands;
+    };
+    let fps = timeline.fps.as_f64().max(1e-9);
+    let longest = clips.iter().map(|c| c.timeline_len).max().unwrap_or(0);
+    let fades = [
+        (
+            vv_core::FadeEdge::In,
+            "in",
+            t!("props.fade_in"),
+            first.fade_in,
+        ),
+        (
+            vv_core::FadeEdge::Out,
+            "out",
+            t!("props.fade_out"),
+            first.fade_out,
+        ),
+    ];
+    let dragging = ui.input(|i| i.pointer.any_down());
+    for (edge, edge_key, label, current) in fades {
+        // Unrounded while dragging: reseeded from the whole frames each
+        // frame, a slow drag would round back to where it started.
+        let drag_id = egui::Id::new(("props_fade_secs", edge_key));
+        let mut secs = ui
+            .data(|d| d.get_temp::<f64>(drag_id))
+            .filter(|_| dragging)
+            .unwrap_or(current as f64 / fps);
+        let row = param_row(ui, &label, None, |ui| {
+            drag_field(ui, &mut secs, 0.02, 0.0..=longest as f64 / fps, 2, " s")
+        });
+        ui.data_mut(|d| {
+            if dragging && row.changed {
+                d.insert_temp(drag_id, secs);
+            } else if !dragging {
+                d.remove::<f64>(drag_id);
+            }
+        });
+        let frames = if row.reset {
+            Some(0)
+        } else {
+            row.changed.then(|| (secs * fps).round() as FrameIdx)
+        };
+        if let Some(frames) = frames {
+            commands.extend(fade_commands(tl, targets, edge, frames));
+        }
+    }
+    commands
+}
+
 /// The effects of a clip targeted by the panel.
 pub(crate) fn target_effects<'a>(
     tl: Option<&'a vv_core::Timeline>,
@@ -981,7 +1429,7 @@ pub(crate) fn preview_combo<T>(
 where
     T: Clone + PartialEq + Send + Sync + 'static,
 {
-    let button_id = ui.make_persistent_id(id_salt);
+    let button_id = ui.make_persistent_id(egui::IdSalt::new(id_salt));
     let original_id = button_id.with("preview_original");
     let was_open = egui::ComboBox::is_open(ui.ctx(), button_id);
     let before = value.clone();
@@ -1022,7 +1470,9 @@ where
         })
         .response;
 
-    if !was_open && response.contains_pointer() {
+    // During a filter drag the wheel belongs to the panel, which scrolls to
+    // the drop slot: a combo passed over must neither step nor swallow it.
+    if !was_open && response.contains_pointer() && !filter_drag_active(ui.ctx()) {
         let notches: i32 = ui.input(|i| {
             i.raw
                 .events
@@ -1707,6 +2157,13 @@ impl VenturiApp {
         // The panel's keyframe navigation arrows move the
         // playhead: applied after the drawing, like the effect changes.
         let mut pending_playhead: Option<FrameIdx> = None;
+        let transcript_shown = self.settings.panels.inspector_open
+            && self.timeline_state.selected_transition.is_none()
+            && self.properties_tab == PropertiesTab::Transcript;
+        if !transcript_shown {
+            self.transcript_panel.focused = false;
+            self.transcript_panel.text_focused = false;
+        }
 
         if self.settings.panels.inspector_open {
             egui::Panel::right("properties")
@@ -1716,6 +2173,14 @@ impl VenturiApp {
                     // Without it, the panel would shrink to its content and its resize
                     // would spring back.
                     ui.set_min_width(ui.available_width());
+
+                    // Outside the scroll area: the text scrolls on its own.
+                    if transcript_shown {
+                        properties_tab_bar(ui, &mut self.properties_tab);
+                        ui.separator();
+                        pending_playhead = self.show_transcript_tab(ui);
+                        return;
+                    }
 
                     // Fixed bar: a floating one would cover the resets on the right.
                     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -1821,9 +2286,9 @@ impl VenturiApp {
                                             ui.add_space(6.0);
                                     }
                                     match self.properties_tab {
-                                        // The Selection tab does not get here:
-                                        // it was served earlier, without a primary clip.
-                                        PropertiesTab::Selection => {}
+                                        // Selection and Transcript do not get here:
+                                        // they were served earlier, without a primary clip.
+                                        PropertiesTab::Selection | PropertiesTab::Transcript => {}
                                         PropertiesTab::Video => {
                                             use vv_core::TransformParam as P;
                                             let (source_w, source_h) =
@@ -2227,12 +2692,23 @@ impl VenturiApp {
                                             if !info.filters.is_empty() {
                                                 ui.add_space(6.0);
                                                 let (open, _) = section_header(ui, &t!("props.filters"), false);
-                                                for filter in info.filters.iter().filter(|_| open) {
+                                                // Where the dragged filter is now: an undo during the drag may move it.
+                                                let dragging = egui::DragAndDrop::payload::<FilterDrag>(ui.ctx()).and_then(|d| {
+                                                    let index = filter_position(info.filters.iter().map(|f| f.kind), d.index, d.kind)?;
+                                                    Some(FilterDrag { index, ..*d })
+                                                });
+                                                let mut filter_move = None;
+                                                for (index, filter) in info.filters.iter().enumerate().filter(|_| open) {
                                                     let kind = filter.kind;
+                                                    if let Some(dropped) = filter_drop_slot(ui, dragging, index) {
+                                                        filter_move = Some((dropped, Some((index, kind))));
+                                                    }
                                                     let mut enabled = filter.enabled;
                                                     let mut color_window_open = self.settings.panels.color_window_open;
-                                                    let reset = title_section_header_with(
+                                                    let header = filter_header(
                                                         ui,
+                                                        index,
+                                                        kind,
                                                         &timeline_ui::filter_label(kind),
                                                         &mut enabled,
                                                         |ui| {
@@ -2243,6 +2719,8 @@ impl VenturiApp {
                                                         },
                                                     );
                                                     self.settings.panels.color_window_open = color_window_open;
+                                                    let reset = header.reset;
+                                                    let remove = header.remove;
                                                     let mut reset_radius = reset;
                                                     let mut reset_direction = reset;
                                                     let mut reset_amount = reset;
@@ -2252,7 +2730,7 @@ impl VenturiApp {
                                                     let mut new_color = None;
                                                     let mut keyframes: Vec<(KeyframeEdit, vv_core::KeyframeTarget)> = Vec::new();
                                                     let mut goto = None;
-                                                    if kind.has_amount() {
+                                                    if header.open && kind.has_amount() {
                                                         let mut amount = filter.amount;
                                                         let row = param_row(
                                                             ui,
@@ -2270,7 +2748,7 @@ impl VenturiApp {
                                                         reset_amount |= row.reset;
                                                         goto = row.goto;
                                                     }
-                                                    if kind.is_blur() {
+                                                    if header.open && kind.is_blur() {
                                                         let mut radius = filter.radius;
                                                         let row = param_row(
                                                             ui,
@@ -2319,7 +2797,7 @@ impl VenturiApp {
                                                         reset_direction |= row.reset;
                                                         goto = goto.or(row.goto);
                                                     }
-                                                    if kind == vv_core::FilterKind::DropShadow {
+                                                    if header.open && kind == vv_core::FilterKind::DropShadow {
                                                         let mut color = filter.color;
                                                         let row = color_row(ui, &t!("props.color"), &mut color);
                                                         if row.changed {
@@ -2365,7 +2843,36 @@ impl VenturiApp {
                                                             goto = goto.or(row.goto);
                                                         }
                                                     }
-                                                    if kind.has_grade() {
+                                                    if header.open && kind == vv_core::FilterKind::ChromaKey {
+                                                        let mut color = filter.color;
+                                                        let mut picking = self.eyedropper == Some(primary.clip_id);
+                                                        let row = param_row(ui, &t!("key.color"), None, |ui| key_color_field(ui, primary.clip_id, &mut color, &mut picking));
+                                                        if row.changed {
+                                                            new_color = Some(color);
+                                                        }
+                                                        reset_color |= row.reset;
+                                                        self.eyedropper = picking.then_some(primary.clip_id);
+
+                                                        for (label, value, key, set, reset) in [
+                                                            (t!("key.tolerance"), filter.amount, filter.amount_key, vv_core::KeyframeValue::FilterAmount as fn(_, _) -> _, &mut reset_amount),
+                                                            (t!("props.softness"), filter.radius, filter.radius_key, vv_core::KeyframeValue::FilterRadius, &mut reset_radius),
+                                                            (t!("key.spill"), filter.grow, filter.grow_key, vv_core::KeyframeValue::FilterGrow, &mut reset_grow),
+                                                        ] {
+                                                            let mut value = value;
+                                                            let row = param_row(ui, &label, Some(key), |ui| slider_field(ui, &mut value, 0.0..=100.0, 0.5, 1));
+                                                            let set = set(kind, value);
+                                                            let target = set.target();
+                                                            if row.changed {
+                                                                keyframes.push((KeyframeEdit::Set(set), target));
+                                                            }
+                                                            if row.toggled_keyframe {
+                                                                keyframes.push((KeyframeEdit::Toggle(key.on_keyframe), target));
+                                                            }
+                                                            *reset |= row.reset;
+                                                            goto = goto.or(row.goto);
+                                                        }
+                                                    }
+                                                    if header.open && kind.has_grade() {
                                                         if self.settings.panels.color_window_open {
                                                             ui.label(egui::RichText::new(t!("color.in_window")).weak());
                                                         } else {
@@ -2398,15 +2905,20 @@ impl VenturiApp {
                                                         && new_color.is_none()
                                                         && keyframes.is_empty()
                                                         && enabled == filter.enabled
+                                                        && !remove
                                                     {
                                                         continue;
                                                     }
                                                     let tl = self.timeline_id.map(|id| &self.session.project.timelines[id]);
+                                                    if remove {
+                                                        pending_effects.extend(remove_filter_commands(tl, targets, index, kind));
+                                                        continue;
+                                                    }
                                                     for t in targets {
                                                         let Some(effects) = target_effects(tl, t) else {
                                                             continue;
                                                         };
-                                                        let Some(pos) = effects.filters.iter().position(|f| f.kind == kind) else {
+                                                        let Some(pos) = filter_position(kinds(&effects.filters), index, kind) else {
                                                             continue;
                                                         };
                                                         let clip_ref = (t.timeline, t.track_index, t.clip_id);
@@ -2491,6 +3003,15 @@ impl VenturiApp {
                                                         }
                                                         pending_effects.append(&mut pending_keyframes);
                                                     }
+                                                }
+                                                if open
+                                                    && let Some(dropped) = filter_drop_slot(ui, dragging, info.filters.len())
+                                                {
+                                                    filter_move = Some((dropped, None));
+                                                }
+                                                if let Some((dropped, before)) = filter_move {
+                                                    let tl = self.timeline_id.map(|id| &self.session.project.timelines[id]);
+                                                    pending_effects.extend(move_filter_commands(tl, targets, dropped, before));
                                                 }
                                             }
 
@@ -2627,6 +3148,8 @@ impl VenturiApp {
                                                     })
                                                     .map(|c| c.timeline_frame_at(source_frame));
                                             }
+
+                                            pending_effects.extend(fade_rows(ui, tl, targets));
                                         }
                                     }
                                 }
@@ -2640,6 +3163,9 @@ impl VenturiApp {
                             }
                             }
                         } else if let Some(timeline_id) = self.timeline_id {
+                            // Also with no clip selected: the transcript is a tab.
+                            properties_tab_bar(ui, &mut self.properties_tab);
+                            ui.separator();
                             let tl = &self.session.project.timelines[timeline_id];
                             ui.heading(t!("props.timeline"));
                             ui.label(tl.name.clone());
@@ -2661,6 +3187,8 @@ impl VenturiApp {
                         } else {
                             ui.label(t!("props.import_to_start"));
                         }
+                        // Last, so that this area and not a nested one takes the delta.
+                        filter_drag_scroll(ui);
                         });
                 });
             if let Some(state) = egui::PanelState::load(ui.ctx(), egui::Id::new("properties")) {
@@ -2670,3 +3198,7 @@ impl VenturiApp {
         (pending_effects, pending_playhead)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/properties_panel.rs"]
+mod tests;

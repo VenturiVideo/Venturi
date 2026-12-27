@@ -1,0 +1,129 @@
+_version: 2
+
+transcript.title:
+  en: "Transcript"
+  it: "Trascrizione"
+
+transcript.no_timeline:
+  en: "Open a timeline to read what it says."
+  it: "Apri una timeline per leggere cosa dice."
+
+transcript.no_audio:
+  en: "The timeline has no audio track."
+  it: "La timeline non ha tracce audio."
+
+transcript.empty:
+  en: "No words yet: transcribe the track to read them here."
+  it: "Ancora nessuna parola: trascrivi la traccia per leggerle qui."
+
+transcript.help:
+  en: "Click a word to jump to it; select words and pauses (····) as text; Del cuts them out of the timeline."
+  it: "Clic su una parola per andarci; seleziona parole e pause (····) come testo; Canc le taglia dalla timeline."
+
+transcript.transcribe:
+  en: "Transcribe (%{secs} s)"
+  it: "Trascrivi (%{secs} s)"
+
+transcript.transcribe_hint:
+  en: "Transcribes the audio of the clips on this track, word by word, on this computer. Then what the track gains is transcribed as it appears."
+  it: "Trascrive l'audio delle clip di questa traccia, parola per parola, su questo computer. Poi ciò che la traccia acquisisce viene trascritto man mano."
+
+transcript.starting:
+  en: "Starting…"
+  it: "Avvio…"
+
+transcript.downloading:
+  en: "Downloading the speech model: %{done} of %{total} MB"
+  it: "Download del modello vocale: %{done} di %{total} MB"
+
+transcript.transcribing:
+  en: "Transcribing: %{done} of %{total} s"
+  it: "Trascrizione: %{done} di %{total} s"
+
+transcript.failed:
+  en: "Transcription failed: %{error}"
+  it: "Trascrizione non riuscita: %{error}"
+
+transcript.cut:
+  en: "Cut"
+  it: "Taglia"
+
+transcript.cut_hint:
+  en: "Removes the selected words and pauses from the timeline, closing the gap (Del). A cut pause keeps 0.3 s."
+  it: "Rimuove dalla timeline le parole e le pause selezionate, chiudendo il vuoto (Canc). Di una pausa tagliata restano 0,3 s."
+
+transcript.cut_locked:
+  en: "The track is locked"
+  it: "La traccia è bloccata"
+
+transcript.cut_untranscribed:
+  en: "Part of the audio this cut spans is not transcribed yet: it could hide speech. Transcribe it first."
+  it: "Parte dell'audio che questo taglio comprende non è ancora trascritta: potrebbe nascondere parlato. Trascrivila prima."
+
+transcript.word_hint:
+  en: "%{secs} s · confidence %{percent}%"
+  it: "%{secs} s · affidabilità %{percent}%"
+
+transcript.pause_hint:
+  en: "Pause of %{secs} s"
+  it: "Pausa di %{secs} s"
+
+transcript.look:
+  en: "How the text looks"
+  it: "Aspetto del testo"
+
+transcript.progress:
+  en: "Show where playback is"
+  it: "Mostra dove è la riproduzione"
+
+transcript.progress_word:
+  en: "Underline the word playing"
+  it: "Sottolinea la parola in riproduzione"
+
+transcript.progress_underline:
+  en: "Underline what was played too"
+  it: "Sottolinea anche ciò che è stato riprodotto"
+
+transcript.progress_dim:
+  en: "Dim what is still to play"
+  it: "Attenua ciò che resta da riprodurre"
+
+transcript.font_size_hint:
+  en: "Ctrl+scroll on the text changes its size"
+  it: "Ctrl+rotellina sul testo ne cambia la dimensione"
+
+transcript.search:
+  en: "Find (Ctrl+F)"
+  it: "Cerca (Ctrl+F)"
+
+transcript.no_matches:
+  en: "None"
+  it: "Nessuno"
+
+transcript.previous_match:
+  en: "Previous match (Shift+Enter, ↑)"
+  it: "Risultato precedente (Maiusc+Invio, ↑)"
+
+transcript.next_match:
+  en: "Next match (Enter, ↓)"
+  it: "Risultato successivo (Invio, ↓)"
+
+transcript.clear_search:
+  en: "Clear the search"
+  it: "Cancella la ricerca"
+
+transcript.language_hint:
+  en: "The language spoken: each has its own transcript"
+  it: "La lingua parlata: ognuna ha la sua trascrizione"
+
+transcript.no_language:
+  en: "To transcribe, download the speech model of the language spoken, in Settings → Transcript."
+  it: "Per trascrivere, scarica il modello vocale della lingua parlata, in Impostazioni → Trascrizione."
+
+transcript.get_language:
+  en: "Download a language…"
+  it: "Scarica una lingua…"
+
+transcript.get_language_hint:
+  en: "Opens Settings → Transcript"
+  it: "Apre Impostazioni → Trascrizione"

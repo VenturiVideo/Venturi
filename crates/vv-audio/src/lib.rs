@@ -8,6 +8,7 @@ pub mod effect;
 pub mod eq;
 mod filter;
 pub mod levels;
+pub mod limiter;
 pub mod loudness;
 pub mod mixer;
 pub mod recorder;

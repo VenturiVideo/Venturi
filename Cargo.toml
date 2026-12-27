@@ -9,13 +9,18 @@ members = [
     "crates/vv-plugin-fixture",
     "crates/vv-session",
     "crates/vv-vad",
+    "crates/vv-transcribe",
     "crates/vv-mcp",
     "crates/vv-app",
 ]
 
+# winit 0.30.13 ignores every file dragged from SpaceFM on X11 (#227).
+[patch.crates-io]
+winit = { git = "https://github.com/VenturiVideo/winit", rev = "171194b8560c69cd2e6d0798be26bc9184f0427f" }
+
 [workspace.package]
 edition = "2024"
-version = "0.8.1"
+version = "0.8.9"
 license = "GPL-3.0-or-later"
 
 [workspace.lints.clippy]
@@ -35,3 +40,10 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Release-like speed without the single-threaded LTO build.
+[profile.fast-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

@@ -314,11 +314,16 @@ pub fn waveform_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// All the regular files under `base_dir`, breadth-first. Unreadable
-/// directories are skipped; symlinks are not followed.
-pub fn files_under(base_dir: &Path) -> Vec<PathBuf> {
+/// directories are skipped; symlinks are not followed. Hidden directories
+/// below `base_dir` are skipped too, so a trashed copy
+/// (`~/.local/share/Trash`) never wins a relink.
+pub fn files_under(base_dir: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut dirs = std::collections::VecDeque::from([base_dir.to_path_buf()]);
     while let Some(dir) = dirs.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -327,13 +332,15 @@ pub fn files_under(base_dir: &Path) -> Vec<PathBuf> {
                 continue;
             };
             if file_type.is_dir() {
-                dirs.push_back(entry.path());
+                if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    dirs.push_back(entry.path());
+                }
             } else if file_type.is_file() {
                 files.push(entry.path());
             }
         }
     }
-    files
+    Some(files)
 }
 
 #[derive(Default)]
@@ -359,7 +366,7 @@ pub fn search(
     criteria: &Criteria,
     progress: &SearchProgress,
 ) -> Option<Vec<Vec<Match>>> {
-    let files = files_under(base_dir);
+    let files = files_under(base_dir, &progress.cancel)?;
     progress.total.store(files.len(), Ordering::Relaxed);
     let mut found: Vec<Vec<Match>> = vec![Vec::new(); references.len()];
     for path in files {

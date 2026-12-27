@@ -33,6 +33,7 @@ pub enum ExportDialogAction {
 
 pub struct ExportDialog {
     settings: ExportSettings,
+    remembered_custom_size: Option<(u32, u32)>,
     path_text: String,
     whole_timeline: bool,
     /// Kept aside while "Include audio" is off, so they can be restored.
@@ -41,9 +42,10 @@ pub struct ExportDialog {
     gpu_decoders: Vec<HwDevice>,
     /// `None` decodes on the CPU.
     decoder: Option<HwDevice>,
-    /// Switch to NVENC once its check passes, unless an encoder was picked
-    /// meanwhile (`ExportSettings::preferred` without blocking the UI).
-    nvenc_pending: bool,
+    /// Switch to the first `VideoCodec::preferred` whose check passes,
+    /// unless an encoder was picked meanwhile (`ExportSettings::preferred`
+    /// without blocking the UI).
+    encoder_pending: bool,
     /// File dialog opened on a separate thread (on the GNOME/Wayland event
     /// loop thread it marks the app as unresponsive).
     browsing: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
@@ -61,8 +63,9 @@ impl ExportDialog {
                 None => None,
             },
             gpu_decoders,
+            remembered_custom_size: settings.custom_size,
             settings,
-            nvenc_pending: false,
+            encoder_pending: false,
             whole_timeline: false,
             browsing: None,
         }
@@ -71,20 +74,34 @@ impl ExportDialog {
     /// With the settings of `ExportSettings::preferred`.
     pub fn preferred(output_path: PathBuf, gpu_decoders: Vec<HwDevice>) -> Self {
         let settings = ExportSettings::with_preferred_audio(output_path);
+        // Only Vulkan decoding keeps the frames on the GPU through the export.
+        let decoder = gpu_decoders
+            .iter()
+            .find(|device| matches!(device, HwDevice::Vulkan(_)))
+            .cloned();
         Self {
-            nvenc_pending: true,
+            encoder_pending: true,
+            decoder,
             ..Self::new(settings, gpu_decoders)
         }
     }
 
     /// Starts the encoders' checks; `true` while some is still running.
     fn poll_encoder_checks(&mut self) -> bool {
-        if self.nvenc_pending
-            && let Some(available) = VideoCodec::Nvenc.availability()
-        {
-            self.nvenc_pending = false;
-            if available {
-                self.settings.video = VideoSettings::for_codec(VideoCodec::Nvenc);
+        if self.encoder_pending {
+            // Stops at the first check still running: a later encoder must
+            // not win over an earlier one that is about to pass.
+            let checked = VideoCodec::preferred()
+                .iter()
+                .map(|codec| (codec, codec.availability()))
+                .find(|(_, available)| *available != Some(false));
+            match checked {
+                Some((_, None)) => {}
+                Some((&codec, _)) => {
+                    self.encoder_pending = false;
+                    self.settings.video = VideoSettings::for_codec(codec);
+                }
+                None => self.encoder_pending = false,
             }
         }
         // Not `any`: every check must start now, not one after the other.
@@ -205,17 +222,18 @@ impl ExportDialog {
                     "export.range_whole",
                     duration = format_duration(info.total_frames, fps)
                 ));
+                ui.label(t!("export.range_mark_hint"));
             }
         }
     }
 
     fn video_section(&mut self, ui: &mut egui::Ui, info: &TimelineInfo) {
         ui.strong("Video");
-        let video = &mut self.settings.video;
         egui::Grid::new("export_video_grid")
             .num_columns(2)
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
+                let video = &mut self.settings.video;
                 ui.label(t!("export.decoder"));
                 let mut items = vec![(None, "CPU".to_owned(), true)];
                 items.extend(self.gpu_decoders.iter().map(|device| {
@@ -265,7 +283,7 @@ impl ExportDialog {
                 );
                 if video.codec != before {
                     *video = VideoSettings::for_codec(video.codec);
-                    self.nvenc_pending = false;
+                    self.encoder_pending = false;
                 }
                 ui.end_row();
 
@@ -309,19 +327,66 @@ impl ExportDialog {
                 ui.end_row();
 
                 ui.label(t!("export.resolution"));
-                let scale = &mut self.settings.scale_percent;
+                let mut choice = self
+                    .settings
+                    .custom_size
+                    .is_none()
+                    .then_some(self.settings.scale_percent);
                 let size_label = |percent: u32| {
                     let mut probe = ExportSettings::new(PathBuf::new());
                     probe.scale_percent = percent;
                     let (w, h) = probe.output_size(info.resolution);
                     format!("{w}×{h} ({percent}%)")
                 };
-                let items: Vec<_> = ExportSettings::SCALE_CHOICES
+                let mut items: Vec<_> = ExportSettings::SCALE_CHOICES
                     .iter()
-                    .map(|percent| (*percent, size_label(*percent), true))
+                    .map(|percent| (Some(*percent), size_label(*percent), true))
                     .collect();
-                preview_combo(ui, "export_scale", scale, &items, None, None, None);
+                items.push((None, t!("export.custom_size").into_owned(), true));
+                preview_combo(ui, "export_scale", &mut choice, &items, None, None, None);
+                self.select_resolution(choice, info.resolution);
                 ui.end_row();
+
+                if let Some((width, height)) = &mut self.settings.custom_size {
+                    ui.label(t!("export.dimensions"));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(width)
+                                .range(ExportSettings::MIN_DIMENSION..=u32::MAX),
+                        );
+                        ui.label("×");
+                        ui.add(
+                            egui::DragValue::new(height)
+                                .range(ExportSettings::MIN_DIMENSION..=u32::MAX),
+                        );
+                    });
+                    ui.end_row();
+                    ui.label(t!("export.aspect_mode"));
+                    use vv_session::export::AspectMode;
+                    let items = [
+                        (AspectMode::Fit, t!("export.aspect_fit").into_owned(), true),
+                        (
+                            AspectMode::Fill,
+                            t!("export.aspect_fill").into_owned(),
+                            true,
+                        ),
+                        (
+                            AspectMode::Stretch,
+                            t!("export.aspect_stretch").into_owned(),
+                            true,
+                        ),
+                    ];
+                    preview_combo(
+                        ui,
+                        "export_aspect",
+                        &mut self.settings.aspect,
+                        &items,
+                        None,
+                        None,
+                        None,
+                    );
+                    ui.end_row();
+                }
 
                 ui.label(t!("export.frame_rate"));
                 ui.label(t!(
@@ -412,6 +477,22 @@ impl ExportDialog {
             });
     }
 
+    fn select_resolution(&mut self, choice: Option<u32>, timeline_size: (u32, u32)) {
+        if let Some(size) = self.settings.custom_size {
+            self.remembered_custom_size = Some(size);
+        }
+        match choice {
+            None => {
+                self.settings.custom_size =
+                    Some(*self.remembered_custom_size.get_or_insert(timeline_size))
+            }
+            Some(percent) => {
+                self.settings.custom_size = None;
+                self.settings.scale_percent = percent;
+            }
+        }
+    }
+
     fn export_range(&self, info: &TimelineInfo) -> std::ops::Range<FrameIdx> {
         match info.marks {
             Some((mark_in, mark_out)) if !self.whole_timeline => mark_in..mark_out,
@@ -434,10 +515,20 @@ impl ExportDialog {
         let path = validate_path(&self.path_text);
         let mut action = ExportDialogAction::None;
         let waits = info.waits_for_scan && self.settings.audio.is_some();
+        let valid_size = self.settings.valid_output_size(info.resolution);
+        if !valid_size {
+            ui.colored_label(
+                egui::Color32::RED,
+                t!(
+                    "export.error_dimensions",
+                    min = ExportSettings::MIN_DIMENSION
+                ),
+            );
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    path.is_ok() && !waits,
+                    path.is_ok() && !waits && valid_size,
                     egui::Button::new(t!("export.start")),
                 )
                 .clicked()

@@ -100,6 +100,23 @@ fn calls_are_answered_while_the_window_is_not_drawn() {
 }
 
 #[test]
+fn events_about_a_replaced_project_do_not_reach_the_ui() {
+    let (mut app, _handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let epoch = app.seen_epoch;
+    let failed = |error: &str| SessionEvent::OtioFailed {
+        job: 1,
+        error: error.into(),
+    };
+    shared.ui().events_for_ui = vec![(epoch, failed("current")), (epoch + 1, failed("other"))];
+
+    app.mcp_checkout();
+
+    assert!(app.project_error.unwrap().contains("current"));
+}
+
+#[test]
 fn get_state_reports_what_the_user_saw_last() {
     let (mut app, handle, ctx) = attached();
     let (timeline, clip) = solid_clip(&mut app);
@@ -175,9 +192,66 @@ fn a_project_replaced_by_the_agent_resets_the_editor() {
     assert_eq!(app.timeline_id, None, "the editor follows the new project");
 }
 
-fn video_file(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("vv-app-mcp-host");
-    std::fs::create_dir_all(&dir).unwrap();
+#[test]
+fn projects_the_agent_opens_and_saves_in_the_window_are_locked() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-lock");
+    let path_arg = |path: &Path| path.display().to_string();
+    let open = |path: &Path| {
+        ToolCall::OpenProject(vv_mcp::OpenProjectArgs {
+            path: path_arg(path),
+        })
+    };
+    let save = |path: &Path| {
+        ToolCall::SaveProject(vv_mcp::SaveProjectArgs {
+            path: Some(path_arg(path)),
+        })
+    };
+    let (taken, free) = (dir.join("taken.vvproj"), dir.join("free.vvproj"));
+    let mut elsewhere = Session::default();
+    elsewhere.save_to(&taken).unwrap();
+    let (mut app, handle, ctx) = attached();
+
+    for call in [open(&taken), save(&taken)] {
+        let refused = call_hidden(&mut app, &handle, &ctx, call).unwrap_err();
+        assert!(refused.0.contains("already open"), "{refused}");
+    }
+    assert!(call_hidden(&mut app, &handle, &ctx, save(&free)).is_ok());
+    assert!(elsewhere.open(&free).is_err());
+    assert!(call_hidden(&mut app, &handle, &ctx, open(&free)).is_ok());
+    assert!(elsewhere.open(&free).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_open_does_not_replace_a_project_opened_meanwhile() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-slow-open");
+    let (saved, slow) = (dir.join("saved.vvproj"), dir.join("slow.vvproj"));
+    Session::default().save_to(&saved).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+    let (mut app, handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(ToolCall::OpenProject(vv_mcp::OpenProjectArgs {
+        path: slow.display().to_string(),
+    }));
+    // Returns once the host is reading the pipe.
+    let mut pipe = std::fs::OpenOptions::new().write(true).open(&slow).unwrap();
+
+    app.mcp_checkout();
+    app.session.new_project();
+    let epoch = app.session.epoch();
+    app.mcp_checkin(&ctx);
+    std::io::Write::write_all(&mut pipe, &std::fs::read(&saved).unwrap()).unwrap();
+    drop(pipe);
+
+    let refused = wait(&mut reply, Duration::from_secs(30)).unwrap();
+    assert!(refused.unwrap_err().0.contains("another project"));
+    app.mcp_checkout();
+    assert_eq!(app.session.epoch(), epoch);
+}
+
+fn video_file(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-host");
     let path = dir.join(name);
     vv_media::test_support::ffmpeg(
         &[
@@ -192,7 +266,7 @@ fn video_file(name: &str) -> PathBuf {
         ],
         &path,
     );
-    path
+    (dir, path)
 }
 
 fn import(path: &Path) -> ToolCall {
@@ -203,7 +277,7 @@ fn import(path: &Path) -> ToolCall {
 
 #[test]
 fn an_agent_import_does_not_move_the_users_view() {
-    let path = video_file("hidden.mp4");
+    let (_dir_path, path) = video_file("hidden.mp4");
     let (mut app, handle, ctx) = attached();
     app.import_warnings = vec!["the user's".into()];
 
@@ -218,7 +292,7 @@ fn an_agent_import_does_not_move_the_users_view() {
 
 #[test]
 fn an_agent_import_is_answered_while_the_window_keeps_drawing() {
-    let path = video_file("drawn.mp4");
+    let (_dir_path, path) = video_file("drawn.mp4");
     let (mut app, handle, ctx) = attached();
     let mut reply = handle.submit(import(&path));
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -270,8 +344,7 @@ fn screenshot_answers_with_the_next_drawn_frame() {
 
 #[test]
 fn an_agent_export_shows_in_the_progress_window() {
-    let dir = std::env::temp_dir().join("vv-app-mcp-export");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-export");
     let (mut app, handle, ctx) = attached();
     let (timeline, _) = solid_clip(&mut app);
 
@@ -291,6 +364,17 @@ fn an_agent_export_shows_in_the_progress_window() {
 
     let job: vv_session::JobId = started.value["job_id"].as_str().unwrap().parse().unwrap();
     assert_eq!(app.export.as_ref().map(|e| e.job), Some(job));
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while app.session.has_running_jobs() {
+        assert!(Instant::now() < deadline, "export never finished");
+        app.poll_session(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.poll_session(&ctx);
+    let progress = app.export.as_ref().unwrap().progress.lock().unwrap();
+    assert!(progress.done);
+    assert!(progress.error.is_none(), "{:?}", progress.error);
 }
 
 #[test]

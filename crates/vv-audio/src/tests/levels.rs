@@ -69,6 +69,7 @@ fn normalize() -> AudioEffect {
         target_db: 0.0,
         mode: NormalizeMode::SamplePeak,
         set_level: SetLevel::Relative,
+        peak_ceiling_db: None,
     })
 }
 
@@ -315,5 +316,5 @@ fn a_plugin_free_timeline_key_does_not_change() {
     tl.tracks[0].mix.gain_db = -3.0;
     tl.tracks[0].mix.effects.push(compressor());
     tl.master.effects.push(normalize());
-    assert_eq!(key_of(&project, &tl), 9_592_979_620_447_192_468);
+    assert_eq!(key_of(&project, &tl), 5_678_666_963_351_267_222);
 }
