@@ -25,7 +25,7 @@ try {
     # The exe links the VC++ runtime dynamically and a fresh Windows may lack
     # it: its DLLs go next to the exe, as Microsoft allows for app-local use.
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    $vcruntime = & $vswhere -latest -products * -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
+    $vcruntime = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
         Select-Object -Last 1
     if (-not $vcruntime) { throw 'VC++ runtime DLLs not found in the Visual Studio install' }
     Copy-Item (Join-Path (Split-Path $vcruntime) '*.dll') $stage
