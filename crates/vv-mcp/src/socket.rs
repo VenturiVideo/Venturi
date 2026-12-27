@@ -29,16 +29,21 @@ fn socket_name(pid: u32) -> String {
     format!("mcp-{pid}.sock")
 }
 
-/// Pipes share one namespace: the user name keeps other users' editors apart.
+/// Pipes share one namespace: the SID keeps other users' editors apart,
+/// even when a local and a domain account share a user name.
 #[cfg(windows)]
-fn pipe_prefix() -> String {
-    format!("venturi-{}-", std::env::var("USERNAME").unwrap_or_default())
+fn pipe_prefix() -> std::io::Result<String> {
+    let sid = crate::pipe_security::current_user_sid()?;
+    Ok(format!("venturi-{sid}-"))
 }
 
 /// The pipes of this user's editors, by pid: a pipe goes away with its process.
 #[cfg(windows)]
 pub fn live_sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
-    live_pipes(dir, &pipe_prefix())
+    let Ok(prefix) = pipe_prefix() else {
+        return Vec::new();
+    };
+    live_pipes(dir, &prefix)
 }
 
 #[cfg(windows)]
@@ -121,7 +126,7 @@ impl SocketServer {
 
     #[cfg(windows)]
     pub fn start(handle: McpHandle) -> std::io::Result<Self> {
-        let name = format!("{}{}", pipe_prefix(), socket_name(std::process::id()));
+        let name = format!("{}{}", pipe_prefix()?, socket_name(std::process::id()));
         Self::start_at(handle, socket_dir().join(name))
     }
 
@@ -269,11 +274,25 @@ fn pipe_instance(
     unsafe { options.create_with_security_attributes_raw(path, security.as_raw()) }
 }
 
+/// A new pipe instance, retried until it works: one failed creation must not
+/// end the accept loop.
 #[cfg(windows)]
-fn next_instance(path: &Path) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
-    pipe_instance(path, false)
-        .inspect_err(|e| eprintln!("MCP pipe server stopped: no new instance: {e}"))
-        .ok()
+async fn next_instance(path: &Path) -> tokio::net::windows::named_pipe::NamedPipeServer {
+    let mut delay = std::time::Duration::from_millis(100);
+    let mut reported = false;
+    loop {
+        match pipe_instance(path, false) {
+            Ok(server) => return server,
+            Err(e) => {
+                if !reported {
+                    eprintln!("MCP pipe server: no new instance, retrying: {e}");
+                    reported = true;
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -285,21 +304,21 @@ async fn accept(
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     loop {
-        tokio::select! {
+        let connected = tokio::select! {
             _ = &mut stop => return,
-            connected = listener.connect() => if connected.is_err() {
-                // A client gone before the connect can leave the instance unusable.
-                let Some(next) = next_instance(&path) else { return };
-                listener = next;
-                continue;
-            },
-        }
-        // The connected instance is the client's stream; the next client needs a new one.
-        let Some(next) = next_instance(&path) else {
-            return;
+            connected = listener.connect() => connected,
+        };
+        // The next client needs a fresh instance; meanwhile the old one stays
+        // alive in `listener`, keeping the pipe name taken.
+        let next = tokio::select! {
+            _ = &mut stop => return,
+            next = next_instance(&path) => next,
         };
         let stream = std::mem::replace(&mut listener, next);
-        spawn_session(stream, handle.clone(), clients.clone());
+        // After a failed connect the instance may be unusable: drop it.
+        if connected.is_ok() {
+            spawn_session(stream, handle.clone(), clients.clone());
+        }
     }
 }
 

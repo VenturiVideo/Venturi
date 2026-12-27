@@ -52,6 +52,24 @@ impl ProcessUser {
     }
 }
 
+/// The SID of this process's user, as a string: a user name can be shared
+/// by a local and a domain account, a SID cannot.
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    let user = ProcessUser::current()?;
+    let mut sid_text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: a valid SID; the string is freed below.
+    if unsafe { ConvertSidToStringSidW(user.sid(), &mut sid_text) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
+    Ok(unsafe {
+        let len = (0..).take_while(|&i| *sid_text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
+        LocalFree(sid_text as HLOCAL);
+        sid
+    })
+}
+
 /// Security attributes whose DACL admits this user only: the default one
 /// also lets Everyone read.
 pub(crate) struct OwnerOnly {
@@ -61,19 +79,7 @@ pub(crate) struct OwnerOnly {
 
 impl OwnerOnly {
     pub(crate) fn new() -> io::Result<Self> {
-        let user = ProcessUser::current()?;
-        let mut sid_text: *mut u16 = std::ptr::null_mut();
-        // SAFETY: a valid SID; the string is freed below.
-        if unsafe { ConvertSidToStringSidW(user.sid(), &mut sid_text) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
-        let sid = unsafe {
-            let len = (0..).take_while(|&i| *sid_text.add(i) != 0).count();
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
-            LocalFree(sid_text as HLOCAL);
-            sid
-        };
+        let sid = current_user_sid()?;
         // Protected, so no inherited ACE widens it.
         let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})")
             .encode_utf16()

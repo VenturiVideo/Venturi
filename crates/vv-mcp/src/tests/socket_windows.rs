@@ -96,3 +96,62 @@ fn the_bridge_accepts_a_pipe_this_user_serves_only_under_its_own_pid() {
         assert_eq!(posing.kind(), std::io::ErrorKind::PermissionDenied);
     });
 }
+
+#[tokio::test]
+async fn next_instance_waits_until_the_pipe_is_free() {
+    let path = test_pipe(u32::MAX - 4);
+    let held = tokio::net::windows::named_pipe::ServerOptions::new()
+        .max_instances(1)
+        .create(&path)
+        .unwrap();
+
+    // `held` allows no other instance.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), next_instance(&path))
+            .await
+            .is_err()
+    );
+
+    drop(held);
+    let _next = tokio::time::timeout(std::time::Duration::from_secs(10), next_instance(&path))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_waiting_server_stops_at_once() {
+    let (handle, _inbox) = channel(|| {});
+    let path = test_pipe(u32::MAX - 5);
+    let runtime = new_runtime().unwrap();
+    // A pipe registers with the runtime that creates it.
+    let first = {
+        let _context = runtime.enter();
+        tokio::net::windows::named_pipe::ServerOptions::new()
+            .max_instances(1)
+            .create(&path)
+            .unwrap()
+    };
+    let accept_path = path.clone();
+    let server = serve(
+        path,
+        runtime,
+        first,
+        handle,
+        move |first, handle, clients, stop| accept(first, accept_path, handle, clients, stop),
+    )
+    .unwrap();
+
+    let _client = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(server.path())
+        .unwrap();
+    // The server must already be waiting for a new instance.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // The instance is never handed over, so the client is not counted.
+    assert_eq!(server.clients(), 0);
+
+    let stopping = std::time::Instant::now();
+    drop(server);
+    assert!(stopping.elapsed() < std::time::Duration::from_secs(5));
+}
