@@ -480,19 +480,20 @@ impl Session {
     /// Completes import `job` if it is the one waiting for a decision (a
     /// late answer may be about a replaced project): `Some(true)` reuses the
     /// pool media with the same file name, `Some(false)` imports them all,
-    /// `None` drops the import. The outcome comes from the next `tick`.
-    pub fn finish_otio_import(&mut self, job: JobId, reuse_existing: Option<bool>) {
-        let Some((_, merge)) = self.jobs.otio_merge.take_if(|(waiting, _)| *waiting == job) else {
-            return;
-        };
-        let event = match reuse_existing {
-            Some(reuse) => SessionEvent::OtioImported {
-                job,
-                result: self.merge_otio(merge, reuse),
-            },
+    /// `None` drops the import. Returns what was merged; the next `tick`
+    /// reports the outcome too, unless the project is replaced first.
+    pub fn finish_otio_import(
+        &mut self,
+        job: JobId,
+        reuse_existing: Option<bool>,
+    ) -> Option<OtioMerged> {
+        let (_, merge) = (self.jobs.otio_merge).take_if(|(waiting, _)| *waiting == job)?;
+        let merged = reuse_existing.map(|reuse| self.merge_otio(merge, reuse));
+        self.jobs.events.push(match merged.clone() {
+            Some(result) => SessionEvent::OtioImported { job, result },
             None => SessionEvent::OtioCancelled { job },
-        };
-        self.jobs.events.push(event);
+        });
+        merged
     }
 
     fn poll_otio(&mut self) {

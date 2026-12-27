@@ -317,3 +317,52 @@ fn an_import_cut_short_by_a_new_project_is_reported() {
         "the import was cancelled: another project was opened"
     );
 }
+
+#[test]
+fn a_merged_otio_import_is_reported_before_the_project_can_be_replaced() {
+    let dir = test_dir("otio-merged");
+    let clip = clip_file(&dir, "a.mp4");
+    let mut session = Session::default();
+    import(&mut session, &[&clip]);
+    let range = json!({
+        "OTIO_SCHEMA": "TimeRange.1",
+        "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": 25.0 },
+        "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": 10.0, "rate": 25.0 },
+    });
+    let otio = json!({
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": "Edit",
+        "tracks": { "OTIO_SCHEMA": "Stack.1", "children": [{
+            "OTIO_SCHEMA": "Track.1",
+            "kind": "Video",
+            "children": [{
+                "OTIO_SCHEMA": "Clip.1",
+                "source_range": range,
+                "media_reference": { "OTIO_SCHEMA": "ExternalReference.1", "target_url": "a.mp4" },
+            }],
+        }]},
+    });
+    let path = dir.join("edit.otio");
+    std::fs::write(&path, otio.to_string()).unwrap();
+    let call = ToolCall::ImportOtio(ImportOtioArgs {
+        path: path.display().to_string(),
+        reuse_existing_media: true,
+    });
+    let Dispatch::Deferred(pending) = dispatch(&mut session, call, Progress::default()) else {
+        panic!("expected a deferred call");
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let waiting = loop {
+        if let Some(event) = session.tick().pop() {
+            break event;
+        }
+        assert!(std::time::Instant::now() < deadline, "never read");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(matches!(waiting, SessionEvent::OtioNeedsDecision { .. }));
+
+    let result = pending.resolve(&mut session, &waiting);
+
+    assert!(result.unwrap().is_ok());
+    assert_eq!(session.project.timelines.len(), 1);
+}

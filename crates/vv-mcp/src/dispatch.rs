@@ -97,9 +97,9 @@ impl Pending {
                 },
                 SessionEvent::OtioNeedsDecision { job: waiting },
             ) if job == waiting => {
-                // Resolved by the `OtioImported` this produces.
-                session.finish_otio_import(*job, Some(*reuse_existing_media));
-                None
+                // Not left to `OtioImported`: another project may be opened first.
+                let merged = session.finish_otio_import(*job, Some(*reuse_existing_media))?;
+                Some(Ok(ToolOutput::json(otio_json(session, &merged))))
             }
             (Pending::Otio { job, .. }, SessionEvent::OtioFailed { job: failed, error })
                 if job == failed =>
