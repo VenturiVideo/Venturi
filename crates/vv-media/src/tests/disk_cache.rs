@@ -142,10 +142,14 @@ fn clearing_a_default_cache_protects_linked_folders() {
     assert!(result.is_err());
 
     std::fs::remove_file(&proxies).unwrap();
-    let unrelated = default_dir("documents");
-    std::fs::create_dir(&unrelated).unwrap();
-    symlink(&unrelated, &proxies).unwrap();
-    assert!(clear("proxies", &proxies).is_err());
+    let dedicated = default_dir("other-disk");
+    std::fs::create_dir(&dedicated).unwrap();
+    let proxy = dedicated.join("proxy.mp4");
+    std::fs::write(&proxy, b"x").unwrap();
+    symlink(&dedicated, &proxies).unwrap();
+    clear("proxies", &proxies).unwrap();
+    assert!(!proxy.exists());
+    assert!(proxies.is_symlink());
     std::fs::remove_file(&proxies).unwrap();
 
     std::fs::create_dir(&proxies).unwrap();

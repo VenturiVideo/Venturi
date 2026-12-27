@@ -151,9 +151,7 @@ pub fn clear(name: &str, dir: &Path) -> io::Result<()> {
     check_overlap(name, dir).map_err(io::Error::other)?;
     let owned = match std::fs::read_to_string(dir.join(MARKER)) {
         Ok(marker) => marker.trim() == name,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            dir == default_dir(name) && !dir.symlink_metadata()?.is_symlink()
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => dir == default_dir(name),
         Err(e) => return Err(e),
     };
     if !owned {
