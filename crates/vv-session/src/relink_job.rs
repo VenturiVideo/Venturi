@@ -3,11 +3,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
 use vv_core::{MediaId, MediaMeta};
-
-use crate::job_pool::JobPool;
 
 pub enum RelinkRequest {
     /// Media looked up by file name under `base_dir`; those still reachable
@@ -43,25 +41,24 @@ pub struct RelinkProgress {
 
 pub struct RelinkJob {
     pub progress: Arc<RelinkProgress>,
-    /// `None` if cancelled.
-    pub outcome: mpsc::Receiver<Option<RelinkOutcome>>,
+    pub handle: std::thread::JoinHandle<Option<RelinkOutcome>>,
 }
 
-/// Only one of the relinks sharing `pool` runs at a time.
-pub fn spawn(request: RelinkRequest, waker: crate::Waker, pool: &JobPool) -> RelinkJob {
+pub fn spawn(request: RelinkRequest, waker: crate::Waker) -> RelinkJob {
     let progress = Arc::new(RelinkProgress::default());
-    let outcome = pool.run_for_result(1, waker, {
+    let handle = std::thread::spawn({
         let progress = progress.clone();
-        move || run(request, &progress)
+        move || {
+            let outcome = run(request, &progress);
+            waker.wake();
+            outcome
+        }
     });
-    RelinkJob { progress, outcome }
+    RelinkJob { progress, handle }
 }
 
 /// `None` if cancelled.
 pub fn run(request: RelinkRequest, progress: &RelinkProgress) -> Option<RelinkOutcome> {
-    if progress.cancel.load(Ordering::Relaxed) {
-        return None;
-    }
     let (chosen, not_found) = match request {
         RelinkRequest::Chosen(chosen) => (chosen, None),
         RelinkRequest::ByName { base_dir, targets } => {

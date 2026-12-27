@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use vv_core::{
@@ -16,7 +15,6 @@ use vv_core::{
 use crate::Session;
 use crate::export::{ExportError, ExportProgress, ExportSettings};
 use crate::import_worker::ImportWorker;
-use crate::job_pool::JobPool;
 use crate::media_tree::MediaTree;
 use crate::relink_job::{self, RelinkOutcome, RelinkProgress, RelinkRequest};
 
@@ -125,9 +123,6 @@ pub(crate) struct Jobs {
     otio_merge: Option<(JobId, PendingOtioMerge)>,
     relink: Option<(JobId, relink_job::RelinkJob)>,
     export: Option<RunningExport>,
-    import_pool: JobPool,
-    otio_pool: JobPool,
-    relink_pool: JobPool,
     /// Every export of the session, readable after it ended.
     export_progress: HashMap<JobId, Arc<Mutex<ExportProgress>>>,
 }
@@ -146,7 +141,7 @@ struct RunningOtio {
     probed: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
-    result: mpsc::Receiver<Result<OtioImport, String>>,
+    handle: std::thread::JoinHandle<Result<OtioImport, String>>,
 }
 
 struct PendingOtioMerge {
@@ -358,7 +353,7 @@ impl Session {
             self.jobs.events.push(SessionEvent::ImportStarted { job });
             self.jobs.import = Some(RunningImport {
                 job,
-                worker: ImportWorker::spawn(paths, self.waker.clone(), &self.jobs.import_pool),
+                worker: ImportWorker::spawn(paths, self.waker.clone()),
                 folders,
                 imported: Vec::new(),
                 errors: Vec::new(),
@@ -405,9 +400,6 @@ impl Session {
         if let Some(running) = &jobs.otio {
             running.cancel.store(true, Ordering::Relaxed);
         }
-        for pool in [&jobs.import_pool, &jobs.otio_pool, &jobs.relink_pool] {
-            pool.discard_queued();
-        }
         jobs.import_step = None;
         for event in &mut jobs.events {
             match *event {
@@ -451,9 +443,13 @@ impl Session {
         let cancel = Arc::new(AtomicBool::new(false));
         let path = path.to_path_buf();
         let waker = self.waker.clone();
-        let result = self.jobs.otio_pool.run_for_result(1, waker, {
+        let handle = std::thread::spawn({
             let (probed, total, cancel) = (probed.clone(), total.clone(), cancel.clone());
-            move || read_otio(&path, &probed, &total, &cancel)
+            move || {
+                let result = read_otio(&path, &probed, &total, &cancel);
+                waker.wake();
+                result
+            }
         });
         self.jobs.otio = Some(RunningOtio {
             job,
@@ -461,7 +457,7 @@ impl Session {
             probed,
             total,
             cancel,
-            result,
+            handle,
         });
         Some(job)
     }
@@ -500,12 +496,19 @@ impl Session {
     }
 
     fn poll_otio(&mut self) {
+        if !self
+            .jobs
+            .otio
+            .as_ref()
+            .is_some_and(|r| r.handle.is_finished())
+        {
+            return;
+        }
         let Some(running) = self.jobs.otio.take() else {
             return;
         };
         let job = running.job;
-        match running.result.try_recv() {
-            Err(TryRecvError::Empty) => self.jobs.otio = Some(running),
+        match running.handle.join() {
             Ok(Ok(imported)) => {
                 let matches = self.media_with_same_name(&imported.project);
                 let merge = PendingOtioMerge {
@@ -529,7 +532,7 @@ impl Session {
                 .jobs
                 .events
                 .push(SessionEvent::OtioFailed { job, error }),
-            Err(TryRecvError::Disconnected) => self.jobs.events.push(SessionEvent::OtioFailed {
+            Err(_) => self.jobs.events.push(SessionEvent::OtioFailed {
                 job,
                 error: "panic".into(),
             }),
@@ -625,10 +628,7 @@ impl Session {
             return None;
         }
         let job = self.jobs.alloc();
-        self.jobs.relink = Some((
-            job,
-            relink_job::spawn(request, self.waker.clone(), &self.jobs.relink_pool),
-        ));
+        self.jobs.relink = Some((job, relink_job::spawn(request, self.waker.clone())));
         Some(job)
     }
 
@@ -643,17 +643,21 @@ impl Session {
     }
 
     fn poll_relink(&mut self) {
+        if !self
+            .jobs
+            .relink
+            .as_ref()
+            .is_some_and(|(_, j)| j.handle.is_finished())
+        {
+            return;
+        }
         let Some((job, running)) = self.jobs.relink.take() else {
             return;
         };
-        let end = match running.outcome.try_recv() {
-            Err(TryRecvError::Empty) => {
-                self.jobs.relink = Some((job, running));
-                return;
-            }
+        let end = match running.handle.join() {
             Ok(Some(outcome)) => self.apply_relink(outcome),
             Ok(None) => RelinkEnd::Cancelled,
-            Err(TryRecvError::Disconnected) => RelinkEnd::Failed,
+            Err(_) => RelinkEnd::Failed,
         };
         self.jobs
             .events
@@ -793,17 +797,13 @@ impl Session {
     }
 }
 
-/// Once `cancel` is set it reads and probes nothing more; the result is
-/// dropped anyway.
+/// Once `cancel` is set it probes nothing more; the result is dropped anyway.
 fn read_otio(
     path: &Path,
     probed: &AtomicUsize,
     total: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Result<OtioImport, String> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
     let value: serde_json::Value = std::fs::read_to_string(path)
         .map_err(vv_core::OtioError::from)
         .and_then(|text| Ok(serde_json::from_str(&text)?))

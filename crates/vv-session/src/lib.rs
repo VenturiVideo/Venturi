@@ -7,7 +7,6 @@ pub mod export;
 pub mod forced_relink;
 pub mod frame_provider;
 pub mod import_worker;
-pub mod job_pool;
 mod jobs;
 mod media_tree;
 mod project_lock;

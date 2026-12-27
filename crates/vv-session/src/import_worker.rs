@@ -4,13 +4,16 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use vv_core::MediaMeta;
 
-use crate::job_pool::JobPool;
-
 pub type ProbeResult = Result<MediaMeta, String>;
+
+struct Job {
+    index: usize,
+    path: PathBuf,
+}
 
 pub struct ImportWorker {
     rx: mpsc::Receiver<(usize, ProbeResult)>,
@@ -30,24 +33,47 @@ impl Drop for ImportWorker {
     }
 }
 
-/// How many files are probed at once, over all the workers sharing a `JobPool`.
-pub(crate) fn max_probes() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get())
-}
-
 impl ImportWorker {
-    pub fn spawn(paths: Vec<PathBuf>, waker: crate::Waker, pool: &JobPool) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
+    pub fn spawn(paths: Vec<PathBuf>, waker: crate::Waker) -> Self {
+        let (job_tx, job_rx) = mpsc::channel();
         let (result_tx, rx) = mpsc::channel();
-        let max_probes = max_probes();
-        for (index, path) in paths.iter().cloned().enumerate() {
-            let (result_tx, waker, cancel) = (result_tx.clone(), waker.clone(), cancel.clone());
-            pool.run(max_probes, move || {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let probed = vv_media::probe_media(&path).map_err(|e| e.to_string());
-                if result_tx.send((index, probed)).is_ok() {
+        for (index, path) in paths.iter().enumerate() {
+            let _ = job_tx.send(Job {
+                index,
+                path: path.clone(),
+            });
+        }
+        drop(job_tx);
+
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(paths.len().max(1));
+        for _ in 0..threads {
+            let job_rx = Arc::clone(&job_rx);
+            let result_tx = result_tx.clone();
+            let waker = waker.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let Ok(job) = ({
+                        let rx = job_rx.lock().unwrap();
+                        rx.recv()
+                    }) else {
+                        return;
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let probed = vv_media::probe_media(&job.path);
+                    if result_tx
+                        .send((job.index, probed.map_err(|e| e.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
                     waker.wake();
                 }
             });
