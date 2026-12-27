@@ -175,6 +175,35 @@ fn a_project_replaced_by_the_agent_resets_the_editor() {
     assert_eq!(app.timeline_id, None, "the editor follows the new project");
 }
 
+#[test]
+fn projects_the_agent_opens_and_saves_in_the_window_are_locked() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-lock");
+    let path_arg = |path: &Path| path.display().to_string();
+    let open = |path: &Path| {
+        ToolCall::OpenProject(vv_mcp::OpenProjectArgs {
+            path: path_arg(path),
+        })
+    };
+    let save = |path: &Path| {
+        ToolCall::SaveProject(vv_mcp::SaveProjectArgs {
+            path: Some(path_arg(path)),
+        })
+    };
+    let (taken, free) = (dir.join("taken.vvproj"), dir.join("free.vvproj"));
+    let mut elsewhere = Session::default();
+    elsewhere.save_to(&taken).unwrap();
+    let (mut app, handle, ctx) = attached();
+
+    for call in [open(&taken), save(&taken)] {
+        let refused = call_hidden(&mut app, &handle, &ctx, call).unwrap_err();
+        assert!(refused.0.contains("already open"), "{refused}");
+    }
+    assert!(call_hidden(&mut app, &handle, &ctx, save(&free)).is_ok());
+    assert!(elsewhere.open(&free).is_err());
+    assert!(call_hidden(&mut app, &handle, &ctx, open(&free)).is_ok());
+    assert!(elsewhere.open(&free).is_err());
+}
+
 fn video_file(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {
     let dir = vv_media::test_support::TempDir::new("vv-app-mcp-host");
     let path = dir.join(name);
