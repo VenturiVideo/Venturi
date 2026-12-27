@@ -304,8 +304,8 @@ struct VenturiApp {
     /// Path and content hash of the file the preview was opened on.
     preview_file: Option<(PathBuf, u64)>,
     preview_error: Option<String>,
-    /// Reopened on another file, with no frame of it yet: marking would go by
-    /// the old picture.
+    /// Opened on a file whose picture is not on screen yet: marking would go
+    /// by the old one.
     preview_awaiting_frame: bool,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
@@ -804,6 +804,7 @@ impl VenturiApp {
             return;
         }
         self.browsing_render_ahead = Some(self.spawn_browsing_render_ahead(item));
+        self.preview_awaiting_frame = true;
     }
 
     /// Reopens the preview on the media's current file, keeping the playhead
@@ -817,7 +818,6 @@ impl VenturiApp {
         self.browse_marks = marks;
         self.seek_browse(playhead);
         self.last_viewer_frame_kind = None;
-        self.preview_awaiting_frame = self.browsing_render_ahead.is_some();
     }
 
     /// An undone or redone relink changes the file under the preview.
@@ -1923,7 +1923,7 @@ impl VenturiApp {
         let Some(timeline) = self.session.project.timelines.get(timeline_id) else {
             return 0;
         };
-        if depth >= vv_core::MAX_COMPOUND_DEPTH {
+        if depth > vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
         let mut bytes = 0;
@@ -2202,6 +2202,11 @@ impl VenturiApp {
         }
     }
 
+    /// The viewer stays on its last frame for the whole export.
+    fn viewer_frozen(&self) -> bool {
+        self.preview_paused_for_export && self.video_texture_id.is_some()
+    }
+
     /// Composes `layers` and shows the resulting texture in the viewer, without
     /// readback. It does nothing without a shared device (tests).
     fn show_composited(
@@ -2210,8 +2215,7 @@ impl VenturiApp {
         output: vv_render::OutputFrame,
     ) {
         self.sync_compositor_precision();
-        // The viewer stays on its last frame for the whole export.
-        if self.preview_paused_for_export && self.video_texture_id.is_some() {
+        if self.viewer_frozen() {
             self.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
             return;
         }
@@ -2394,13 +2398,45 @@ impl VenturiApp {
         Some(frames.map(|f| slip_viewer::split_layers(f, source_size, timeline_size)))
     }
 
+    fn show_browsed_frame(&mut self) {
+        if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
+            self.last_viewer_frame_kind = None;
+        } else if let Some(frame) = self.browsing_video_frame() {
+            // Displayed at the native size even when decoded smaller:
+            // the viewer scale, and so the Auto divisor, must not
+            // depend on the divisor itself.
+            let native = self
+                .preview_meta
+                .as_ref()
+                .map(|m| (m.width, m.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((frame.width, frame.height));
+            let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
+            let layer = frame_provider::OwnedLayer {
+                content: frame_provider::OwnedContent::Video {
+                    source_size: native,
+                    frame,
+                },
+                transform: vv_core::Transform::default(),
+                opacity: 1.0,
+                filters: Vec::new(),
+                blend: vv_core::BlendMode::Normal,
+                masks: Vec::new(),
+            };
+            self.show_composited(vec![layer], output);
+        }
+        if self.preview_awaiting_frame {
+            self.last_viewer_frame_kind = None;
+        }
+    }
+
     /// The frame of the media pool preview at its playhead, if already
     /// decoded.
     fn browsing_video_frame(&mut self) -> Option<std::sync::Arc<vv_media::FrameYuv420>> {
         let (render_ahead, media_id) = self.browsing_render_ahead.as_ref()?;
         render_ahead.set_target(self.browse_playhead);
         let frame = render_ahead.get_frame(*media_id, self.browse_playhead);
-        if frame.is_some() {
+        if frame.is_some() && !self.viewer_frozen() {
             self.preview_awaiting_frame = false;
         }
         frame
@@ -5199,32 +5235,7 @@ impl VenturiApp {
             if media_offline {
                 self.last_viewer_frame_kind = Some(ViewerFrameKind::Offline);
             } else if self.browsing.is_some() {
-                if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
-                    self.last_viewer_frame_kind = None;
-                } else if let Some(frame) = self.browsing_video_frame() {
-                    // Displayed at the native size even when decoded smaller:
-                    // the viewer scale, and so the Auto divisor, must not
-                    // depend on the divisor itself.
-                    let native = self
-                        .preview_meta
-                        .as_ref()
-                        .map(|m| (m.width, m.height))
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                        .unwrap_or((frame.width, frame.height));
-                    let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
-                    let layer = frame_provider::OwnedLayer {
-                        content: frame_provider::OwnedContent::Video {
-                            source_size: native,
-                            frame,
-                        },
-                        transform: vv_core::Transform::default(),
-                        opacity: 1.0,
-                        filters: Vec::new(),
-                        blend: vv_core::BlendMode::Normal,
-                        masks: Vec::new(),
-                    };
-                    self.show_composited(vec![layer], output);
-                }
+                self.show_browsed_frame();
             } else if let Some(layers) = layers {
                 let output = self.viewer_output(&layers);
                 self.show_composited(layers, output);

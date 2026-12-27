@@ -530,6 +530,33 @@ fn collect_media_segments_recurses_into_a_compound_clips_nested_timeline() {
     assert_eq!(real[0].source_end, 29);
 }
 
+#[test]
+fn media_is_decoded_down_to_the_nesting_the_export_renders() {
+    let (mut project, mut root, real_media, compound_media) = project_with_compound_clip();
+    let mut item = compound_media;
+    // The fixture is one placement deep already.
+    for _ in 1..vv_core::MAX_COMPOUND_DEPTH {
+        let nested = project.timelines.insert(root.clone());
+        let mut outer = project.media_pool[item].clone();
+        outer.compound = Some(nested);
+        item = project.media_pool.insert(outer);
+        root.tracks[0].clips = vec![media_clip(1, item, 0, 40)];
+    }
+    let real = collect_media_segments(&project, &root, 10, 30);
+    assert_eq!(real.len(), 1);
+    assert_eq!(real[0].media_id, real_media);
+    let root_id = project.timelines.insert(root.clone());
+    assert!(shown_sizes(&project, root_id, 1.0).contains_key(&real_media));
+
+    let mut outer = project.media_pool[item].clone();
+    outer.compound = Some(root_id);
+    let too_deep = project.media_pool.insert(outer);
+    root.tracks[0].clips = vec![media_clip(1, too_deep, 0, 40)];
+    assert!(collect_media_segments(&project, &root, 10, 30).is_empty());
+    let root_id = project.timelines.insert(root);
+    assert!(shown_sizes(&project, root_id, 1.0).is_empty());
+}
+
 /// The nested segments are placed on the root timeline: the cache measures
 /// their distance from the root playhead, and the chunks interleave with the
 /// root's own media by that position.

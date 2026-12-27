@@ -4164,6 +4164,14 @@ fn browse_fixture(name: &str) -> (vv_media::test_support::TempDir, VenturiApp, M
     (dir, app, media_id)
 }
 
+fn wait_for_browsed_frame(app: &mut VenturiApp) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.browsing_video_frame().is_none() {
+        assert!(std::time::Instant::now() < deadline, "no frame decoded");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn space_plays_the_media_pool_preview_instead_of_leaving_it() {
     let (_dir, mut app, media_id) = browse_fixture("space.mp4");
@@ -4223,6 +4231,7 @@ fn preview_plays_the_media_audio_and_leaving_it_restores_the_timeline_mix() {
 fn in_out_marks_on_the_preview_trim_the_clip_dropped_on_the_timeline() {
     let (_dir, mut app, media_id) = browse_fixture("marks.mp4");
     app.seek_browse(10);
+    wait_for_browsed_frame(&mut app);
     app.mark_at_playhead(true);
     app.seek_browse(29);
     app.mark_at_playhead(false);
@@ -6040,11 +6049,45 @@ fn a_relinked_preview_cannot_be_marked_until_its_new_frame_arrives() {
     app.clear_out_point();
     assert_eq!(app.browse_marks, transport::MarkRange::default());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.browsing_video_frame().is_none() {
-        assert!(std::time::Instant::now() < deadline, "no frame decoded");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    wait_for_browsed_frame(&mut app);
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
+fn a_newly_opened_preview_cannot_be_marked_until_its_frame_arrives() {
+    let (dir, mut app, first) = browse_fixture("first.mp4");
+    wait_for_browsed_frame(&mut app);
+    let second_path = dir.join("second.mp4");
+    std::fs::copy(&app.session.project.media_pool[first].path, &second_path).unwrap();
+    let second = app.add_media_to_pool(second_path).unwrap();
+
+    app.preview_media(second);
+    app.seek_browse(10);
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    wait_for_browsed_frame(&mut app);
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
+fn a_viewer_frozen_by_the_export_neither_shows_nor_marks_a_new_preview() {
+    let (_dir, mut app, _) = browse_fixture("frozen.mp4");
+    app.video_texture_id = Some(egui::TextureId::User(0));
+    app.preview_paused_for_export = true;
+    app.seek_browse(10);
+    // Decoded, but the texture still holds the old picture.
+    wait_for_browsed_frame(&mut app);
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+    app.show_browsed_frame();
+    assert!(app.last_viewer_frame_kind.is_none());
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    app.preview_paused_for_export = false;
+    app.show_browsed_frame();
     app.mark_at_playhead(true);
     assert_eq!(app.browse_marks.mark_in, Some(10));
 }

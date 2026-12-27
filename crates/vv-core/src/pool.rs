@@ -10,8 +10,9 @@ use std::rc::Rc;
 
 use crate::edit::merge_ranges;
 use crate::{
-    ClipId, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MAX_COMPOUND_DEPTH, MediaFolder,
-    MediaId, MediaItem, Project, Timeline, TimelineId, Track, TrackKind, TransitionKind,
+    Clip, ClipId, ClipSource, Command, CommandLabel, FolderId, FrameIdx, MAX_COMPOUND_DEPTH,
+    MediaFolder, MediaId, MediaItem, Project, Timeline, TimelineId, Track, TrackKind,
+    TransitionKind,
 };
 
 /// Folders, timelines and media added to the project.
@@ -308,7 +309,7 @@ impl<'a> UsageWalk<'a> {
             self.cyclic = true;
             return total;
         }
-        if self.path.len() >= MAX_COMPOUND_DEPTH as usize {
+        if self.path.len() > MAX_COMPOUND_DEPTH as usize {
             return total;
         }
         let project = self.project;
@@ -317,22 +318,22 @@ impl<'a> UsageWalk<'a> {
         };
         self.path.push(timeline);
         for track in tracks.iter().filter(|t| kind.is_none_or(|k| k == t.kind)) {
-            let mut borrowed = borrowed_ranges(project, track, seen);
+            let mut crossed = crossing_usage(project, track, seen);
             for clip in &track.clips {
                 let ClipSource::Media(media) = clip.source else {
                     continue;
                 };
-                let mut ranges = borrowed.remove(&clip.id).unwrap_or_default();
-                ranges.extend(seen.iter().filter_map(|&(from, to)| {
-                    let start = clip.timeline_start.max(from);
-                    let end = clip.timeline_end().min(to);
-                    (start < end).then(|| {
+                let CrossingUsage { mut ranges, held } =
+                    crossed.remove(&clip.id).unwrap_or_default();
+                for &(from, to) in seen {
+                    let shown = clip.timeline_start.max(from)..clip.timeline_end().min(to);
+                    ranges.extend(subtract_ranges(shown, &held).into_iter().map(|part| {
                         (
-                            clip.picture_frame_at(start),
-                            clip.picture_frame_at(end - 1) + 1,
+                            clip.picture_frame_at(part.start),
+                            clip.picture_frame_at(part.end - 1) + 1,
                         )
-                    })
-                }));
+                    }));
+                }
                 if ranges.is_empty() {
                     continue;
                 }
@@ -361,18 +362,26 @@ impl<'a> UsageWalk<'a> {
     }
 }
 
-/// What the crossing transitions of `track` show, within its frames `seen`,
-/// past the trim of their clips, held on the edges of the media.
-fn borrowed_ranges(
+#[derive(Default)]
+struct CrossingUsage {
+    /// Source frames shown past the trim, or held by a Smooth Cut.
+    ranges: Vec<(FrameIdx, FrameIdx)>,
+    /// Timeline frames where a Smooth Cut holds a frame instead of playing.
+    held: Vec<Range<FrameIdx>>,
+}
+
+/// What the crossing transitions of `track` show of their clips, within its
+/// frames `seen`, held on the edges of the media.
+fn crossing_usage(
     project: &Project,
     track: &Track,
     seen: &[(FrameIdx, FrameIdx)],
-) -> HashMap<ClipId, Vec<(FrameIdx, FrameIdx)>> {
-    let mut ranges: HashMap<ClipId, Vec<(FrameIdx, FrameIdx)>> = HashMap::new();
+) -> HashMap<ClipId, CrossingUsage> {
+    let mut usage: HashMap<ClipId, CrossingUsage> = HashMap::new();
     let mut windows = Vec::new();
     // The audio mix ignores the crossings.
     if track.kind != TrackKind::Video {
-        return ranges;
+        return usage;
     }
     for crossing in &track.crossings {
         let Some((left, right)) = track.crossing_clips(crossing) else {
@@ -382,22 +391,28 @@ fn borrowed_ranges(
         // Where windows overlap `Track::crossing_at` shows the first crossing.
         let hidden = windows.len();
         windows.push(window.clone());
-        // A Smooth Cut only holds frames inside the trims.
-        if crossing.transition.kind == TransitionKind::SmoothCut {
-            continue;
-        }
         let cut = right.timeline_start;
         // Beyond the pair other clips are on screen.
         let start = window.start.max(left.timeline_start);
         let end = window.end.min(right.timeline_end());
+        if crossing.transition.kind == TransitionKind::SmoothCut {
+            let held = subtract_ranges(start..end, &windows[..hidden]);
+            let shown = held
+                .iter()
+                .any(|h| seen.iter().any(|&(from, to)| h.start < to && from < h.end));
+            for (clip, frame) in [(left, window.start), (right, window.end - 1)] {
+                let clip_usage = usage.entry(clip.id).or_default();
+                clip_usage.held.extend(held.iter().cloned());
+                if shown {
+                    let last = media_duration(project, clip).max(1) - 1;
+                    let source = clip.picture_frame_at(frame).clamp(0, last);
+                    clip_usage.ranges.push((source, source + 1));
+                }
+            }
+            continue;
+        }
         for (clip, borrowed) in [(left, cut..end), (right, start..cut)] {
-            let ClipSource::Media(media) = clip.source else {
-                continue;
-            };
-            let duration = project
-                .media_pool
-                .get(media)
-                .map_or(0, |item| item.meta.duration_frames);
+            let duration = media_duration(project, clip);
             if duration <= 0 {
                 continue;
             }
@@ -412,15 +427,27 @@ fn borrowed_ranges(
                     // gap would show there.
                     let first = (start - FrameIdx::from(start == cut)).max(from);
                     let last = (end - FrameIdx::from(end != cut)).min(to - 1);
-                    ranges
+                    usage
                         .entry(clip.id)
                         .or_default()
+                        .ranges
                         .push((source_at(first), source_at(last) + 1));
                 }
             }
         }
     }
-    ranges
+    usage
+}
+
+/// 0 for a generator, or a media no longer in the pool.
+fn media_duration(project: &Project, clip: &Clip) -> FrameIdx {
+    let ClipSource::Media(media) = clip.source else {
+        return 0;
+    };
+    project
+        .media_pool
+        .get(media)
+        .map_or(0, |item| item.meta.duration_frames)
 }
 
 fn subtract_ranges(range: Range<FrameIdx>, hidden: &[Range<FrameIdx>]) -> Vec<Range<FrameIdx>> {

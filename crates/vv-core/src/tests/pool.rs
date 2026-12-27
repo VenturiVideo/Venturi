@@ -608,9 +608,6 @@ fn crossings_that_show_nothing_past_the_trims_add_no_range() {
         assert_eq!(shown_ranges(project, left), vec![(20, 59)]);
         assert_eq!(shown_ranges(project, right), vec![(100, 139)]);
     };
-    let (project, media) = project_with_crossing(TransitionKind::SmoothCut, 200);
-    trimmed(&project, media);
-
     let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
     first_track(&mut project).clips[1].timeline_start += 1;
     trimmed(&project, media);
@@ -804,6 +801,47 @@ fn a_crossing_in_a_compound_counts_only_where_the_compound_shows_it() {
     assert_eq!(used_source_ranges(&project, outer, right), vec![(92, 103)]);
 }
 
+/// The window is `16..24`: it holds frame 16 of the left clip and 23 of the
+/// right one.
+#[test]
+fn a_smooth_cut_shows_only_the_frames_it_holds() {
+    let (mut project, [left, right]) = project_with_crossing(TransitionKind::SmoothCut, 200);
+    assert_eq!(shown_ranges(&project, left), vec![(20, 51), (52, 53)]);
+    assert_eq!(shown_ranges(&project, right), vec![(106, 107), (108, 139)]);
+
+    let inner = first_timeline(&project);
+    let inner_item = project
+        .media_pool
+        .iter()
+        .find(|(_, m)| m.compound == Some(inner))
+        .unwrap()
+        .0;
+    let mut empty = project.timelines[inner].clone();
+    empty.tracks = Vec::new();
+    for (seen, left_shown, right_shown) in [
+        ((18, 19), vec![(52, 53)], vec![(106, 107)]),
+        ((0, 16), vec![(20, 51)], vec![]),
+        ((24, 40), vec![], vec![(108, 139)]),
+    ] {
+        let outer = project.timelines.insert(empty.clone());
+        let part = media_clip(inner_item, seen.0, seen.1, 110);
+        place(&mut project, outer, TrackKind::Video, vec![part]);
+        assert_eq!(used_source_ranges(&project, outer, left), left_shown);
+        assert_eq!(used_source_ranges(&project, outer, right), right_shown);
+    }
+}
+
+#[test]
+fn a_smooth_cut_hidden_by_an_earlier_crossing_holds_nothing_there() {
+    let (mut project, [left, right]) = project_with_crossing(TransitionKind::Push, 200);
+    let track = first_track(&mut project);
+    let mut hidden = track.crossings[0].clone();
+    hidden.transition.kind = TransitionKind::SmoothCut;
+    track.crossings.push(hidden);
+    assert_eq!(shown_ranges(&project, left), vec![(20, 67)]);
+    assert_eq!(shown_ranges(&project, right), vec![(92, 139)]);
+}
+
 #[test]
 fn a_cycle_of_compounds_ends() {
     let mut n = nested();
@@ -835,7 +873,7 @@ fn placed_four_times_per_level(n: &mut Nested, levels: usize) -> TimelineId {
 
 #[test]
 fn deeply_shared_compounds_are_counted_without_walking_every_placement() {
-    let deepest = MAX_COMPOUND_DEPTH as usize - 1;
+    let deepest = MAX_COMPOUND_DEPTH as usize;
     let mut n = nested();
     let outermost = placed_four_times_per_level(&mut n, deepest);
     assert_eq!(

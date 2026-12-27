@@ -867,7 +867,7 @@ fn clipped_media_segments(
     depth: u32,
 ) -> Vec<(usize, WantedRange)> {
     let mut real = Vec::new();
-    if depth >= vv_core::MAX_COMPOUND_DEPTH {
+    if depth > vv_core::MAX_COMPOUND_DEPTH {
         return real;
     }
     for (track_index, clip) in timeline.visible_video_clips() {
@@ -1910,7 +1910,7 @@ fn shown_sizes_within(
     let Some(timeline) = project.timelines.get(timeline_id) else {
         return;
     };
-    if depth >= vv_core::MAX_COMPOUND_DEPTH {
+    if depth > vv_core::MAX_COMPOUND_DEPTH {
         return;
     }
     let (tw, th) = (
@@ -1929,7 +1929,7 @@ fn shown_sizes_within(
             continue;
         };
         if let Some(nested) = item.compound {
-            if depth + 1 < vv_core::MAX_COMPOUND_DEPTH && walked.insert(nested) {
+            if depth < vv_core::MAX_COMPOUND_DEPTH && walked.insert(nested) {
                 shown_sizes_within(project, nested, 1.0, depth + 1, walked, sizes);
             }
             continue;

@@ -293,7 +293,7 @@ pub struct MediaItem {
 
 /// Nesting limit for whoever walks into compound clips: a safety net
 /// against a cycle (`Project::would_create_a_cycle` prevents creating one),
-/// not a design limit.
+/// not a design limit. The outermost timeline does not count.
 pub const MAX_COMPOUND_DEPTH: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
