@@ -19,11 +19,32 @@ if (-not (Test-Path (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'))) {
 }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-$hasVc = (Test-Path $vswhere) -and
-    (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-if (-not $hasVc) {
-    Install-WingetPackage 'Microsoft.VisualStudio.2022.BuildTools' `
-        '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+$vcTools = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+
+# winget reports Build Tools as installed even without the C++ workload.
+function Find-VisualStudio {
+    if (-not (Test-Path $vswhere)) { return }
+    & $vswhere -latest @args -property installationPath
+}
+
+if (-not (Find-VisualStudio -products * -requires $vcTools)) {
+    $buildTools = Find-VisualStudio -products Microsoft.VisualStudio.Product.BuildTools -version '[17.0,18.0)'
+    if ($buildTools) {
+        # setup.exe needs elevation and has no --wait; 3010 means reboot required.
+        $installer = Start-Process (Join-Path (Split-Path $vswhere) 'setup.exe') `
+            -ArgumentList "modify --installPath `"$buildTools`" --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive --norestart" `
+            -Verb RunAs -Wait -PassThru
+        if ($installer.ExitCode -notin 0, 3010) {
+            throw "Visual Studio Installer failed ($($installer.ExitCode))"
+        }
+    }
+    else {
+        Install-WingetPackage 'Microsoft.VisualStudio.2022.BuildTools' `
+            '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    }
+    if (-not (Find-VisualStudio -products * -requires $vcTools)) {
+        throw 'Microsoft C++ build tools are still missing'
+    }
 }
 
 if (-not (Test-Path (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'))) {
