@@ -168,6 +168,25 @@ impl QueueLocks {
     }
 }
 
+fn separate_compute_family(families: &[vk::QueueFamilyProperties], graphics_family: u32) -> u32 {
+    let others = || {
+        (0..families.len() as u32).filter(|&i| {
+            i != graphics_family
+                && families[i as usize]
+                    .queue_flags
+                    .contains(vk::QueueFlags::COMPUTE)
+        })
+    };
+    others()
+        .find(|&i| {
+            !families[i as usize]
+                .queue_flags
+                .contains(vk::QueueFlags::GRAPHICS)
+        })
+        .or_else(|| others().next())
+        .unwrap_or(graphics_family)
+}
+
 /// Opens the adapter whose name contains `adapter_name` (else the default
 /// one) with Vulkan video decode. `None`, saying why on stderr, where it
 /// has none.
@@ -223,14 +242,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     let encode_video_caps = caps_of(encode_family);
     // wgpu always creates its queue on family 0.
     let graphics_family = 0;
-    let compute_family = (0..families.len() as u32)
-        .find(|&i| {
-            let flags = families[i as usize].queue_flags;
-            i != graphics_family
-                && flags.contains(vk::QueueFlags::COMPUTE)
-                && !flags.contains(vk::QueueFlags::GRAPHICS)
-        })
-        .unwrap_or(graphics_family);
+    let compute_family = separate_compute_family(&families, graphics_family);
 
     // FFmpeg uses the extension's image flags when the extension is there,
     // which are invalid without the feature.
@@ -1164,3 +1176,7 @@ impl Nv12Writer {
         unreachable!("no FrameImporter on macOS")
     }
 }
+
+#[cfg(test)]
+#[path = "tests/video_interop.rs"]
+mod tests;
