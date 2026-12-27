@@ -1771,6 +1771,40 @@ fn zero_copy_setup_drops_another_devices_shared_decoder() {
     assert_ne!(hw[0], foreign);
 }
 
+/// eframe uses wgpu's queue without its lock, so decoding must never need it.
+/// Skipped where the GPU has no other compute queue.
+#[test]
+fn preview_decode_stays_off_the_ui_queue() {
+    let separate = vv_render::video_interop::open(None)
+        .is_some_and(|v| v.handles.compute_family != v.handles.graphics_family);
+    if !separate {
+        eprintln!("no zero-copy decode with a compute queue of its own here: skipped");
+        return;
+    }
+    let shared = open_zero_copy(None).unwrap();
+    let clip = bench_clips().remove(0);
+    let device = shared.decoder.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // wgpu's queue is always the first of family 0.
+    shared.importer.queue_locks.lock(0, 0);
+    let decoding = std::thread::spawn(move || {
+        let mut decoder =
+            vv_media::Decoder::open_with(&clip, &[device], vv_media::HwPriority::Normal).unwrap();
+        decoder.set_keep_on_gpu(true);
+        let on_gpu = (0..10).all(|_| {
+            matches!(
+                decoder.next_any_frame(),
+                Ok(Some((_, vv_media::DecodedFrame::Gpu(_))))
+            )
+        });
+        let _ = tx.send(on_gpu);
+    });
+    let decoded = rx.recv_timeout(std::time::Duration::from_secs(10));
+    shared.importer.queue_locks.unlock(0, 0);
+    decoding.join().unwrap();
+    assert_eq!(decoded, Ok(true));
+}
+
 /// The whole export, its threads included, writes the same video with
 /// zero-copy decode as without. Skipped as the test above.
 #[test]
