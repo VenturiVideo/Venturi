@@ -31,6 +31,13 @@ To start from an existing project, add its path:
 `vv-app mcp /path/to/project.vvproj`. The agent saves with `save_project`.
 Nothing is saved automatically.
 
+A project is open in one place at a time: opening one that is open in a
+Venturi window, or saving over it, is an error. To work on it together, attach
+to the window. While a project is open, a hidden `.~lock.<name>#` file sits
+next to it; one left by a crash does no harm. This does not protect a project
+synced between two computers, one also open in a Venturi too old to know the
+lock, or one in a folder where the lock cannot be created.
+
 In other MCP clients, the server entry looks like this:
 
 ```json
@@ -115,7 +122,7 @@ While attached, the agent shares the window with you:
 | Tool | Notes |
 |---|---|
 | `new_project`, `open_project(path)` | Replace the open project |
-| `save_project(path?)` | Without `path`, saves to the current file |
+| `save_project(path?)` | Without `path`, saves to the current file. Atomic: the file is written next to the destination and renamed over it, so a failed save keeps the previous file and the project path; no client-side temp-and-rename is needed |
 | `import_media(paths)` | Answers once every file is probed, with ids and metadata; files already in the pool are reported with their existing ids |
 | `import_otio(path, reuse_existing_media?)` | Timelines from an OpenTimelineIO file (e.g. from DaVinci Resolve) |
 | `create_timeline(name, from_media?, fps?, resolution?)` | Tracks V1 and A1. Format taken from `from_media`, or given; default 25 fps, 1920×1080 |

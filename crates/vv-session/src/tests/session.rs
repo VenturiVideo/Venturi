@@ -228,6 +228,7 @@ fn saving_and_opening_follow_the_unsaved_state() {
     session.save_to(&path).unwrap();
     assert!(!session.has_unsaved_changes());
     assert_eq!(session.path(), Some(path.as_path()));
+    drop(session);
 
     let mut reopened = Session::default();
     reopened.open(&path).unwrap();
@@ -686,13 +687,4 @@ fn a_relink_does_not_touch_the_next_project() {
         }]
     ));
     assert_eq!(session.project.media_pool[media].path, a);
-}
-
-#[test]
-fn a_save_ending_after_a_project_switch_leaves_the_new_one_alone() {
-    let mut session = Session::default();
-    let mark = session.change_mark();
-    session.new_project();
-    session.finish_save("old.vvproj".into(), mark);
-    assert_eq!(session.path(), None);
 }

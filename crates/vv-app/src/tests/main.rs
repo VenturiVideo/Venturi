@@ -2990,6 +2990,26 @@ fn select_clips_from_playhead_skips_the_ones_that_already_ended() {
 }
 
 #[test]
+fn select_clips_from_playhead_takes_the_markers_from_there_on() {
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 100);
+    for frame in [10, 25, 60] {
+        app.timeline_state.playhead = frame;
+        app.add_marker_at_playhead();
+    }
+    let timeline_id = app.timeline_id.unwrap();
+    let markers = &app.session.project.timelines[timeline_id].markers;
+    let expected: BTreeSet<_> = markers[1..].iter().map(|m| m.id).collect();
+
+    app.timeline_state.playhead = 25;
+    app.select_clips_from_playhead();
+    assert_eq!(app.timeline_state.selected_markers(), Some(&expected));
+
+    app.select_all_clips();
+    assert_eq!(app.timeline_state.selected_markers(), None);
+}
+
+#[test]
 fn split_at_playhead_cuts_only_selected_clips() {
     let mut app = VenturiApp::default();
     let video_id = make_timeline_with_clip(&mut app, 0, 0, 20);
@@ -3993,6 +4013,7 @@ fn dropping_a_project_opens_it_after_the_unsaved_changes_question() {
     let mut saved = VenturiApp::default();
     saved.create_timeline("Dropped".into(), vv_core::Rational::new(25, 1), (64, 48));
     saved.save_project_to(&project_path);
+    drop(saved);
 
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 10);
@@ -4547,6 +4568,7 @@ fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     // A "new" project in memory (another clip, another
     // selection/playhead): loading must replace everything, not
     // merge.
+    drop(app);
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 999);
     app.timeline_state.playhead = 42;
