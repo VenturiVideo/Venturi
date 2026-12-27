@@ -74,13 +74,13 @@ impl Session {
 
     /// Writes the file again when only `project.view` changed since the
     /// last save. With unsaved edits it does nothing: saving the view would
-    /// save them too.
+    /// save them too. Fails where the file cannot be saved atomically.
     pub fn save_view(&mut self) -> Result<(), PersistenceError> {
         if self.has_unsaved_changes() || self.project.view == self.saved_view {
             return Ok(());
         }
         match self.path.clone() {
-            Some(path) => self.save_to(&path),
+            Some(path) => self.save_with(&path, vv_core::save_project_atomically),
             None => Ok(()),
         }
     }
@@ -152,7 +152,9 @@ impl Session {
         }
         if previous != self.path {
             // Another path to the same file: it now holds the older copy.
-            if self.path.as_deref().is_some_and(|p| same_file(p, &path)) {
+            // The paths tell when it could not be locked.
+            if lock.is_same(&self.lock) || self.path.as_deref().is_some_and(|p| same_file(p, &path))
+            {
                 self.saved_generation = mark.generation;
             }
             return;
@@ -167,8 +169,16 @@ impl Session {
     }
 
     pub fn save_to(&mut self, path: &Path) -> Result<(), PersistenceError> {
+        self.save_with(path, vv_core::save_project)
+    }
+
+    fn save_with(
+        &mut self,
+        path: &Path,
+        write: fn(&Project, &Path) -> Result<(), PersistenceError>,
+    ) -> Result<(), PersistenceError> {
         let lock = self.lock_project(path)?;
-        vv_core::save_project(&self.project, path)?;
+        write(&self.project, path)?;
         self.path = Some(path.to_path_buf());
         self.lock = lock;
         self.mark_saved();

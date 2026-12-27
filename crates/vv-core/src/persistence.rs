@@ -4,6 +4,7 @@ use crate::model::Project;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Names each save's temp file, so two saves of one project never share it.
@@ -26,6 +27,25 @@ pub enum PersistenceError {
 /// Except where replacing the file is not allowed or would change who can
 /// access it: there it is overwritten in place.
 pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceError> {
+    save(project, path, overwrite)
+}
+
+/// Like `save_project`, but fails instead of overwriting in place: for
+/// changes not worth putting the file at risk.
+pub fn save_project_atomically(project: &Project, path: &Path) -> Result<(), PersistenceError> {
+    save(
+        project,
+        path,
+        |_, _| Err(ErrorKind::PermissionDenied.into()),
+    )
+}
+
+/// `in_place` writes the file where it cannot be replaced.
+fn save(
+    project: &Project,
+    path: &Path,
+    in_place: fn(File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), PersistenceError> {
     let contents = ron::ser::to_string_pretty(project, ron::ser::PrettyConfig::default())?;
     let contents = contents.as_bytes();
     let target = resolve_links(path);
@@ -45,7 +65,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
         Err(e) => {
             return match existing {
                 Some(existing) if e.kind() == ErrorKind::PermissionDenied => {
-                    Ok(overwrite(existing, contents)?)
+                    Ok(in_place(existing, contents)?)
                 }
                 _ => Err(e.into()),
             };
@@ -56,7 +76,7 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
     {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return Ok(overwrite(existing, contents)?);
+        return Ok(in_place(existing, contents)?);
     }
     let written = write_synced(file, contents).and_then(|()| std::fs::rename(&tmp, &target));
     if let Err(e) = written {
@@ -119,7 +139,7 @@ fn copy_access(from: &File, to: &File) -> bool {
     use std::os::unix::fs::{MetadataExt, fchown};
     let access = |file: &File| {
         let m = file.metadata()?;
-        std::io::Result::Ok((m.uid(), m.gid(), m.mode(), acl(file)))
+        std::io::Result::Ok((m.uid(), m.gid(), m.mode(), acl(file)?))
     };
     let Ok(wanted) = access(from) else {
         return false;
@@ -141,8 +161,11 @@ fn copy_access(_from: &File, _to: &File) -> bool {
 const ACL: &str = "system.posix_acl_access";
 
 #[cfg(target_os = "linux")]
-fn acl(file: &File) -> Option<Vec<u8>> {
-    xattr::FileExt::get_xattr(file, ACL).ok().flatten()
+fn acl(file: &File) -> std::io::Result<Option<Vec<u8>>> {
+    match xattr::FileExt::get_xattr(file, ACL) {
+        Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+        acl => acl,
+    }
 }
 
 /// Without an `acl`, removes the one inherited from the folder.
@@ -156,8 +179,8 @@ fn set_acl(file: &File, acl: Option<&[u8]>) {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn acl(_file: &File) -> Option<Vec<u8>> {
-    None
+fn acl(_file: &File) -> std::io::Result<Option<Vec<u8>>> {
+    Ok(None)
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -170,6 +193,10 @@ fn write_synced(mut file: File, contents: &[u8]) -> std::io::Result<()> {
 
 /// Writes over `file`, open at its start.
 fn overwrite(mut file: File, contents: &[u8]) -> std::io::Result<()> {
+    // The window and an agent can save at once: one after the other, or the
+    // file would mix the two.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock();
     file.write_all(contents)?;
     file.set_len(contents.len() as u64)?;
     file.sync_all()

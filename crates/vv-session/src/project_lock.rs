@@ -30,6 +30,11 @@ impl Drop for Held {
 }
 
 impl ProjectLock {
+    /// Both are the lock of one file.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        matches!((&self.0, &other.0), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
     /// `current` is returned again if it is already the lock of `path`.
     pub(crate) fn acquire(path: &Path, current: &Self) -> Result<Self, PersistenceError> {
         let Some(project) = real_path(path) else {
