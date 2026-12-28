@@ -38,6 +38,7 @@ pub enum ToolCall {
     SetTransition(SetTransitionArgs),
     RenderFrame(RenderFrameArgs),
     GetAudioLevels(AudioLevelsArgs),
+    MeasureLoudness(MeasureLoudnessArgs),
     Transcribe(TranscribeArgs),
     FindSilences(FindSilencesArgs),
     CutWords(CutWordsArgs),
@@ -86,6 +87,7 @@ impl ToolCall {
             ToolCall::SetTransition(_) => "set_transition",
             ToolCall::RenderFrame(_) => "render_frame",
             ToolCall::GetAudioLevels(_) => "get_audio_levels",
+            ToolCall::MeasureLoudness(_) => "measure_loudness",
             ToolCall::Transcribe(_) => "transcribe",
             ToolCall::FindSilences(_) => "find_silences",
             ToolCall::CutWords(_) => "cut_words",
@@ -114,6 +116,7 @@ impl ToolCall {
                 | ToolCall::GetMarkers(_)
                 | ToolCall::RenderFrame(_)
                 | ToolCall::GetAudioLevels(_)
+                | ToolCall::MeasureLoudness(_)
                 | ToolCall::Transcribe(_)
                 | ToolCall::ExportStatus(_)
                 | ToolCall::CancelExport(_)
@@ -787,6 +790,17 @@ pub struct AudioLevelsArgs {
     /// call.
     #[serde(default)]
     pub window: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct MeasureLoudnessArgs {
+    pub timeline_id: String,
+    /// First frame, default 0.
+    #[serde(default)]
+    pub start: Option<i64>,
+    /// Frame after the last one, default the end of the timeline.
+    #[serde(default)]
+    pub end: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
