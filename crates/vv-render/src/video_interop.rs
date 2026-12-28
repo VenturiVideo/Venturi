@@ -9,6 +9,7 @@
 
 use ash::vk;
 use ash::vk::Handle;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "macos"))]
@@ -136,35 +137,57 @@ impl QueueLock {
 /// never for long.
 pub(crate) static WGPU_QUEUE: QueueLock = QueueLock::new();
 
-/// The lock of each queue of a `VideoDevice`: wgpu's is `WGPU_QUEUE`.
+/// The lock of each queue of a `VideoDevice`, one per family: wgpu's is
+/// `WGPU_QUEUE`.
 pub struct QueueLocks {
     wgpu_family: u32,
-    others: Mutex<std::collections::HashMap<(u32, u32), Arc<QueueLock>>>,
+    others: BTreeMap<u32, QueueLock>,
 }
 
 impl QueueLocks {
-    fn get(&self, family: u32, index: u32) -> Arc<QueueLock> {
-        let mut others = self.others.lock().unwrap();
-        others
-            .entry((family, index))
-            .or_insert_with(|| Arc::new(QueueLock::new()))
-            .clone()
-    }
-
-    pub fn lock(&self, family: u32, index: u32) {
-        if (family, index) == (self.wgpu_family, 0) {
-            WGPU_QUEUE.lock();
-        } else {
-            self.get(family, index).lock();
+    fn new(wgpu_family: u32, families: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            wgpu_family,
+            others: families
+                .into_iter()
+                .filter(|&f| f != wgpu_family)
+                .map(|f| (f, QueueLock::new()))
+                .collect(),
         }
     }
 
-    pub fn unlock(&self, family: u32, index: u32) {
-        if (family, index) == (self.wgpu_family, 0) {
-            WGPU_QUEUE.unlock();
+    fn get(&self, family: u32) -> &QueueLock {
+        if family == self.wgpu_family {
+            &WGPU_QUEUE
         } else {
-            self.get(family, index).unlock();
+            &self.others[&family]
         }
+    }
+
+    pub fn lock(&self, family: u32) {
+        self.get(family).lock();
+    }
+
+    pub fn unlock(&self, family: u32) {
+        self.get(family).unlock();
+    }
+
+    /// Keeps every queue of the device idle, even one never used yet, for
+    /// what waits on the whole device (`vkDeviceWaitIdle`).
+    pub fn lock_all(&self) -> AllQueues<'_> {
+        WGPU_QUEUE.lock();
+        self.others.values().for_each(QueueLock::lock);
+        AllQueues(self)
+    }
+}
+
+/// Every queue of a device, locked until dropped.
+pub struct AllQueues<'a>(&'a QueueLocks);
+
+impl Drop for AllQueues<'_> {
+    fn drop(&mut self) {
+        self.0.others.values().for_each(QueueLock::unlock);
+        WGPU_QUEUE.unlock();
     }
 }
 
@@ -561,10 +584,16 @@ impl FrameImporter {
         let hal_device = unsafe { video.device.as_hal::<Vulkan>() }.unwrap();
         let family = hal_device.queue_family_index();
         Self {
-            queue_locks: Arc::new(QueueLocks {
-                wgpu_family: family,
-                others: Default::default(),
-            }),
+            queue_locks: Arc::new(QueueLocks::new(
+                family,
+                [
+                    Some(video.handles.compute_family),
+                    Some(video.handles.decode_family),
+                    video.handles.encode_family,
+                ]
+                .into_iter()
+                .flatten(),
+            )),
             decode_exclusion: None,
             device: video.device.clone(),
             queue: video.queue.clone(),

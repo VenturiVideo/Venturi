@@ -5411,6 +5411,15 @@ fn main() -> eframe::Result<()> {
         }
         .into(),
     };
+    // Reconfiguring the surface waits for the whole device: a submit from
+    // another thread meanwhile panics, or hangs the driver (#247).
+    let surface_configure_callback = zero_copy.as_ref().map(|device| {
+        let locks = device.importer.queue_locks.clone();
+        std::sync::Arc::new(move |configure: &mut dyn FnMut()| {
+            let _queues = locks.lock_all();
+            configure();
+        }) as std::sync::Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>
+    });
     let zero_copy = zero_copy.map(|device| {
         let gpu = device.adapter.get_info();
         render_ahead::ZeroCopy {
@@ -5425,6 +5434,7 @@ fn main() -> eframe::Result<()> {
         viewport,
         wgpu_options: eframe::WgpuConfiguration {
             wgpu_setup,
+            surface_configure_callback,
             ..Default::default()
         },
         ..Default::default()
