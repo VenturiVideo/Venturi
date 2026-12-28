@@ -25,6 +25,8 @@ pub(crate) const PROJECT_CHANNELS: u16 = 2;
 const RENDER_AHEAD_FRAMES: usize = 8;
 /// Mixed audio chunks (a few seconds each) ready ahead of the encoder.
 const AUDIO_AHEAD_CHUNKS: usize = 2;
+/// Encoded audio, in batches of a second, ready ahead of the muxer.
+const AUDIO_AHEAD_BATCHES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AspectMode {
@@ -646,7 +648,6 @@ pub fn export_timeline(
         .audio
         .as_ref()
         .filter(|_| timeline.has_audio_clips());
-    let has_audio_track = audio_settings.is_some();
 
     let (out_w, out_h) = settings.output_size(timeline.resolution);
     // Compound decode and composition must share the same GPU device. The
@@ -723,19 +724,28 @@ pub fn export_timeline(
     }
     let compositor = &compositor;
     std::thread::scope(|scope| {
-        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(AUDIO_AHEAD_CHUNKS);
-        let audio_mix = has_audio_track.then(|| {
+        // The AAC encoder has a thread of its own: on the video encoder's, a
+        // slow one (FFmpeg 9.1's `twoloop`) held the whole export back.
+        let audio_packets = encoder.take_audio().map(|audio_encoder| {
+            let (mix_tx, mix_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(AUDIO_AHEAD_CHUNKS);
             let samples = audio_samples(timeline, range.clone());
-            // Stops once the encoder side is gone.
-            scope.spawn(move || {
+            // Stops once the AAC thread is gone.
+            let mix = scope.spawn(move || {
                 let levels = &mut LevelCache::on_disk();
                 render_offline(project, timeline, samples, levels, |chunk| {
-                    match audio_tx.send(chunk.to_vec()) {
+                    match mix_tx.send(chunk.to_vec()) {
                         Ok(()) => ControlFlow::Continue(()),
                         Err(_) => ControlFlow::Break(()),
                     }
                 })
-            })
+            });
+            let (packets_tx, packets_rx) = std::sync::mpsc::sync_channel(AUDIO_AHEAD_BATCHES);
+            // Stops once the muxer side is gone.
+            scope.spawn(move || {
+                let mixed = || mix.join().expect("audio mix thread panicked");
+                encode_audio(audio_encoder, mix_rx, mixed, &packets_tx);
+            });
+            packets_rx
         });
 
         let decode_exclusion = importer.as_ref().and_then(|i| i.decode_exclusion.clone());
@@ -800,10 +810,9 @@ pub fn export_timeline(
         // The audio must be written along with the video: all of it after the video and
         // the muxer keeps the whole video in RAM and the interleaving becomes
         // quadratic (minutes on a timeline of a few minutes).
-        let mut audio = audio_mix
-            .is_some()
-            .then(|| AudioInterleaver::new(timeline, range.start, audio_rx));
-        let encoded = range.clone().try_for_each(|frame| {
+        let mut audio = audio_packets.map(AudioInterleaver::new);
+        let fps = timeline.fps.as_f64();
+        range.clone().try_for_each(|frame| {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ExportError::Cancelled);
             }
@@ -820,7 +829,7 @@ pub fn export_timeline(
             .map_err(ExportError::failed)?;
             drop(composed);
             if let Some(audio) = &mut audio {
-                audio.write_until(&mut encoder, frame + 1)?;
+                audio.write_until(&mut encoder, (frame - range.start + 1) as f64 / fps)?;
             }
 
             let copy = encoder.upload_time() - uploaded;
@@ -832,14 +841,11 @@ pub fn export_timeline(
                 p.startup = Some(p.elapsed);
             }
             Ok(())
-        });
-        drop(audio);
-        let mixed = match audio_mix {
-            Some(handle) => handle.join().expect("audio mix thread panicked"),
+        })?;
+        match &mut audio {
+            Some(audio) => audio.write_until(&mut encoder, f64::INFINITY),
             None => Ok(()),
-        };
-        // A mix that failed stops the encoder too: its error is the cause.
-        mixed.and(encoded)
+        }
     })?;
 
     encoder.finish().map_err(ExportError::failed)?;
@@ -1039,61 +1045,68 @@ fn compose_for_encoder(
     finish(&[layer])
 }
 
-/// Writes the audio mix to the encoder as it arrives, aligned to the video
-/// frames: all of it after the video and the muxer would keep the whole
+type AudioBatch = Result<Vec<vv_media::AudioPacket>, ExportError>;
+
+/// Encodes the `mix` chunks into `packets` until they end; `mixed` then says
+/// whether the mix is complete. An error is the last thing sent.
+fn encode_audio(
+    mut encoder: vv_media::AudioEncoder,
+    mix: std::sync::mpsc::Receiver<Vec<f32>>,
+    mixed: impl FnOnce() -> Result<(), ExportError>,
+    packets: &std::sync::mpsc::SyncSender<AudioBatch>,
+) {
+    let second = PROJECT_SAMPLE_RATE as usize * PROJECT_CHANNELS as usize;
+    for chunk in mix {
+        for samples in chunk.chunks(second) {
+            let batch = encoder.encode(samples).map_err(ExportError::failed);
+            let failed = batch.is_err();
+            if packets.send(batch).is_err() || failed {
+                return;
+            }
+        }
+    }
+    let last = mixed().and_then(|()| encoder.finish().map_err(ExportError::failed));
+    // Fails only if the muxer side has already stopped.
+    let _ = packets.send(last);
+}
+
+/// Writes the audio packets to the muxer as they arrive, aligned to the video
+/// frames: all of them after the video and the muxer would keep the whole
 /// video in RAM.
 struct AudioInterleaver {
-    chunks: std::sync::mpsc::Receiver<Vec<f32>>,
-    chunk: Vec<f32>,
-    /// Of `chunk`, already written.
-    taken: usize,
-    written: usize,
-    fps: f64,
-    start_sample: u64,
+    batches: std::sync::mpsc::Receiver<AudioBatch>,
+    batch: std::iter::Peekable<std::vec::IntoIter<vv_media::AudioPacket>>,
 }
 
 impl AudioInterleaver {
-    fn new(
-        timeline: &Timeline,
-        start_frame: FrameIdx,
-        chunks: std::sync::mpsc::Receiver<Vec<f32>>,
-    ) -> Self {
-        let fps = timeline.fps.as_f64();
+    fn new(batches: std::sync::mpsc::Receiver<AudioBatch>) -> Self {
         Self {
-            chunks,
-            chunk: Vec::new(),
-            taken: 0,
-            written: 0,
-            fps,
-            start_sample: timeline_frame_to_sample(start_frame, fps, PROJECT_SAMPLE_RATE),
+            batches,
+            batch: Vec::new().into_iter().peekable(),
         }
     }
 
-    /// Writes the samples up to the start of `frame` (exclusive), waiting
-    /// for the mix to get there.
+    /// Writes the packets that start before `end_secs` of the output, waiting
+    /// for the audio encoder to get there.
     fn write_until(
         &mut self,
         encoder: &mut vv_media::Encoder,
-        frame: FrameIdx,
+        end_secs: f64,
     ) -> Result<(), ExportError> {
-        let end_sample = timeline_frame_to_sample(frame, self.fps, PROJECT_SAMPLE_RATE);
-        let end = (end_sample - self.start_sample) as usize * PROJECT_CHANNELS as usize;
-        while self.written < end {
-            if self.taken == self.chunk.len() {
-                let Ok(chunk) = self.chunks.recv() else {
-                    return Err(ExportError::failed("the audio mix stopped early"));
-                };
-                self.chunk = chunk;
-                self.taken = 0;
+        loop {
+            while let Some(packet) = self.batch.next_if(|p| p.start_secs() < end_secs) {
+                encoder
+                    .write_audio_packet(packet)
+                    .map_err(ExportError::failed)?;
             }
-            let count = (end - self.written).min(self.chunk.len() - self.taken);
-            encoder
-                .write_audio_samples(&self.chunk[self.taken..self.taken + count])
-                .map_err(ExportError::failed)?;
-            self.taken += count;
-            self.written += count;
+            if self.batch.peek().is_some() {
+                return Ok(());
+            }
+            match self.batches.recv() {
+                Ok(batch) => self.batch = batch?.into_iter().peekable(),
+                Err(_) => return Ok(()),
+            }
         }
-        Ok(())
     }
 }
 

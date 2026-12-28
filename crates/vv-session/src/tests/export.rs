@@ -1926,3 +1926,117 @@ fn a_scan_blocks_an_export_whose_compound_holds_an_enabled_plugin() {
     assert!(scan_blocks_export(true, &project, outer, true));
     assert!(!scan_blocks_export(false, &project, outer, true));
 }
+
+/// A second of audio per 25 frames of video, longer than the queues between
+/// the export threads.
+fn long_audio_project(dir: &TempDir, missing: bool) -> (Project, TimelineId) {
+    const FRAMES: FrameIdx = 25 * 40;
+    let path = dir.join("tone.wav");
+    if !missing {
+        let source = "sine=frequency=440:sample_rate=48000:duration=40";
+        vv_media::test_support::ffmpeg(&["-f", "lavfi", "-i", source], &path);
+    }
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path,
+        meta: vv_core::MediaMeta {
+            duration_frames: FRAMES,
+            fps: vv_core::Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 1,
+        compound: None,
+        folder: None,
+    });
+    let tone = Clip::from_source_range(
+        ClipId(1),
+        ClipSource::Media(media),
+        0,
+        FRAMES,
+        0,
+        vv_core::Rational::one(),
+    );
+    let timeline = Timeline {
+        fps: vv_core::Rational::new(25, 1),
+        ..timeline_with(vec![
+            bench_video_track(vec![solid_color_clip(2, 0, FRAMES, red())]),
+            Track {
+                clips: vec![tone],
+                ..Track::new(TrackKind::Audio)
+            },
+        ])
+    };
+    let id = project.timelines.insert(timeline);
+    (project, id)
+}
+
+#[test]
+fn export_of_a_range_has_all_its_audio() {
+    let dir = TempDir::new("vv-export-range-audio");
+    let (project, id) = long_audio_project(&dir, false);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    export_timeline(&project, id, &settings, 100..975, &progress, &cancel).unwrap();
+
+    let audio = vv_media::decode_audio_track(&settings.output_path, 0)
+        .unwrap()
+        .expect("audio expected");
+    let channels = audio.channels as usize;
+    let expected = 35 * audio.sample_rate as usize;
+    let got = audio.samples.len() / channels;
+    assert!(
+        (expected..expected + 4096).contains(&got),
+        "{got} samples instead of {expected}"
+    );
+    let loud = |second: usize| {
+        let start = second * audio.sample_rate as usize * channels;
+        audio.samples[start..start + 9600]
+            .iter()
+            .any(|s| s.abs() > 0.05)
+    };
+    assert!((0..35).all(loud));
+}
+
+#[test]
+fn export_fails_when_the_audio_cannot_be_mixed() {
+    let dir = TempDir::new("vv-export-missing-audio");
+    let (project, id) = long_audio_project(&dir, true);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    let exported = export_timeline(&project, id, &settings, 0..1000, &progress, &cancel);
+    assert!(
+        matches!(exported, Err(ExportError::Failed(_))),
+        "{exported:?}"
+    );
+    assert!(progress.lock().unwrap().current_frame < 1000);
+}
+
+#[test]
+fn a_cancelled_export_stops_its_audio_threads() {
+    let dir = TempDir::new("vv-export-cancel-audio");
+    let (project, id) = long_audio_project(&dir, false);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let export =
+            scope.spawn(|| export_timeline(&project, id, &settings, 0..1000, &progress, &cancel));
+        while progress.lock().unwrap().current_frame == 0 && !export.is_finished() {
+            std::thread::yield_now();
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            export.join().unwrap(),
+            Err(ExportError::Cancelled)
+        ));
+    });
+}
