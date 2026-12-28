@@ -38,6 +38,23 @@ fn a_column_shows_the_loudest_of_its_moments_and_silence_as_nothing() {
 }
 
 #[test]
+fn a_moment_gone_quiet_keeps_its_short_term_loudness() {
+    let fading = LoudnessPoint {
+        momentary: f32::NEG_INFINITY,
+        short_term: -20.0,
+    };
+    assert_eq!(columns(1, 1.0, |_| Some(fading)), [Some(fading)]);
+    let key = (
+        <TimelineId as vv_core::Id>::from_raw(1),
+        MixerChannel::Master,
+        0,
+    );
+    let mut trace = Trace::default();
+    trace.record(key, 0, fading);
+    assert_eq!(trace.points, [Some(fading)]);
+}
+
+#[test]
 fn the_trace_joins_repaints_but_not_jumps() {
     let channel = MixerChannel::Master;
     let key = |raw| (<TimelineId as vv_core::Id>::from_raw(raw), channel, 0);

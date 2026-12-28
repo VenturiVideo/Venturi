@@ -179,7 +179,7 @@ pub fn timeline_loudness(
         None => render_offline(project, timeline, samples, levels, sink)?,
     }
     Ok(TimelineLoudness {
-        reading: meter.reading(),
+        reading: meter.finish(),
         points,
     })
 }

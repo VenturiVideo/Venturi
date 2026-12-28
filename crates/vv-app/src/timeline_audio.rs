@@ -221,7 +221,7 @@ impl TimelineAudio {
             MixSnapshot::from_timeline(project, timeline, rate, channels, &mut self.buffers);
         mix.meters.keep_spectra_of(&self.mix.meters);
         if same_timeline {
-            mix.meters.keep_loudness_of(&self.mix.meters);
+            mix.keep_loudness_of(&self.mix);
         }
         self.mix = Arc::new(mix);
         self.buffers.sweep_unused();

@@ -3052,9 +3052,59 @@ fn a_loudness_meter_reads_the_signal_where_it_is_and_leaves_it_alone() {
     assert!((peak(2) - peak(0) - 6.02).abs() < 0.01);
     assert!(snap.meters.loudness(MixerChannel::Track(0), 1).is_none());
 
-    let (mut next, _) = mix(&metered);
-    next.meters = MixMeters::new(&next.tracks, &next.master, (RATE, 1));
-    next.meters.keep_loudness_of(&snap.meters);
-    let kept = next.meters.loudness(MixerChannel::Track(0), 2).unwrap();
-    assert_eq!(kept.reading().true_peak, peak(2));
+    let mut kept = |edited: &Timeline, index| {
+        let mut next = mix(edited).0;
+        next.meters = MixMeters::new(&next.tracks, &next.master, (RATE, 1));
+        next.keep_loudness_of(&snap);
+        let tap = next.meters.loudness(MixerChannel::Track(0), index);
+        tap.unwrap().reading().true_peak
+    };
+    assert_eq!(kept(&metered, 2), peak(2));
+    let mut moved = metered.clone();
+    let first = moved.tracks[0].mix.effects.remove(0);
+    moved.tracks[0].mix.effects.push(first);
+    assert_eq!(kept(&moved, 2), peak(2), "still after the normalization");
+    assert_eq!(kept(&moved, 1), f32::NEG_INFINITY, "none was there");
+    let mut without = metered.clone();
+    without.tracks[0].mix.effects[1].enabled = false;
+    assert_eq!(kept(&without, 0), peak(0));
+    assert_eq!(kept(&without, 2), f32::NEG_INFINITY, "another signal");
+    let mut other = metered.clone();
+    other.tracks[0].clips = vec![clip_at(a, 0, 0, 50)];
+    assert_eq!(kept(&other, 2), f32::NEG_INFINITY, "another track");
+}
+
+#[test]
+fn a_loudness_meter_goes_on_through_the_gap_after_a_clip() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 40)]);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    track.mix.effects = vec![vv_core::AudioEffect::new(meter)];
+    let tl = timeline(vec![track]);
+    // The loudness filters need a real rate.
+    let rate = 48_000;
+    let mut source = |_: &Path, _| {
+        let tone = [0.5, 0.5, -0.5, -0.5].repeat(rate as usize);
+        Some(SampleBlocks::contiguous(Arc::new(tone), 0, 1))
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, rate, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = vec![0.0; rate as usize / 10];
+    for block in 0..100 {
+        mix_range_metered(&snap, &mut state, block * out.len() as u64, &mut out);
+    }
+    assert!(state.skipped_blocks > 0);
+    let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
+    assert_eq!(tap.position(), 10 * rate as u64);
+    assert!(tap.reading().short_term < -60.0, "{:?}", tap.reading());
+}
+
+#[test]
+fn a_meter_on_or_off_leaves_the_keys_of_the_levels_alone() {
+    let key = |inserts: &[Insert]| chain_key(NormalizeMode::Loudness, (RATE, 1), inserts);
+    let plain = key(&[Insert::Mono]);
+    for on in [true, false] {
+        assert_eq!(key(&[Insert::Meter { on }, Insert::Mono]), plain);
+    }
+    assert_ne!(key(&[Insert::Off, Insert::Mono]), plain);
 }

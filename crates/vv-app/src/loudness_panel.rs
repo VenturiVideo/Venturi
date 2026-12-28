@@ -39,7 +39,6 @@ const ON_TARGET: egui::Color32 = egui::Color32::from_rgb(110, 205, 120);
 const LOUD: egui::Color32 = egui::Color32::from_rgb(235, 190, 70);
 const REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Where the meter shown is.
 pub(crate) struct Place<'a> {
     pub(crate) project: &'a Project,
     pub(crate) generation: u64,
@@ -123,7 +122,6 @@ impl Analysis {
     }
 }
 
-/// What the window keeps between repaints.
 #[derive(Default)]
 pub(crate) struct LoudnessView {
     analysis: Analysis,
@@ -149,7 +147,7 @@ impl Trace {
                 ..Self::default()
             };
         }
-        if !point.momentary.is_finite() {
+        if !point.momentary.is_finite() && !point.short_term.is_finite() {
             return;
         }
         let step = (position as f64 / (PROJECT_SAMPLE_RATE as f64 * STEP_SECS)) as usize;
@@ -332,7 +330,7 @@ fn columns(
         .map(|column| {
             (at(column)..at(column + 1).max(at(column) + 1))
                 .filter_map(&point)
-                .filter(|p| p.momentary > LEVEL_BOTTOM)
+                .filter(|p| p.momentary.max(p.short_term) > LEVEL_BOTTOM)
                 .reduce(|a, b| LoudnessPoint {
                     momentary: a.momentary.max(b.momentary),
                     short_term: a.short_term.max(b.short_term),

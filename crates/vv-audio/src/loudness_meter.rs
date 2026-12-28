@@ -109,6 +109,14 @@ impl LoudnessMeter {
         self.reading
     }
 
+    /// The reading of a signal that ends here.
+    pub fn finish(self) -> LoudnessReading {
+        LoudnessReading {
+            true_peak: 20.0 * self.true_peak.finish().log10(),
+            ..self.reading
+        }
+    }
+
     /// No allocations for blocks up to `MIX_BLOCK_FRAMES`.
     pub fn push(&mut self, samples: &[f32]) {
         self.push_each(samples, |_| {});
@@ -163,6 +171,8 @@ impl LoudnessMeter {
 
     /// The signal jumped: the windows start over, what is measured stays.
     fn jump(&mut self) {
+        self.weighted.restart();
+        self.true_peak.restart();
         self.seen = 0;
         self.reading.momentary = f32::NEG_INFINITY;
         self.reading.short_term = f32::NEG_INFINITY;

@@ -78,3 +78,37 @@ fn a_jump_empties_the_windows_and_a_reset_everything() {
     tap.record(&sine(0.01, 1.0), 0);
     assert!((tap.reading().integrated + 40.0).abs() < 0.1);
 }
+
+#[test]
+fn nothing_from_before_a_reset_or_a_jump_is_measured_after_it() {
+    let partial = sine(1.0, 0.0999);
+    let frames = (partial.len() / 2) as u64;
+    let silence = vec![0.0; 2 * RATE as usize];
+
+    let tap = LoudnessTap::new(RATE, 2);
+    tap.record(&partial, 0);
+    tap.reset();
+    tap.record(&silence, frames);
+    assert_eq!(tap.reading(), LoudnessReading::NONE);
+
+    let tap = LoudnessTap::new(RATE, 2);
+    tap.record(&partial, 0);
+    tap.record(&silence, frames + 1000);
+    assert_eq!(tap.reading().integrated, f32::NEG_INFINITY);
+    assert!(tap.reading().true_peak > -0.1, "the peak stays");
+}
+
+#[test]
+fn the_true_peak_of_a_signal_that_ends_loud_is_not_missed() {
+    let mut signal = vec![0.0; 2 * RATE as usize];
+    let end = signal.len() - 4;
+    signal[end..].fill(0.5);
+    let mut meter = LoudnessMeter::new(RATE, 2);
+    meter.push(&signal);
+    let mut reference = LevelMeter::new(NormalizeMode::TruePeak, RATE, 2);
+    reference.push(&signal);
+    let running = meter.reading().true_peak;
+    let finished = meter.finish().true_peak;
+    assert_eq!(finished, 20.0 * reference.finish().log10());
+    assert!(finished > running + 1.0);
+}

@@ -195,6 +195,12 @@ impl TruePeak {
         }
     }
 
+    /// Forgets the signal, not the peak. No allocations.
+    pub(crate) fn restart(&mut self) {
+        self.pending.clear();
+        self.pending.resize((LOOKAHEAD - 1) * self.channels, 0.0);
+    }
+
     /// Room for blocks of `frames`, so that pushing them never allocates.
     pub(crate) fn reserve(&mut self, frames: usize) {
         self.pending.reserve((frames + TAPS) * self.channels);
@@ -223,7 +229,7 @@ impl TruePeak {
         self.pending.drain(..(frames - TAPS + 1) * ch);
     }
 
-    fn finish(mut self) -> f32 {
+    pub(crate) fn finish(mut self) -> f32 {
         // Silence after the end too.
         let tail = vec![0.0; LOOKAHEAD * self.channels];
         self.push(&tail);
@@ -287,6 +293,14 @@ impl Weighted {
             energy: 0.0,
             frames: 0,
         }
+    }
+
+    /// Forgets the signal. No allocations.
+    pub(crate) fn restart(&mut self) {
+        for filter in self.filters.iter_mut().flatten() {
+            (filter.x, filter.y) = ([0.0; 2], [0.0; 2]);
+        }
+        (self.energy, self.frames) = (0.0, 0);
     }
 
     /// `segment` receives the energy of each segment completed.

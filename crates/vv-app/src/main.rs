@@ -4959,7 +4959,15 @@ impl VenturiApp {
                     },
                 },
             ));
-            pending_playhead = self.mixer_panel.seek_requested.take().or(pending_playhead);
+            if let Some(frame) = self.mixer_panel.seek_requested.take()
+                && frame != self.timeline_state.playhead
+            {
+                self.stop_browsing();
+                self.timeline_state.playhead = frame;
+                self.ensure_active_clip_matches_playhead(true);
+                self.sync_selection_to_playhead();
+                self.play_scrub_audio();
+            }
             if std::mem::take(&mut self.mixer_panel.rescan_requested) {
                 self.start_plugin_scan(ui.ctx(), true);
             }
