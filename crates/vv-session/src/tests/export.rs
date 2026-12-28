@@ -2085,3 +2085,25 @@ fn audio_that_stops_before_its_last_batch_is_an_error() {
     let lost = write_all(false);
     assert!(matches!(lost, Err(ExportError::Failed(_))), "{lost:?}");
 }
+
+#[test]
+fn a_panic_of_the_audio_mix_is_an_error() {
+    let dir = TempDir::new("vv-export-mix-panic");
+    let mut encoder = encoder_with_audio(&dir);
+    let audio_encoder = encoder.take_audio().unwrap();
+    let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    let cancel = AtomicBool::new(false);
+    let written = std::thread::scope(|scope| {
+        let (mix_tx, mix_rx) = std::sync::mpsc::sync_channel(1);
+        let mix = scope.spawn(move || {
+            let _mix_tx = mix_tx;
+            panic!("mix panic of the test")
+        });
+        scope.spawn(move || encode_audio(audio_encoder, mix_rx, || join_mix(mix), &batches_tx));
+        AudioInterleaver::new(batches_rx, &cancel).write_until(&mut encoder, f64::INFINITY)
+    });
+    assert!(
+        matches!(&written, Err(ExportError::Failed(e)) if e.contains("mix thread panicked")),
+        "{written:?}"
+    );
+}

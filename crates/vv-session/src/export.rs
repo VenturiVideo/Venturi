@@ -743,8 +743,7 @@ pub fn export_timeline(
             let (packets_tx, packets_rx) = std::sync::mpsc::sync_channel(AUDIO_AHEAD_BATCHES);
             // Stops once the muxer side is gone.
             scope.spawn(move || {
-                let mixed = || mix.join().expect("audio mix thread panicked");
-                encode_audio(audio_encoder, mix_rx, mixed, &packets_tx);
+                encode_audio(audio_encoder, mix_rx, || join_mix(mix), &packets_tx);
             });
             packets_rx
         });
@@ -1053,6 +1052,15 @@ struct AudioBatch {
     packets: Vec<vv_media::AudioPacket>,
     /// Tells the end of the audio from a thread that died.
     last: bool,
+}
+
+/// A panic of the mix becomes an error: passed on, it would unwind the whole
+/// export.
+fn join_mix(
+    mix: std::thread::ScopedJoinHandle<'_, Result<(), ExportError>>,
+) -> Result<(), ExportError> {
+    mix.join()
+        .unwrap_or_else(|_| Err(ExportError::failed("the audio mix thread panicked")))
 }
 
 /// Encodes the `mix` chunks into `batches` until they end; `mixed` then says
