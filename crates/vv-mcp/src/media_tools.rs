@@ -296,6 +296,7 @@ pub(crate) fn measure_loudness(session: &Session, args: MeasureLoudnessArgs) -> 
         return fail("plugins are being scanned, retry shortly");
     }
     let snapshot = project.clone();
+    let revision = session.timeline_revision(timeline);
     on_worker(session, move || {
         let mut levels = vv_session::audio_render::LevelCache::on_disk();
         let reading = vv_session::analysis::timeline_loudness(
@@ -310,6 +311,7 @@ pub(crate) fn measure_loudness(session: &Session, args: MeasureLoudnessArgs) -> 
         .reading;
         let value = |level: f32| level.is_finite().then(|| round_db(level));
         Ok(ToolOutput::json(json!({
+            "revision": revision,
             "start": start,
             "end": end,
             "integrated_lufs": value(reading.integrated),

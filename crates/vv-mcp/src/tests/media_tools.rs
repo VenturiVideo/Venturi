@@ -218,6 +218,7 @@ fn the_loudness_of_a_timeline_is_of_its_sound_and_null_for_its_silence() {
         .value;
     let integrated = whole["integrated_lufs"].as_f64().unwrap();
     assert!((-40.0..0.0).contains(&integrated), "{whole}");
+    assert!(whole["revision"].is_string());
     assert!(whole["true_peak_dbtp"].as_f64().unwrap() > integrated);
     let silence = run_deferred(&mut session, measure(None, Some(second / 2)))
         .unwrap()
