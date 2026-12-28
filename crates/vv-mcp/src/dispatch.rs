@@ -122,6 +122,7 @@ pub fn dispatch(session: &mut Session, call: ToolCall, progress: Progress) -> Di
         ToolCall::ImportOtio(args) => import_otio(session, args),
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
+        ToolCall::MeasureLoudness(args) => media_tools::measure_loudness(session, args),
         ToolCall::Transcribe(args) => media_tools::transcribe(session, args, progress),
         ToolCall::FindSilences(args) => media_tools::find_silences(session, args, progress),
         ToolCall::CutWords(args) => media_tools::cut_words(session, args, progress),
@@ -236,6 +237,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::ImportOtio(_)
         | ToolCall::RenderFrame(_)
         | ToolCall::GetAudioLevels(_)
+        | ToolCall::MeasureLoudness(_)
         | ToolCall::Transcribe(_)
         | ToolCall::FindSilences(_)
         | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
