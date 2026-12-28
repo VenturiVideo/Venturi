@@ -323,16 +323,23 @@ impl<'a> UsageWalk<'a> {
             return total;
         }
         let project = self.project;
-        let Some(tracks) = project.timelines.get(timeline).map(|t| &t.tracks) else {
+        let Some(current) = project.timelines.get(timeline) else {
             return total;
         };
         self.path.push(timeline);
-        let shown = tracks
-            .iter()
-            .filter(|t| !t.muted && kind.is_none_or(|k| k == t.kind));
-        for track in shown {
+        let video = current
+            .tracks_of_kind(TrackKind::Video)
+            .filter(|(_, track)| !track.muted);
+        let shown = video
+            .chain(current.audible_tracks())
+            .filter(|(_, t)| kind.is_none_or(|k| k == t.kind));
+        for (_, track) in shown {
             let mut crossed = crossing_usage(project, track, seen);
-            for clip in track.clips.iter().filter(|c| !c.disabled) {
+            for clip in track
+                .clips
+                .iter()
+                .filter(|c| !c.disabled && (track.kind != TrackKind::Audio || c.freeze.is_none()))
+            {
                 let ClipSource::Media(media) = clip.source else {
                     continue;
                 };

@@ -6102,7 +6102,7 @@ fn a_preview_drawn_before_the_export_cannot_be_marked_during_it() {
     let (_dir, mut app, _) = browse_fixture("drawn.mp4");
     wait_for_browsed_frame(&mut app);
     app.video_texture_id = Some(egui::TextureId::User(0));
-    app.preview_paused_for_export = true;
+    app.pause_preview(true);
     app.seek_browse(10);
     app.mark_at_playhead(true);
     assert_eq!(app.browse_marks, transport::MarkRange::default());
@@ -6113,9 +6113,46 @@ fn a_preview_drawn_before_the_export_cannot_be_marked_during_it() {
     app.clear_in_point();
     app.preview_meta.as_mut().unwrap().has_video = true;
 
-    app.preview_paused_for_export = false;
+    app.pause_preview(false);
+    // A shortcut can run before the first redraw after the export.
+    app.mark_at_playhead(true);
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    wait_for_browsed_frame(&mut app);
     app.mark_at_playhead(true);
     assert_eq!(app.browse_marks.mark_in, Some(10));
+}
+
+#[test]
+fn a_preview_played_during_the_export_waits_for_its_picture_to_be_marked() {
+    let (_dir, mut app, _) = browse_fixture("played.mp4");
+    wait_for_browsed_frame(&mut app);
+    app.mark_at_playhead(true);
+    app.video_texture_id = Some(egui::TextureId::User(0));
+    app.pause_preview(true);
+    // Playback moves the playhead without a seek.
+    app.browse_playhead = 10;
+    app.pause_preview(false);
+    app.mark_at_playhead(false);
+    assert_eq!(app.browse_marks.mark_out, None);
+    app.clear_in_point();
+    assert_eq!(app.browse_marks, transport::MarkRange::default());
+
+    wait_for_browsed_frame(&mut app);
+    app.mark_at_playhead(false);
+    assert_eq!(app.browse_marks.mark_out, Some(11));
+}
+
+#[test]
+fn a_seek_during_the_export_keeps_the_held_picture_on_screen() {
+    let (_dir, mut app, _) = browse_fixture("held.mp4");
+    wait_for_browsed_frame(&mut app);
+    app.video_texture_id = Some(egui::TextureId::User(0));
+    app.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+    app.pause_preview(true);
+    app.seek_browse(10);
+    app.show_browsed_frame();
+    assert_eq!(app.last_viewer_frame_kind, Some(ViewerFrameKind::Video));
 }
 
 #[test]

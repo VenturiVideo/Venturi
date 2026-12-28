@@ -308,6 +308,9 @@ struct VenturiApp {
     /// Opened on a file whose picture is not on screen yet: marking would go
     /// by the old one.
     preview_awaiting_frame: bool,
+    /// The export held the picture, and none was drawn since: the playhead may
+    /// have moved away from it.
+    preview_picture_held: bool,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
     /// `None` without a shared device (tests).
@@ -552,6 +555,7 @@ impl Default for VenturiApp {
             preview_file: None,
             preview_error: None,
             preview_awaiting_frame: false,
+            preview_picture_held: false,
             video_texture_id: None,
             video_display_size: None,
             viewer_content: None,
@@ -1121,7 +1125,7 @@ impl VenturiApp {
             let playhead = self.browse_playhead;
             // Seeking still works during the export, but the picture stays behind.
             let stale_picture = self.preview_awaiting_frame
-                || (self.viewer_frozen() && !self.browsing_audio_only());
+                || (self.preview_picture_held && !self.browsing_audio_only());
             Some(MarkTarget {
                 can_mark: total > 0 && self.preview_error.is_none() && !stale_picture,
                 marks: &mut self.browse_marks,
@@ -1818,9 +1822,14 @@ impl VenturiApp {
     /// server too): on NVIDIA, decoding on the UI's device next to a
     /// composition while the export's GPU context works draws wrong frames.
     fn pause_preview_while_exporting(&mut self) {
-        self.preview_paused_for_export = self.session.is_exporting();
+        self.pause_preview(self.session.is_exporting());
+    }
+
+    fn pause_preview(&mut self, paused: bool) {
+        self.preview_paused_for_export = paused;
+        self.preview_picture_held |= self.viewer_frozen();
         for render_ahead in self.viewer_render_aheads() {
-            render_ahead.set_paused(self.preview_paused_for_export);
+            render_ahead.set_paused(paused);
         }
     }
 
@@ -2438,6 +2447,7 @@ impl VenturiApp {
         let frame = render_ahead.get_frame(*media_id, self.browse_playhead);
         if frame.is_some() && !self.viewer_frozen() {
             self.preview_awaiting_frame = false;
+            self.preview_picture_held = false;
         }
         frame
     }

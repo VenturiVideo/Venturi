@@ -1019,3 +1019,51 @@ fn placements_with_different_trims_do_not_share_their_ranges() {
         MediaUses { audio: 1, video: 3 }
     );
 }
+
+#[test]
+fn solo_filters_audio_usage_inside_a_compound_and_on_its_parent() {
+    let mut n = nested();
+    let other = n.project.media_pool.insert(media_item("/solo.wav"));
+    place(
+        &mut n.project,
+        n.inner,
+        TrackKind::Audio,
+        vec![media_clip(other, 50, 90, 201)],
+    );
+    n.project.timelines[n.inner].tracks[2].solo = true;
+    place(
+        &mut n.project,
+        n.outer,
+        TrackKind::Audio,
+        vec![media_clip(n.inner_item, 0, 100, 202)],
+    );
+    place(
+        &mut n.project,
+        n.outer,
+        TrackKind::Audio,
+        vec![media_clip(n.media, 10, 20, 203)],
+    );
+    n.project.timelines[n.outer].tracks[0].solo = true;
+    let uses = media_uses(&n.project, n.outer);
+    assert_eq!(uses[&other].audio, 1);
+    assert!(!uses.contains_key(&n.media));
+    assert!(used_source_ranges(&n.project, n.outer, n.media).is_empty());
+    assert_eq!(
+        used_source_ranges(&n.project, n.outer, other),
+        vec![(50, 90)]
+    );
+    assert_eq!(media_uses(&n.project, n.inner)[&n.media].video, 1);
+}
+
+#[test]
+fn a_frozen_audio_clip_is_silent_but_a_frozen_picture_is_used() {
+    let mut n = nested();
+    n.project.timelines[n.inner].tracks[0].clips[0].freeze = Some(210);
+    n.project.timelines[n.inner].tracks[1].clips[0].freeze = Some(550);
+    let uses = media_uses(&n.project, n.inner);
+    assert_eq!(uses[&n.media], MediaUses { audio: 0, video: 1 });
+    assert_eq!(
+        used_source_ranges(&n.project, n.inner, n.media),
+        vec![(210, 211)]
+    );
+}
