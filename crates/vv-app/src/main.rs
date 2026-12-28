@@ -23,6 +23,7 @@ mod library;
 mod library_copy;
 mod library_ui;
 mod limiter_panel;
+mod loudness_panel;
 mod mask_overlay;
 mod mask_panel;
 mod mcp_host;
@@ -4931,6 +4932,8 @@ impl VenturiApp {
                 &mixer_panel::ChainView {
                     installed: &installed,
                     scanning: self.plugin_scan_rx.is_some(),
+                    generation: self.session.history.generation(),
+                    playhead: self.timeline_state.playhead,
                     known: &|effect| {
                         self.timeline_audio
                             .as_ref()
@@ -4956,6 +4959,7 @@ impl VenturiApp {
                     },
                 },
             ));
+            pending_playhead = self.mixer_panel.seek_requested.take().or(pending_playhead);
             if std::mem::take(&mut self.mixer_panel.rescan_requested) {
                 self.start_plugin_scan(ui.ctx(), true);
             }

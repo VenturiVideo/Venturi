@@ -3,9 +3,12 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use vv_audio::Measured;
+use vv_audio::loudness_meter::{LoudnessMeter, LoudnessPoint, LoudnessReading};
 use vv_audio::mixer::{PROJECT_SAMPLE_RATE, timeline_frame_to_sample};
-use vv_core::{FrameIdx, Project, Rational, TimelineId};
+use vv_core::{FrameIdx, MixerChannel, Project, Rational, TimelineId};
 
+use crate::audio_render::{LevelCache, render_offline, render_strip_offline};
 use crate::export::{ExportError, PROJECT_CHANNELS, mix_audio_track};
 
 /// Below this a window counts as digital silence.
@@ -126,6 +129,59 @@ pub fn timeline_audio_levels(
         range,
         window,
     ))
+}
+
+/// Loudness of a stretch of a timeline, as a whole and along it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineLoudness {
+    pub reading: LoudnessReading,
+    /// One every `loudness_meter::STEP_SECS`.
+    pub points: Vec<LoudnessPoint>,
+}
+
+/// Loudness of `range` (timeline frames) rendered as the export does: what
+/// reaches the effect at `at` of a strip, or with `None` what the export
+/// writes. `progress` gets the fraction done; `levels.cancel` stops it.
+pub fn timeline_loudness(
+    project: &Project,
+    timeline_id: TimelineId,
+    at: Option<(MixerChannel, usize)>,
+    range: std::ops::Range<FrameIdx>,
+    levels: &mut LevelCache,
+    mut progress: impl FnMut(f32),
+) -> Result<TimelineLoudness, ExportError> {
+    let timeline = project
+        .timelines
+        .get(timeline_id)
+        .ok_or(ExportError::TimelineNotFound)?;
+    let sample =
+        |frame| timeline_frame_to_sample(frame, timeline.fps.as_f64(), PROJECT_SAMPLE_RATE);
+    let samples = sample(range.start)..sample(range.end);
+    let total = (samples.end - samples.start) as f32;
+    let mut meter = LoudnessMeter::new(PROJECT_SAMPLE_RATE, PROJECT_CHANNELS);
+    let mut points = Vec::new();
+    let mut done = 0;
+    let sink = |chunk: &[f32]| {
+        meter.push_each(chunk, |point| points.push(point));
+        done += chunk.len() / PROJECT_CHANNELS as usize;
+        progress(done as f32 / total);
+        ControlFlow::Continue(())
+    };
+    match at {
+        Some((channel, insert)) => {
+            let at = Measured {
+                channel,
+                insert,
+                clip: None,
+            };
+            render_strip_offline(project, timeline, at, samples, levels, sink)?;
+        }
+        None => render_offline(project, timeline, samples, levels, sink)?,
+    }
+    Ok(TimelineLoudness {
+        reading: meter.reading(),
+        points,
+    })
 }
 
 #[cfg(test)]

@@ -91,3 +91,76 @@ fn timeline_levels_follow_the_clip_position() {
     let loud: Vec<bool> = levels.iter().map(|l| l.rms_db > -20.0).collect();
     assert_eq!(loud, [false, false, true]);
 }
+
+#[test]
+fn a_meter_reads_before_what_follows_it_and_the_output_after_all_of_it() {
+    let dir = TempDir::new("vv-session-loudness");
+    let path = silence_then_tone(&dir, "loudness.wav");
+    let mut project = Project::default();
+    let media = project.media_pool.insert(MediaItem {
+        path,
+        meta: MediaMeta {
+            duration_frames: 50,
+            fps: Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 0,
+        compound: None,
+        folder: None,
+    });
+    let mut track = Track::new(TrackKind::Audio);
+    track.clips.push(Clip::from_source_range(
+        vv_core::ClipId(1),
+        ClipSource::Media(media),
+        0,
+        50,
+        0,
+        Rational::one(),
+    ));
+    let mut timeline = Timeline {
+        name: "t".into(),
+        fps: Rational::new(25, 1),
+        resolution: (4, 2),
+        tracks: vec![track],
+        markers: Vec::new(),
+        master: Default::default(),
+    };
+    let meter = vv_core::AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    let normalize = vv_core::AudioEffectKind::Normalize {
+        target_db: -20.0,
+        mode: vv_core::NormalizeMode::Loudness,
+        set_level: Default::default(),
+        peak_ceiling_db: None,
+    };
+    timeline.master.effects = vec![
+        vv_core::AudioEffect::new(meter.clone()),
+        vv_core::AudioEffect::new(normalize),
+        vv_core::AudioEffect::new(meter),
+    ];
+    timeline.master.gain_db = -3.0;
+    let id = project.timelines.insert(timeline);
+    let mut done = 0.0;
+    let mut read = |at| {
+        timeline_loudness(&project, id, at, 0..50, &mut LevelCache::default(), |f| {
+            done = f
+        })
+        .unwrap()
+        .reading
+        .integrated
+    };
+
+    let before = read(Some((MixerChannel::Master, 0)));
+    let after = read(Some((MixerChannel::Master, 2)));
+    let output = read(None);
+    assert!(before > -12.0, "{before}");
+    assert!((after + 20.0).abs() < 0.1, "{after}");
+    assert!((output + 23.0).abs() < 0.1, "{output}");
+    assert_eq!(done, 1.0);
+}

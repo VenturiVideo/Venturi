@@ -25,6 +25,7 @@ use crate::levels::{
     timeline_key,
 };
 use crate::limiter::LimiterProcessor;
+use crate::loudness_meter::LoudnessTap;
 use crate::spectrum::SpectrumTap;
 use crate::stretched::{StretchInput, StretchRequest};
 
@@ -153,10 +154,12 @@ struct InsertMeter {
     bands: BandMeter,
     /// Compressors and equalizers only.
     spectrum: Option<Arc<SpectrumTap>>,
+    /// Loudness meters only.
+    loudness: Option<Arc<LoudnessTap>>,
 }
 
 impl MixMeters {
-    fn new(tracks: &[Channel], master: &Channel) -> Self {
+    fn new(tracks: &[Channel], master: &Channel, (sample_rate, channels): (u32, u16)) -> Self {
         let inserts = |channel: &Channel| {
             channel
                 .inserts
@@ -165,6 +168,8 @@ impl MixMeters {
                     bands: BandMeter::default(),
                     spectrum: matches!(insert, Insert::Compressor(_) | Insert::Eq(_))
                         .then(|| Arc::new(SpectrumTap::default())),
+                    loudness: matches!(insert, Insert::Meter)
+                        .then(|| Arc::new(LoudnessTap::new(sample_rate, channels))),
                 })
                 .collect()
         };
@@ -198,6 +203,27 @@ impl MixMeters {
                 }
             }
         }
+    }
+
+    /// Same for the loudness meters, whose readings are of one timeline.
+    pub fn keep_loudness_of(&mut self, previous: &MixMeters) {
+        let pairs = self
+            .track_inserts
+            .iter_mut()
+            .zip(&previous.track_inserts)
+            .chain([(&mut self.master_inserts, &previous.master_inserts)]);
+        for (chain, old_chain) in pairs {
+            for (meter, old) in chain.iter_mut().zip(old_chain) {
+                if let (Some(loudness), Some(old)) = (&mut meter.loudness, &old.loudness) {
+                    *loudness = old.clone();
+                }
+            }
+        }
+    }
+
+    /// Of the loudness meter at `index` in the chain of `channel`.
+    pub fn loudness(&self, channel: MixerChannel, index: usize) -> Option<&LoudnessTap> {
+        self.insert(channel, index)?.loudness.as_deref()
     }
 
     /// Before and after the effect at `index` in the chain of `channel`.
@@ -273,6 +299,8 @@ pub enum Insert {
     Mono,
     Eq(Equalizer),
     Plugin(PluginInsert),
+    /// Audible to nobody: the mix is the same without it.
+    Meter,
 }
 
 /// A hosted plugin in a chain. Equality is by what it plays, not by the
@@ -365,7 +393,7 @@ impl MixSnapshot {
                 _ => groups.push((clip.track, i..i + 1)),
             }
         }
-        let meters = MixMeters::new(&tracks, &master);
+        let meters = MixMeters::new(&tracks, &master, (sample_rate, channels));
         Self {
             sample_rate,
             channels,
@@ -613,7 +641,9 @@ impl Insert {
     /// What runs it, if it keeps a state from one block to the next.
     fn effect(&self, sample_rate: u32, channels: u16, plugins: bool) -> Option<Box<dyn Effect>> {
         match self {
-            Insert::Off | Insert::Gain(_) | Insert::ClipGains(_) | Insert::Mono => None,
+            Insert::Off | Insert::Gain(_) | Insert::ClipGains(_) | Insert::Mono | Insert::Meter => {
+                None
+            }
             Insert::Compressor(params) => Some(Box::new(MultibandProcessor::new(
                 params,
                 sample_rate,
@@ -918,6 +948,8 @@ pub type AnalysisSlot = (TimelineId, MixerChannel, usize, usize, NormalizeMode);
 pub(crate) fn hash_insert(insert: &Insert, h: &mut impl Hasher) {
     match insert {
         Insert::Off => 2u8.hash(h),
+        // Adding one must not have the levels measured again.
+        Insert::Meter => {}
         Insert::Mono => 3u8.hash(h),
         Insert::Limiter(params) => (
             7u8,
@@ -1496,6 +1528,7 @@ fn resolve_chain(
             }
             AudioEffectKind::MultibandCompressor(params) => Insert::Compressor(params.clone()),
             AudioEffectKind::Mono => Insert::Mono,
+            AudioEffectKind::LoudnessMeter(_) => Insert::Meter,
             &AudioEffectKind::Limiter(params) => Insert::Limiter(params),
             AudioEffectKind::Equalizer(params) => Insert::Eq(params.clone()),
             AudioEffectKind::Vst3(_) => plugins
@@ -2040,7 +2073,7 @@ fn mix_into(
 }
 
 /// `samples` start at timeline audio frame `time`. `meters`: where the
-/// compressors report, if metered.
+/// compressors and the meters report, if metered.
 fn apply_inserts(
     inserts: &[Insert],
     processors: &mut [Option<Box<dyn Effect>>],
@@ -2053,6 +2086,12 @@ fn apply_inserts(
     for (index, insert) in inserts.iter().enumerate() {
         match insert {
             Insert::Off => {}
+            Insert::Meter => {
+                let tap = meters.and_then(|m| m.get(index)?.loudness.as_deref());
+                if let Some(tap) = tap {
+                    tap.record(samples, time);
+                }
+            }
             Insert::Gain(_) | Insert::ClipGains(_) if index >= skip_from => {}
             Insert::Gain(gain) => samples.iter_mut().for_each(|s| *s *= gain),
             Insert::ClipGains(gains) => apply_clip_gains(gains, time, samples, channels),
