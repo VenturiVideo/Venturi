@@ -567,6 +567,8 @@ impl Encoder {
         self.audio.take()
     }
 
+    /// `packet` must come from the `AudioEncoder` taken from this encoder: its
+    /// stream index and timestamps are those of this output.
     pub fn write_audio_packet(&mut self, packet: AudioPacket) -> Result<(), crate::MediaError> {
         packet.packet.write_interleaved(&mut self.octx)?;
         Ok(())

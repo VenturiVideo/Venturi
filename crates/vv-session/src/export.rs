@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 
 use vv_core::{Clip, ClipId, FrameIdx, Project, Timeline, TimelineId};
@@ -810,7 +811,7 @@ pub fn export_timeline(
         // The audio must be written along with the video: all of it after the video and
         // the muxer keeps the whole video in RAM and the interleaving becomes
         // quadratic (minutes on a timeline of a few minutes).
-        let mut audio = audio_packets.map(AudioInterleaver::new);
+        let mut audio = audio_packets.map(|batches| AudioInterleaver::new(batches, cancel));
         let fps = timeline.fps.as_f64();
         range.clone().try_for_each(|frame| {
             if cancel.load(Ordering::Relaxed) {
@@ -1045,44 +1046,70 @@ fn compose_for_encoder(
     finish(&[layer])
 }
 
-type AudioBatch = Result<Vec<vv_media::AudioPacket>, ExportError>;
+/// How often a wait for the audio encoder checks for a cancelled export.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Encodes the `mix` chunks into `packets` until they end; `mixed` then says
+struct AudioBatch {
+    packets: Vec<vv_media::AudioPacket>,
+    /// Tells the end of the audio from a thread that died.
+    last: bool,
+}
+
+/// Encodes the `mix` chunks into `batches` until they end; `mixed` then says
 /// whether the mix is complete. An error is the last thing sent.
 fn encode_audio(
     mut encoder: vv_media::AudioEncoder,
     mix: std::sync::mpsc::Receiver<Vec<f32>>,
     mixed: impl FnOnce() -> Result<(), ExportError>,
-    packets: &std::sync::mpsc::SyncSender<AudioBatch>,
+    batches: &std::sync::mpsc::SyncSender<Result<AudioBatch, ExportError>>,
 ) {
     let second = PROJECT_SAMPLE_RATE as usize * PROJECT_CHANNELS as usize;
     for chunk in mix {
         for samples in chunk.chunks(second) {
-            let batch = encoder.encode(samples).map_err(ExportError::failed);
+            let batch = encoder
+                .encode(samples)
+                .map(|packets| AudioBatch {
+                    packets,
+                    last: false,
+                })
+                .map_err(ExportError::failed);
             let failed = batch.is_err();
-            if packets.send(batch).is_err() || failed {
+            if batches.send(batch).is_err() || failed {
                 return;
             }
         }
     }
-    let last = mixed().and_then(|()| encoder.finish().map_err(ExportError::failed));
+    let last = mixed()
+        .and_then(|()| encoder.finish().map_err(ExportError::failed))
+        .map(|packets| AudioBatch {
+            packets,
+            last: true,
+        });
     // Fails only if the muxer side has already stopped.
-    let _ = packets.send(last);
+    let _ = batches.send(last);
 }
 
 /// Writes the audio packets to the muxer as they arrive, aligned to the video
 /// frames: all of them after the video and the muxer would keep the whole
 /// video in RAM.
-struct AudioInterleaver {
-    batches: std::sync::mpsc::Receiver<AudioBatch>,
-    batch: std::iter::Peekable<std::vec::IntoIter<vv_media::AudioPacket>>,
+struct AudioInterleaver<'a> {
+    batches: std::sync::mpsc::Receiver<Result<AudioBatch, ExportError>>,
+    packets: std::iter::Peekable<std::vec::IntoIter<vv_media::AudioPacket>>,
+    /// `packets` are the last ones.
+    ended: bool,
+    cancel: &'a AtomicBool,
 }
 
-impl AudioInterleaver {
-    fn new(batches: std::sync::mpsc::Receiver<AudioBatch>) -> Self {
+impl<'a> AudioInterleaver<'a> {
+    fn new(
+        batches: std::sync::mpsc::Receiver<Result<AudioBatch, ExportError>>,
+        cancel: &'a AtomicBool,
+    ) -> Self {
         Self {
             batches,
-            batch: Vec::new().into_iter().peekable(),
+            packets: Vec::new().into_iter().peekable(),
+            ended: false,
+            cancel,
         }
     }
 
@@ -1094,17 +1121,27 @@ impl AudioInterleaver {
         end_secs: f64,
     ) -> Result<(), ExportError> {
         loop {
-            while let Some(packet) = self.batch.next_if(|p| p.start_secs() < end_secs) {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(ExportError::Cancelled);
+            }
+            while let Some(packet) = self.packets.next_if(|p| p.start_secs() < end_secs) {
                 encoder
                     .write_audio_packet(packet)
                     .map_err(ExportError::failed)?;
             }
-            if self.batch.peek().is_some() {
+            if self.ended || self.packets.peek().is_some() {
                 return Ok(());
             }
-            match self.batches.recv() {
-                Ok(batch) => self.batch = batch?.into_iter().peekable(),
-                Err(_) => return Ok(()),
+            match self.batches.recv_timeout(CANCEL_POLL) {
+                Ok(batch) => {
+                    let AudioBatch { packets, last } = batch?;
+                    self.packets = packets.into_iter().peekable();
+                    self.ended = last;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(ExportError::failed("the audio encoder stopped early"));
+                }
             }
         }
     }

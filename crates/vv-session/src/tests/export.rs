@@ -2026,17 +2026,62 @@ fn a_cancelled_export_stops_its_audio_threads() {
     let (project, id) = long_audio_project(&dir, false);
     let settings = ExportSettings::new(dir.join("out.mp4"));
     let progress = Mutex::new(ExportProgress::default());
+    // Cancelled from the start: the audio threads run anyway, with more audio
+    // than their queues hold.
+    let cancel = AtomicBool::new(true);
+    let exported = export_timeline(&project, id, &settings, 0..1000, &progress, &cancel);
+    assert!(
+        matches!(exported, Err(ExportError::Cancelled)),
+        "{exported:?}"
+    );
+}
+
+fn encoder_with_audio(dir: &TempDir) -> vv_media::Encoder {
+    let audio = vv_media::AudioSettings::default();
+    vv_media::Encoder::new(
+        &dir.join("out.mp4"),
+        16,
+        16,
+        vv_core::Rational::new(25, 1),
+        &vv_media::VideoSettings::default(),
+        Some((PROJECT_SAMPLE_RATE, PROJECT_CHANNELS, &audio)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn cancelling_stops_the_wait_for_the_last_audio() {
+    let dir = TempDir::new("vv-export-cancel-tail");
+    let mut encoder = encoder_with_audio(&dir);
     let cancel = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let export =
-            scope.spawn(|| export_timeline(&project, id, &settings, 0..1000, &progress, &cancel));
-        while progress.lock().unwrap().current_frame == 0 && !export.is_finished() {
-            std::thread::yield_now();
-        }
+    // Open and silent, like an audio encoder still at work.
+    let (_batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    let mut audio = AudioInterleaver::new(batches_rx, &cancel);
+    let written = std::thread::scope(|scope| {
+        let tail = scope.spawn(|| audio.write_until(&mut encoder, f64::INFINITY));
         cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(
-            export.join().unwrap(),
-            Err(ExportError::Cancelled)
-        ));
+        tail.join().unwrap()
     });
+    assert!(
+        matches!(written, Err(ExportError::Cancelled)),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn audio_that_stops_before_its_last_batch_is_an_error() {
+    let dir = TempDir::new("vv-export-lost-audio");
+    let write_all = |last: bool| {
+        let mut encoder = encoder_with_audio(&dir);
+        let mut audio_encoder = encoder.take_audio().unwrap();
+        let packets = audio_encoder.encode(&[0.0; 48_000]).unwrap();
+        let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+        assert!(batches_tx.send(Ok(AudioBatch { packets, last })).is_ok());
+        drop(batches_tx);
+        let cancel = AtomicBool::new(false);
+        AudioInterleaver::new(batches_rx, &cancel).write_until(&mut encoder, f64::INFINITY)
+    };
+    assert!(write_all(true).is_ok());
+    let lost = write_all(false);
+    assert!(matches!(lost, Err(ExportError::Failed(_))), "{lost:?}");
 }
