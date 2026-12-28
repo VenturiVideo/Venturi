@@ -2,7 +2,7 @@
 //! integrated and true peak, readable while it is still being pushed.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::loudness::{
     ABSOLUTE_GATE_LUFS, RELATIVE_GATE_LU, SEGMENTS_PER_BLOCK, TruePeak, Weighted, loudness,
@@ -205,12 +205,14 @@ pub struct LoudnessTap {
     meter: Mutex<(LoudnessMeter, u64)>,
     channels: usize,
     id: u64,
-    /// Odd while the callback writes `reading` and `position`, which are
-    /// read together.
+    /// Odd while the callback writes `reading`, `position` and
+    /// `resets_done`, which are read together.
     version: AtomicU64,
     reading: [AtomicU32; 6],
     position: AtomicU64,
-    reset: AtomicBool,
+    resets: AtomicU64,
+    /// `resets` when `reading` was measured: behind it, the reading is old.
+    resets_done: AtomicU64,
 }
 
 impl LoudnessTap {
@@ -225,7 +227,8 @@ impl LoudnessTap {
                 .to_array()
                 .map(|value| AtomicU32::new(value.to_bits())),
             position: AtomicU64::new(0),
-            reset: AtomicBool::new(false),
+            resets: AtomicU64::new(0),
+            resets_done: AtomicU64::new(0),
         }
     }
 
@@ -235,7 +238,8 @@ impl LoudnessTap {
             return;
         };
         let (meter, next) = &mut *guard;
-        if self.reset.swap(false, Ordering::Relaxed) {
+        let resets = self.resets.load(Ordering::Relaxed);
+        if resets != self.resets_done.load(Ordering::Relaxed) {
             meter.reset();
         } else if *next != time {
             meter.jump();
@@ -245,6 +249,7 @@ impl LoudnessTap {
         let version = self.version.load(Ordering::Relaxed);
         self.version.store(version + 1, Ordering::Relaxed);
         fence(Ordering::Release);
+        self.resets_done.store(resets, Ordering::Relaxed);
         self.position.store(*next, Ordering::Relaxed);
         for (slot, value) in self.reading.iter().zip(meter.reading().to_array()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
@@ -270,9 +275,10 @@ impl LoudnessTap {
                 .each_ref()
                 .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)));
             let position = self.position.load(Ordering::Relaxed);
+            let resets_done = self.resets_done.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             if version.is_multiple_of(2) && self.version.load(Ordering::Relaxed) == version {
-                let reading = if self.reset.load(Ordering::Relaxed) {
+                let reading = if resets_done != self.resets.load(Ordering::Relaxed) {
                     LoudnessReading::NONE
                 } else {
                     LoudnessReading::from_array(reading)
@@ -285,7 +291,7 @@ impl LoudnessTap {
 
     /// Starts the measure over, also while nothing plays.
     pub fn reset(&self) {
-        self.reset.store(true, Ordering::Relaxed);
+        self.resets.fetch_add(1, Ordering::Relaxed);
     }
 }
 

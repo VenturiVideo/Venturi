@@ -3122,7 +3122,9 @@ fn an_emptied_track_does_not_leave_its_loudness_to_the_next_one() {
     let first = metered(vec![clip_at(a, 0, 0, 50)]);
     let mut muted = first.clone();
     muted.muted = true;
-    for emptied in [metered(Vec::new()), muted] {
+    let mut disabled = first.clone();
+    disabled.clips[0].disabled = true;
+    for emptied in [metered(Vec::new()), muted, disabled] {
         let steps = [
             vec![first.clone(), next.clone()],
             vec![emptied, next.clone()],
@@ -3161,6 +3163,7 @@ fn a_master_meter_starts_over_when_a_track_reaches_it_differently() {
     let mut tl = timeline(vec![audio_track(vec![clip_at(a, 0, 0, 50)])]);
     let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
     tl.master.effects = vec![vv_core::AudioEffect::new(meter)];
+    tl.tracks[0].mix.effects = tl.master.effects.clone();
     let snapshot = |tl: &Timeline| {
         let mut source =
             |_: &Path, _| Some(SampleBlocks::contiguous(Arc::new(vec![0.5; 500]), 0, 1));
@@ -3179,9 +3182,14 @@ fn a_master_meter_starts_over_when_a_track_reaches_it_differently() {
     quieter.tracks[0].mix.gain_db = -6.0;
     let mut muted = tl.clone();
     muted.tracks[0].muted = true;
-    for edited in [quieter, muted] {
+    let mut disabled = tl.clone();
+    disabled.tracks[0].clips[0].disabled = true;
+    for edited in [quieter, muted, disabled] {
         assert_eq!(kept(&edited), f32::NEG_INFINITY);
     }
+    let mut unmetered = tl.clone();
+    unmetered.tracks[0].mix.effects[0].enabled = false;
+    assert!(kept(&unmetered).is_finite(), "sounds the same");
     // Not decoded yet: nothing was edited.
     let mut pending = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut |_: &Path, _| None);
     pending.keep_loudness_of(&played);

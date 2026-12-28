@@ -351,7 +351,7 @@ pub struct MixSnapshot {
     pub tracks: Vec<Channel>,
     pub master: Channel,
     pub meters: MixMeters,
-    /// The clips of each track, decoded or not; none if it is not audible.
+    /// The clips each track plays, decoded or not; none if it is not audible.
     sources: Vec<HashSet<ClipId>>,
 }
 
@@ -415,7 +415,10 @@ impl MixSnapshot {
             }
         }
         let sources = || self.sources.iter().zip(&previous.sources);
-        let same_mix = self.tracks == previous.tracks
+        let same_mix = self.tracks.len() == previous.tracks.len()
+            && self.tracks.iter().zip(&previous.tracks).all(|(new, old)| {
+                new.bus == old.bus && heard(&new.inserts).eq(heard(&old.inserts))
+            })
             && sources().all(|(new, old)| new.is_empty() == old.is_empty());
         let same_tracks: Vec<bool> = sources()
             .map(|(new, old)| new == old || !new.is_disjoint(old))
@@ -473,7 +476,12 @@ impl MixSnapshot {
         );
         snapshot.sources = vec![HashSet::new(); timeline.tracks.len()];
         for (index, track) in timeline.audible_tracks() {
-            snapshot.sources[index] = track.clips.iter().map(|clip| clip.id).collect();
+            snapshot.sources[index] = track
+                .clips
+                .iter()
+                .filter(|clip| !clip.disabled && clip.freeze.is_none())
+                .map(|clip| clip.id)
+                .collect();
         }
         snapshot
     }

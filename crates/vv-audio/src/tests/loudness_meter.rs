@@ -112,3 +112,17 @@ fn the_true_peak_of_a_signal_that_ends_loud_is_not_missed() {
     assert_eq!(finished, 20.0 * reference.finish().log10());
     assert!(finished > running + 1.0);
 }
+
+#[test]
+fn a_reading_measured_before_a_reset_stays_hidden_until_the_next_one() {
+    let tap = LoudnessTap::new(RATE, 2);
+    let tone = sine(0.5, 1.0);
+    let frames = (tone.len() / 2) as u64;
+    tap.record(&tone, 0);
+    let before = tap.reading();
+    tap.reset();
+    tap.reset();
+    assert_eq!(tap.latest(), (LoudnessReading::NONE, frames));
+    tap.record(&tone, frames);
+    assert_eq!(tap.latest(), (before, 2 * frames));
+}
