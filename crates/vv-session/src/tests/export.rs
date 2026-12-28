@@ -2107,3 +2107,20 @@ fn a_panic_of_the_audio_mix_is_an_error() {
         "{written:?}"
     );
 }
+
+#[test]
+fn a_panic_of_the_audio_mix_after_the_encoding_stopped_is_contained() {
+    let dir = TempDir::new("vv-export-late-mix-panic");
+    let mut encoder = encoder_with_audio(&dir);
+    let audio_encoder = encoder.take_audio().unwrap();
+    let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    drop(batches_rx);
+    std::thread::scope(|scope| {
+        let (mix_tx, mix_rx) = std::sync::mpsc::sync_channel(1);
+        let mix = scope.spawn(move || {
+            while mix_tx.send(vec![0.0; 2048]).is_ok() {}
+            panic!("mix panic of the test")
+        });
+        scope.spawn(move || encode_audio(audio_encoder, mix_rx, || join_mix(mix), &batches_tx));
+    });
+}

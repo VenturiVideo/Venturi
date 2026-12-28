@@ -1063,8 +1063,9 @@ fn join_mix(
         .unwrap_or_else(|_| Err(ExportError::failed("the audio mix thread panicked")))
 }
 
-/// Encodes the `mix` chunks into `batches` until they end; `mixed` then says
-/// whether the mix is complete. An error is the last thing sent.
+/// Encodes the `mix` chunks into `batches` until they end or one fails, then
+/// closes `mix` and calls `mixed`, which says whether the mix is complete. An
+/// error is the last thing sent.
 fn encode_audio(
     mut encoder: vv_media::AudioEncoder,
     mix: std::sync::mpsc::Receiver<Vec<f32>>,
@@ -1072,8 +1073,8 @@ fn encode_audio(
     batches: &std::sync::mpsc::SyncSender<Result<AudioBatch, ExportError>>,
 ) {
     let second = PROJECT_SAMPLE_RATE as usize * PROJECT_CHANNELS as usize;
-    for chunk in mix {
-        for samples in chunk.chunks(second) {
+    let all_sent = mix.into_iter().all(|chunk| {
+        chunk.chunks(second).all(|samples| {
             let batch = encoder
                 .encode(samples)
                 .map(|packets| AudioBatch {
@@ -1082,12 +1083,15 @@ fn encode_audio(
                 })
                 .map_err(ExportError::failed);
             let failed = batch.is_err();
-            if batches.send(batch).is_err() || failed {
-                return;
-            }
-        }
+            batches.send(batch).is_ok() && !failed
+        })
+    });
+    // Even after a failure: a panic of an unjoined mix would unwind the export.
+    let mixed = mixed();
+    if !all_sent {
+        return;
     }
-    let last = mixed()
+    let last = mixed
         .and_then(|()| encoder.finish().map_err(ExportError::failed))
         .map(|packets| AudioBatch {
             packets,
