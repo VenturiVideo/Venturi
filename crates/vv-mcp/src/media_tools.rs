@@ -24,12 +24,15 @@ use crate::tools::*;
 const MAX_WINDOWS: i64 = 20_000;
 const DEFAULT_RENDER_WIDTH: u32 = 960;
 
-fn fail(message: impl Into<String>) -> Dispatch {
+pub(crate) fn fail(message: impl Into<String>) -> Dispatch {
     Dispatch::Handled(Err(ToolError(message.into())))
 }
 
 /// Runs `work` on its own thread; the result comes back through `Pending`.
-fn on_worker(session: &Session, work: impl FnOnce() -> ToolResult + Send + 'static) -> Dispatch {
+pub(crate) fn on_worker(
+    session: &Session,
+    work: impl FnOnce() -> ToolResult + Send + 'static,
+) -> Dispatch {
     let (tx, rx) = mpsc::channel();
     let waker = session.waker();
     std::thread::spawn(move || {
@@ -119,7 +122,7 @@ fn analysis_cost(key: StreamKey, secs: f64) -> f64 {
 
 /// Runs `render` on the one compositor, set to `precision`: creating a GPU
 /// device takes long, so it is not one per render nor per precision.
-fn with_compositor<R>(
+pub(crate) fn with_compositor<R>(
     precision: ProcessingPrecision,
     render: impl FnOnce(&vv_render::Compositor) -> R,
 ) -> R {
@@ -139,7 +142,7 @@ fn with_compositor<R>(
     }
 }
 
-fn export_error(e: ExportError) -> ToolError {
+pub(crate) fn export_error(e: ExportError) -> ToolError {
     ToolError(e.to_string())
 }
 

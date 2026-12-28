@@ -4,6 +4,7 @@
 
 mod dispatch;
 mod edit_tools;
+mod frame_tools;
 mod host;
 mod ids;
 mod json;

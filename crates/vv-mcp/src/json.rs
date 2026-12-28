@@ -295,7 +295,32 @@ pub(crate) fn clip_detail_json(
 ) -> Value {
     let mut value = clip_json(project, timeline, track_index, clip);
     value["effects"] = effects_json(&clip.effects);
+    keyframes_to_timeline(&mut value["effects"], clip);
     value
+}
+
+/// Keyframes are stored on source frames; an agent works on the timeline's.
+fn keyframes_to_timeline(value: &mut Value, clip: &Clip) {
+    match value {
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                match field.as_array_mut() {
+                    Some(keyframes) if key == "keyframes" => {
+                        for keyframe in keyframes {
+                            if let Some(frame) = keyframe[0].as_i64() {
+                                keyframe[0] = json!(clip.timeline_frame_at(frame));
+                            }
+                        }
+                    }
+                    _ => keyframes_to_timeline(field, clip),
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| keyframes_to_timeline(item, clip)),
+        _ => {}
+    }
 }
 
 /// The effects set on a clip, parameters by name, a value without

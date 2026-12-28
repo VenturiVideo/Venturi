@@ -890,3 +890,105 @@ fn get_timeline_lists_only_what_differs_from_a_fresh_clip() {
     );
     assert!(error(&mut session, get(Some(vec!["A7"]))).starts_with("no track \"A7\""));
 }
+
+fn keyframe(frame: i64, value: f32, interpolation: InterpolationArg) -> KeyframeArg {
+    KeyframeArg {
+        frame,
+        value,
+        interpolation,
+    }
+}
+
+#[test]
+fn set_keyframes_animates_in_one_step_on_timeline_frames() {
+    let mut session = Session::default();
+    let timeline = with_timeline(&mut session);
+    let clip = solid(&mut session, &timeline, 100, 50);
+    let set = |params| {
+        ToolCall::SetKeyframes(SetKeyframesArgs {
+            timeline_id: timeline.clone(),
+            if_revision: None,
+            clip_id: clip.clone(),
+            params,
+        })
+    };
+    let param = |param, keyframes| ParamKeyframesArg { param, keyframes };
+    let ease = InterpolationArg::EaseInOut;
+
+    let before = session.history.position();
+    let result = ok(
+        &mut session,
+        set(vec![
+            param(
+                KeyframeParamArg::Scale,
+                vec![keyframe(130, 2.0, ease), keyframe(110, 1.0, ease)],
+            ),
+            param(
+                KeyframeParamArg::PositionX,
+                vec![keyframe(110, 0.0, ease), keyframe(130, -300.0, ease)],
+            ),
+        ]),
+    );
+    assert_eq!(session.history.position(), before + 1);
+    let transform = &result["clip"]["effects"]["transform"];
+    let scale = json!([[110, 1.0, "EaseInOut"], [130, 2.0, "EaseInOut"]]);
+    assert_eq!(transform["scale_x"]["keyframes"], scale);
+    assert_eq!(transform["scale_y"]["keyframes"], scale);
+    assert_eq!(transform["position_x"]["keyframes"][1][1], -300.0);
+
+    let id = ids::timeline_id(&session.project, &timeline).unwrap();
+    let (track, clip_id) = ids::clip_ref(&session.project, id, &clip).unwrap();
+    let c = session.project.timelines[id].clip(track, clip_id).unwrap();
+    let zoom = |frame| c.effects.transform.value_at(c.source_frame_at(frame)).zoom;
+    assert_eq!(zoom(105), [1.0, 1.0]);
+    assert_eq!(zoom(120), [1.5, 1.5]);
+    assert_eq!(zoom(149), [2.0, 2.0]);
+
+    // An empty list goes back to the static value.
+    let cleared = ok(
+        &mut session,
+        set(vec![param(KeyframeParamArg::Scale, vec![])]),
+    );
+    assert!(cleared["clip"]["effects"]["transform"]["scale_x"].is_null());
+    ok(&mut session, ToolCall::Undo);
+    ok(&mut session, ToolCall::Undo);
+    assert_eq!(session.history.position(), before);
+}
+
+#[test]
+fn set_keyframes_refuses_what_would_not_play() {
+    let mut session = Session::default();
+    let timeline = with_timeline(&mut session);
+    let clip = solid(&mut session, &timeline, 100, 50);
+    let mut refused = |params: Vec<(KeyframeParamArg, i64, f32)>| {
+        let params = params
+            .into_iter()
+            .map(|(param, frame, value)| ParamKeyframesArg {
+                param,
+                keyframes: vec![keyframe(frame, value, InterpolationArg::Linear)],
+            })
+            .collect();
+        error(
+            &mut session,
+            ToolCall::SetKeyframes(SetKeyframesArgs {
+                timeline_id: timeline.clone(),
+                if_revision: None,
+                clip_id: clip.clone(),
+                params,
+            }),
+        )
+    };
+    use KeyframeParamArg as P;
+    assert_eq!(refused(vec![]), "no params given");
+    assert!(refused(vec![(P::Scale, 150, 1.0)]).starts_with("frame 150 is outside clip"));
+    assert_eq!(
+        refused(vec![(P::Opacity, 100, 101.0)]),
+        "opacity goes from 0 to 100"
+    );
+    assert!(refused(vec![(P::GainDb, 100, 0.0)]).contains("gain_db is for audio tracks"));
+    assert_eq!(
+        refused(vec![(P::Scale, 100, 1.0), (P::ScaleX, 100, 2.0)]),
+        "ScaleX is set twice"
+    );
+    assert_eq!(session.history.position(), 2);
+}
