@@ -13,10 +13,13 @@ members = [
     "crates/vv-mcp",
     "crates/vv-app",
 ]
+exclude = ["third_party"]
 
 # winit 0.30.13 ignores every file dragged from SpaceFM on X11 (#227).
 [patch.crates-io]
 winit = { git = "https://github.com/VenturiVideo/winit", rev = "171194b8560c69cd2e6d0798be26bc9184f0427f" }
+# 0.36.2 plus `surface_configure_callback` from emilk/egui#8615 (#247).
+egui-wgpu = { path = "third_party/egui-wgpu" }
 
 [workspace.package]
 edition = "2024"
