@@ -2,7 +2,7 @@
 //! integrated and true peak, readable while it is still being pushed.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::loudness::{
     ABSOLUTE_GATE_LUFS, RELATIVE_GATE_LU, SEGMENTS_PER_BLOCK, TruePeak, Weighted, loudness,
@@ -169,7 +169,8 @@ impl LoudnessMeter {
         });
     }
 
-    /// The signal jumped: the windows start over, what is measured stays.
+    /// The signal jumped: the windows start over, what is measured stays,
+    /// short of the peak between the last few samples before the jump.
     fn jump(&mut self) {
         self.weighted.restart();
         self.true_peak.restart();
@@ -203,15 +204,21 @@ pub struct LoudnessTap {
     /// Locked by the callback only, so never contended.
     meter: Mutex<(LoudnessMeter, u64)>,
     channels: usize,
+    id: u64,
+    /// Odd while the callback writes `reading` and `position`, which are
+    /// read together.
+    version: AtomicU64,
     reading: [AtomicU32; 6],
-    /// Timeline audio frame the reading is at.
     position: AtomicU64,
     reset: AtomicBool,
 }
 
 impl LoudnessTap {
     pub fn new(sample_rate: u32, channels: u16) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            version: AtomicU64::new(0),
             meter: Mutex::new((LoudnessMeter::new(sample_rate, channels), 0)),
             channels: channels.max(1) as usize,
             reading: LoudnessReading::NONE
@@ -235,25 +242,45 @@ impl LoudnessTap {
         }
         *next = time + (samples.len() / self.channels) as u64;
         meter.push(samples);
+        let version = self.version.load(Ordering::Relaxed);
+        self.version.store(version + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
         self.position.store(*next, Ordering::Relaxed);
         for (slot, value) in self.reading.iter().zip(meter.reading().to_array()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }
+        self.version.store(version + 2, Ordering::Release);
+    }
+
+    /// Tells a tap from the one that took its place.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn reading(&self) -> LoudnessReading {
-        if self.reset.load(Ordering::Relaxed) {
-            return LoudnessReading::NONE;
-        }
-        LoudnessReading::from_array(
-            self.reading
-                .each_ref()
-                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed))),
-        )
+        self.latest().0
     }
 
-    pub fn position(&self) -> u64 {
-        self.position.load(Ordering::Relaxed)
+    /// The reading, and the timeline audio frame it is at.
+    pub fn latest(&self) -> (LoudnessReading, u64) {
+        loop {
+            let version = self.version.load(Ordering::Acquire);
+            let reading = self
+                .reading
+                .each_ref()
+                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)));
+            let position = self.position.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if version.is_multiple_of(2) && self.version.load(Ordering::Relaxed) == version {
+                let reading = if self.reset.load(Ordering::Relaxed) {
+                    LoudnessReading::NONE
+                } else {
+                    LoudnessReading::from_array(reading)
+                };
+                return (reading, position);
+            }
+            std::hint::spin_loop();
+        }
     }
 
     /// Starts the measure over, also while nothing plays.

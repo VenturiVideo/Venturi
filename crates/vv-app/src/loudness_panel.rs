@@ -131,7 +131,9 @@ pub(crate) struct LoudnessView {
 /// The loudness played while the window is open, by `STEP_SECS`.
 #[derive(Default)]
 struct Trace {
-    of: Option<Key>,
+    /// The meter and the tap it was read from: a new tap measures another
+    /// signal.
+    of: Option<(Key, u64)>,
     points: Vec<Option<LoudnessPoint>>,
     last: Option<usize>,
 }
@@ -140,7 +142,7 @@ impl Trace {
     /// Steps between two repaints still joined: past them it is a jump.
     const MAX_GAP: usize = 10;
 
-    fn record(&mut self, of: Key, position: u64, point: LoudnessPoint) {
+    fn record(&mut self, of: (Key, u64), position: u64, point: LoudnessPoint) {
         if self.of != Some(of) {
             *self = Self {
                 of: Some(of),
@@ -182,12 +184,18 @@ pub(crate) fn show(
     analysis.poll();
     let key = (place.timeline, place.channel, place.index);
     let mine = analysis.of.filter(|(of, _)| *of == key);
-    let live = tap.map_or(LoudnessReading::NONE, LoudnessTap::reading);
-    let now = LoudnessPoint {
-        momentary: live.momentary,
-        short_term: live.short_term,
-    };
-    trace.record(key, tap.map_or(0, LoudnessTap::position), now);
+    let mut live = LoudnessReading::NONE;
+    if let Some(tap) = tap {
+        let (reading, position) = tap.latest();
+        live = reading;
+        let now = LoudnessPoint {
+            momentary: live.momentary,
+            short_term: live.short_term,
+        };
+        trace.record((key, tap.id()), position, now);
+    } else if trace.of.is_some_and(|(of, _)| of != key) {
+        *trace = Trace::default();
+    }
     let whole = match (&analysis.result, mine) {
         (Some(Ok(whole)), Some(_)) => Some(whole),
         _ => None,

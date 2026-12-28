@@ -50,7 +50,7 @@ fn a_moment_gone_quiet_keeps_its_short_term_loudness() {
         0,
     );
     let mut trace = Trace::default();
-    trace.record(key, 0, fading);
+    trace.record((key, 0), 0, fading);
     assert_eq!(trace.points, [Some(fading)]);
 }
 
@@ -61,14 +61,18 @@ fn the_trace_joins_repaints_but_not_jumps() {
     let step = (PROJECT_SAMPLE_RATE as f64 * STEP_SECS) as u64;
     let mut trace = Trace::default();
     for at in [0, 3, 40] {
-        trace.record(key(1), at * step, point(-14.0));
+        trace.record((key(1), 0), at * step, point(-14.0));
     }
     let drawn: Vec<usize> = (0..trace.points.len())
         .filter(|&i| trace.points[i].is_some())
         .collect();
     assert_eq!(drawn, [0, 1, 2, 3, 40]);
-    trace.record(key(2), 0, point(-14.0));
-    assert_eq!(trace.points.len(), 1, "another meter starts its own");
+    for of in [(key(2), 0), (key(2), 1)] {
+        trace.record(of, 5 * step, point(-14.0));
+        trace.record(of, 0, point(-14.0));
+        let drawn = trace.points.iter().flatten().count();
+        assert_eq!(drawn, 2, "another meter or tap starts its own");
+    }
 }
 
 #[test]

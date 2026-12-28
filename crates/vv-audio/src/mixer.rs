@@ -351,6 +351,8 @@ pub struct MixSnapshot {
     pub tracks: Vec<Channel>,
     pub master: Channel,
     pub meters: MixMeters,
+    /// The clips of each track, decoded or not; none if it is not audible.
+    sources: Vec<HashSet<ClipId>>,
 }
 
 impl MixSnapshot {
@@ -389,11 +391,14 @@ impl MixSnapshot {
             tracks,
             master,
             meters,
+            sources: Vec::new(),
         }
     }
 
     /// Takes over the loudness meters of `previous`, the same timeline, that
-    /// still measure the same thing: the same track through the same effects.
+    /// still measure the same thing: the same track through the same effects,
+    /// and for the master the same tracks mixed the same way. A cut is no
+    /// reason to start over.
     pub fn keep_loudness_of(&mut self, previous: &MixSnapshot) {
         fn heard(inserts: &[Insert]) -> impl Iterator<Item = &Insert> {
             inserts
@@ -409,13 +414,15 @@ impl MixSnapshot {
                 }
             }
         }
-        for track in 0..self.tracks.len().min(previous.tracks.len()) {
-            // A track has no id of its own: its clips tell it from another
-            // one moved to its place.
-            let (clips, old_clips) = (self.track_clips(track), previous.track_clips(track));
-            let same = clips.is_empty()
-                || old_clips.is_empty()
-                || clips.iter().any(|clip| old_clips.contains(clip));
+        let sources = || self.sources.iter().zip(&previous.sources);
+        let same_mix = self.tracks == previous.tracks
+            && sources().all(|(new, old)| new.is_empty() == old.is_empty());
+        let same_tracks: Vec<bool> = sources()
+            .map(|(new, old)| new == old || !new.is_disjoint(old))
+            .collect();
+        // A track has no id of its own: its clips tell it from another one
+        // moved to its place.
+        for (track, same) in same_tracks.into_iter().enumerate() {
             if same {
                 keep(
                     &mut self.meters.track_inserts[track],
@@ -424,20 +431,13 @@ impl MixSnapshot {
                 );
             }
         }
-        keep(
-            &mut self.meters.master_inserts,
-            &previous.meters.master_inserts,
-            [&self.master.inserts, &previous.master.inserts],
-        );
-    }
-
-    fn track_clips(&self, track: usize) -> HashSet<ClipId> {
-        self.groups
-            .iter()
-            .filter(|(t, _)| *t == track)
-            .flat_map(|(_, range)| &self.clips[range.clone()])
-            .map(|clip| clip.clip)
-            .collect()
+        if same_mix {
+            keep(
+                &mut self.meters.master_inserts,
+                &previous.meters.master_inserts,
+                [&self.master.inserts, &previous.master.inserts],
+            );
+        }
     }
 
     /// Runs the chains of `tracks` that have no clip here on silence, so
@@ -459,7 +459,7 @@ impl MixSnapshot {
         channels: u16,
         source: &mut impl AudioSource,
     ) -> Self {
-        collect_clips(
+        let (mut snapshot, _) = collect_clips(
             project,
             timeline,
             sample_rate,
@@ -470,8 +470,12 @@ impl MixSnapshot {
             0,
             0,
             None,
-        )
-        .0
+        );
+        snapshot.sources = vec![HashSet::new(); timeline.tracks.len()];
+        for (index, track) in timeline.audible_tracks() {
+            snapshot.sources[index] = track.clips.iter().map(|clip| clip.id).collect();
+        }
+        snapshot
     }
 
     /// Only for mixing the timeline audio frames `range`: the clips outside
