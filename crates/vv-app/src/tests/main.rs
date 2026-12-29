@@ -306,6 +306,49 @@ fn deleting_a_compound_clip_while_editing_it_goes_back_to_the_parent_timeline() 
     assert!(!app.session.project.timelines.contains_key(nested_id));
 }
 
+#[test]
+fn deleting_a_timeline_around_the_open_compound_clip_drops_it_from_the_breadcrumb() {
+    // Root, middle and inner, each opened from the one before: which ones are
+    // deleted, and what is left of the breadcrumb.
+    for (deleted, left) in [(vec![0], vec![1]), (vec![1], vec![0]), (vec![0, 1], vec![])] {
+        let mut app = VenturiApp::default();
+        let root = app.ensure_timeline();
+        let mut ids = vec![root];
+        for name in ["Middle", "Inner"] {
+            let mut timeline = app.session.project.timelines[root].clone();
+            timeline.name = name.into();
+            let id = app.session.project.timelines.insert(timeline);
+            insert_compound_media(&mut app, id);
+            ids.push(id);
+        }
+        app.timeline_state.playhead = 42;
+        app.enter_compound_timeline(ids[1], 0, Some(ClipId(1)));
+        app.enter_compound_timeline(ids[2], 0, Some(ClipId(2)));
+
+        let pool = &app.session.project.media_pool;
+        let media = |id| {
+            let item = pool.iter().find(|(_, item)| item.compound == Some(id));
+            item.expect("every timeline has a pool item").0
+        };
+        app.media_pool_state.selected = deleted.iter().map(|&i| media(ids[i])).collect();
+        app.delete_selected_media();
+        // What saving does: it looks up every timeline of the breadcrumb.
+        app.store_view();
+
+        let left: Vec<_> = left.into_iter().map(|i: usize| ids[i]).collect();
+        assert_eq!(app.timeline_id, Some(ids[2]), "{deleted:?}");
+        assert_eq!(app.timeline_stack, left, "{deleted:?}");
+        assert_eq!(app.entered_from.len(), left.len(), "{deleted:?}");
+
+        let view = &app.session.project.view;
+        let outermost = left.first().copied().unwrap_or(ids[2]);
+        assert_eq!(view.active_timeline, Some(outermost), "{deleted:?}");
+        if deleted == [1] {
+            assert_eq!(view.playheads[&root], 42, "where the root was left");
+        }
+    }
+}
+
 /// A compound clip has no file to decode: the peaks are
 /// composed from those of its nested audio clips.
 #[test]
@@ -2489,6 +2532,12 @@ fn the_auto_balance_needs_one_clip_under_the_playhead() {
     );
     assert!(!app.can_auto_balance(&[target(clip_a), target(clip_b)]));
     assert!(!app.can_auto_balance(&[]));
+
+    app.preview_paused_for_export = true;
+    assert!(
+        !app.can_auto_balance(&[target(clip_a)]),
+        "its render would replace the frozen viewer's frame"
+    );
 }
 
 /// Bug: "playback starts only if I select the clip".
@@ -2938,6 +2987,26 @@ fn select_clips_from_playhead_skips_the_ones_that_already_ended() {
         BTreeSet::from([(0, after), (1, under)])
     );
     assert!(!app.timeline_state.selected.contains(&(0, before)));
+}
+
+#[test]
+fn select_clips_from_playhead_takes_the_markers_from_there_on() {
+    let mut app = VenturiApp::default();
+    make_timeline_with_clip(&mut app, 0, 0, 100);
+    for frame in [10, 25, 60] {
+        app.timeline_state.playhead = frame;
+        app.add_marker_at_playhead();
+    }
+    let timeline_id = app.timeline_id.unwrap();
+    let markers = &app.session.project.timelines[timeline_id].markers;
+    let expected: BTreeSet<_> = markers[1..].iter().map(|m| m.id).collect();
+
+    app.timeline_state.playhead = 25;
+    app.select_clips_from_playhead();
+    assert_eq!(app.timeline_state.selected_markers(), Some(&expected));
+
+    app.select_all_clips();
+    assert_eq!(app.timeline_state.selected_markers(), None);
 }
 
 #[test]
@@ -3944,6 +4013,7 @@ fn dropping_a_project_opens_it_after_the_unsaved_changes_question() {
     let mut saved = VenturiApp::default();
     saved.create_timeline("Dropped".into(), vv_core::Rational::new(25, 1), (64, 48));
     saved.save_project_to(&project_path);
+    drop(saved);
 
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 10);
@@ -4498,6 +4568,7 @@ fn save_project_to_then_load_project_from_round_trips_and_resets_ui_state() {
     // A "new" project in memory (another clip, another
     // selection/playhead): loading must replace everything, not
     // merge.
+    drop(app);
     let mut app = VenturiApp::default();
     make_timeline_with_clip(&mut app, 0, 0, 999);
     app.timeline_state.playhead = 42;
@@ -4713,12 +4784,12 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    let (_, matches) = app
+    let (job, _, matches) = app
         .session
         .otio_awaiting_decision()
         .expect("a.mp4 is already there");
     assert_eq!(matches, 1);
-    app.finish_otio_import(Some(true));
+    app.finish_otio_import(job, Some(true));
 
     assert_eq!(
         app.session.project.media_pool.len(),
@@ -4735,8 +4806,8 @@ fn otio_media_already_in_the_pool_wait_for_the_reuse_choice() {
 
     app.import_otio_from(&otio_path);
     app.wait_for_otio_import();
-    assert!(app.session.otio_awaiting_decision().is_some());
-    app.finish_otio_import(Some(false));
+    let (job, ..) = app.session.otio_awaiting_decision().unwrap();
+    app.finish_otio_import(job, Some(false));
     assert_eq!(app.session.project.media_pool.len(), pool_len + 3);
     assert_eq!(app.session.project.folders.len(), 2);
 }
@@ -5596,6 +5667,33 @@ fn window_frame_bytes_follows_the_preview_resolution() {
     let media = hd_media(&mut app, 1, (1920, 1080));
     let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
     app.settings.preview_resolution = crate::settings::PreviewResolution::Half;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(960, 540)
+    );
+}
+
+#[test]
+fn window_frame_bytes_never_counts_a_media_above_its_own_size() {
+    let mut app = VenturiApp::default();
+    let small = hd_media(&mut app, 1, (640, 360));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, small, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Full;
+
+    assert_eq!(
+        app.window_frame_bytes(root, 0, 100),
+        vv_media::yuv420_frame_bytes(640, 360)
+    );
+}
+
+#[test]
+fn auto_preview_resolution_follows_the_viewer_scale() {
+    let mut app = VenturiApp::default();
+    let media = hd_media(&mut app, 1, (1920, 1080));
+    let root = timeline_60_with(&mut app, vec![media_clip_at(1, media, 0, 1000)]);
+    app.settings.preview_resolution = crate::settings::PreviewResolution::Auto;
+    app.viewer_scale = 0.4;
 
     assert_eq!(
         app.window_frame_bytes(root, 0, 100),

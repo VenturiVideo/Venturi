@@ -102,6 +102,9 @@ pub(crate) struct MixerPanelState {
     /// A plugin row was clicked; the app takes it and opens its editor.
     pub(crate) editor_requested: Option<(TimelineId, MixerChannel, usize)>,
     save_chain_dialog: Option<SaveChainDialog>,
+    loudness: crate::loudness_panel::LoudnessView,
+    /// A point of a loudness graph was clicked; the app takes it.
+    pub(crate) seek_requested: Option<vv_core::FrameIdx>,
 }
 
 /// "Save chain as preset…": the strip whose chain is saved, and the name
@@ -131,6 +134,7 @@ impl MixerPanelState {
     /// The project was replaced: a dialog would act on another one's strips.
     pub(crate) fn close_dialogs(&mut self) {
         self.save_chain_dialog = None;
+        self.loudness = Default::default();
     }
 
     /// The settings window opened by `edit`, or following the removal of an
@@ -278,10 +282,12 @@ pub(crate) fn show_mixer(
             commands.extend(effect_window(
                 ui.ctx(),
                 state,
+                project,
                 timeline_id,
                 timeline,
                 meters,
                 &mut presets,
+                chain,
             ));
             save_chain_dialog(ui.ctx(), state, project, &mut presets);
             effect_drawn = true;
@@ -292,10 +298,12 @@ pub(crate) fn show_mixer(
             commands.extend(effect_window(
                 ctx,
                 state,
+                project,
                 id,
                 timeline,
                 meters,
                 &mut presets,
+                chain,
             ));
         }
         None => state.open_effect = None,
@@ -452,6 +460,9 @@ pub(crate) fn channel_strip(timeline: &Timeline, channel: MixerChannel) -> Optio
 pub(crate) struct ChainView<'a> {
     pub(crate) installed: &'a [PluginInfo],
     pub(crate) scanning: bool,
+    /// Of the project's edits: a level measured at another one is outdated.
+    pub(crate) generation: u64,
+    pub(crate) playhead: vv_core::FrameIdx,
     pub(crate) known: &'a dyn Fn(&Vst3Effect) -> bool,
     pub(crate) latency_ms: &'a dyn Fn(u64) -> Option<f32>,
     pub(crate) failed: &'a dyn Fn(u64) -> bool,
@@ -499,8 +510,15 @@ pub(crate) fn effect_name(kind: &AudioEffectKind) -> String {
         AudioEffectKind::Mono => t!("mixer.effect_mono").into_owned(),
         AudioEffectKind::Equalizer(_) => t!("mixer.effect_eq").into_owned(),
         AudioEffectKind::Limiter(_) => t!("mixer.effect_limiter").into_owned(),
+        AudioEffectKind::LoudnessMeter(_) => t!("mixer.effect_loudness_meter").into_owned(),
         AudioEffectKind::Vst3(v) => v.name.clone(),
     }
+}
+
+/// One per kind of effect: egui keeps a window as wide as it has ever been,
+/// so a shared one would leave the narrow panels with an empty side.
+fn settings_window_id(kind: &AudioEffectKind) -> egui::Id {
+    egui::Id::new(("audio_effect_settings", std::mem::discriminant(kind)))
 }
 
 /// Settings of the effect in `state.open_effect`: closed when the effect is
@@ -508,10 +526,12 @@ pub(crate) fn effect_name(kind: &AudioEffectKind) -> String {
 fn effect_window(
     ctx: &egui::Context,
     state: &mut MixerPanelState,
+    project: &Project,
     timeline_id: TimelineId,
     timeline: &Timeline,
     meters: Option<&MixMeters>,
     presets: &mut EffectPresets,
+    chain: &ChainView,
 ) -> Vec<BoxedCommand> {
     let mut commands: Vec<BoxedCommand> = Vec::new();
     let Some((open_timeline, channel, index)) = state.open_effect else {
@@ -568,7 +588,7 @@ fn effect_window(
         channel_label(timeline, channel)
     );
     egui::Window::new(title)
-        .id(egui::Id::new("audio_effect_settings"))
+        .id(settings_window_id(&effect.kind))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -600,6 +620,22 @@ fn effect_window(
                 AudioEffectKind::Limiter(params) => {
                     crate::limiter_panel::show(ui, params, &activity)
                 }
+                AudioEffectKind::LoudnessMeter(params) => crate::loudness_panel::show(
+                    ui,
+                    params,
+                    meters.and_then(|m| m.loudness(channel, index)),
+                    &mut state.loudness,
+                    &mut state.seek_requested,
+                    crate::loudness_panel::Place {
+                        project,
+                        generation: chain.generation,
+                        playhead: chain.playhead,
+                        timeline: timeline_id,
+                        channel,
+                        index,
+                        scanning: chain.scanning,
+                    },
+                ),
                 AudioEffectKind::Vst3(_) => None,
             };
             if let Some(kind) = edited {

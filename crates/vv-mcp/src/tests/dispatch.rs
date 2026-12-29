@@ -231,6 +231,44 @@ fn save_open_and_new_project() {
 }
 
 #[test]
+fn a_failed_save_keeps_the_project_path_and_unsaved_state() {
+    let dir = test_dir("save-failure");
+    let mut session = Session::default();
+    let save = |path: &Path| {
+        ToolCall::SaveProject(SaveProjectArgs {
+            path: Some(path.display().to_string()),
+        })
+    };
+    ok(&mut session, ToolCall::CreateTimeline(create("T")));
+    let path = dir.join("p.vvproj");
+    ok(&mut session, save(&path));
+    ok(&mut session, ToolCall::CreateTimeline(create("U")));
+
+    let missing = dir.join("missing").join("p.vvproj");
+    assert!(error(&mut session, save(&missing)).starts_with("cannot save to "));
+
+    let project = ok(&mut session, ToolCall::GetProject);
+    assert_eq!(project["path"], json!(path));
+    assert_eq!(project["unsaved"], true);
+}
+
+#[test]
+fn a_project_open_elsewhere_is_refused_with_a_hint_to_attach() {
+    let dir = test_dir("already-open");
+    let path = dir.join("p.vvproj");
+    let mut window = Session::default();
+    window.save_to(&path).unwrap();
+
+    let open = ToolCall::OpenProject(OpenProjectArgs {
+        path: path.display().to_string(),
+    });
+    let message = error(&mut Session::default(), open);
+
+    assert!(message.contains("already open"), "{message}");
+    assert!(message.contains("--attach"), "{message}");
+}
+
+#[test]
 fn undo_and_redo_name_the_step() {
     let mut session = Session::default();
     assert_eq!(error(&mut session, ToolCall::Undo), "nothing to undo");
@@ -254,4 +292,77 @@ fn undo_and_redo_name_the_step() {
     );
     assert_eq!(ok(&mut session, ToolCall::Redo)["redone"], "InsertClips");
     assert_eq!(error(&mut session, ToolCall::Redo), "nothing to redo");
+}
+
+#[test]
+fn an_import_cut_short_by_a_new_project_is_reported() {
+    let dir = test_dir("import-replaced");
+    let args = ImportMediaArgs {
+        paths: vec![clip_file(&dir, "a.mp4").display().to_string()],
+    };
+    let mut session = Session::default();
+    let call = ToolCall::ImportMedia(args);
+    let Dispatch::Deferred(pending) = dispatch(&mut session, call, Progress::default()) else {
+        panic!("expected a deferred call");
+    };
+
+    session.new_project();
+
+    let result = session
+        .tick()
+        .iter()
+        .find_map(|event| pending.resolve(&mut session, event));
+    assert_eq!(
+        result.unwrap().unwrap_err().0,
+        "the import was cancelled: another project was opened"
+    );
+}
+
+#[test]
+fn a_merged_otio_import_is_reported_before_the_project_can_be_replaced() {
+    let dir = test_dir("otio-merged");
+    let clip = clip_file(&dir, "a.mp4");
+    let mut session = Session::default();
+    import(&mut session, &[&clip]);
+    let range = json!({
+        "OTIO_SCHEMA": "TimeRange.1",
+        "start_time": { "OTIO_SCHEMA": "RationalTime.1", "value": 0.0, "rate": 25.0 },
+        "duration": { "OTIO_SCHEMA": "RationalTime.1", "value": 10.0, "rate": 25.0 },
+    });
+    let otio = json!({
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": "Edit",
+        "tracks": { "OTIO_SCHEMA": "Stack.1", "children": [{
+            "OTIO_SCHEMA": "Track.1",
+            "kind": "Video",
+            "children": [{
+                "OTIO_SCHEMA": "Clip.1",
+                "source_range": range,
+                "media_reference": { "OTIO_SCHEMA": "ExternalReference.1", "target_url": "a.mp4" },
+            }],
+        }]},
+    });
+    let path = dir.join("edit.otio");
+    std::fs::write(&path, otio.to_string()).unwrap();
+    let call = ToolCall::ImportOtio(ImportOtioArgs {
+        path: path.display().to_string(),
+        reuse_existing_media: true,
+    });
+    let Dispatch::Deferred(pending) = dispatch(&mut session, call, Progress::default()) else {
+        panic!("expected a deferred call");
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let waiting = loop {
+        if let Some(event) = session.tick().pop() {
+            break event;
+        }
+        assert!(std::time::Instant::now() < deadline, "never read");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(matches!(waiting, SessionEvent::OtioNeedsDecision { .. }));
+
+    let result = pending.resolve(&mut session, &waiting);
+
+    assert!(result.unwrap().is_ok());
+    assert_eq!(session.project.timelines.len(), 1);
 }

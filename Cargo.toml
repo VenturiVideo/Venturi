@@ -14,9 +14,13 @@ members = [
     "crates/vv-app",
 ]
 
+# winit 0.30.13 ignores every file dragged from SpaceFM on X11 (#227).
+[patch.crates-io]
+winit = { git = "https://github.com/VenturiVideo/winit", rev = "171194b8560c69cd2e6d0798be26bc9184f0427f" }
+
 [workspace.package]
 edition = "2024"
-version = "0.8.6"
+version = "0.8.9"
 license = "GPL-3.0-or-later"
 
 [workspace.lints.clippy]

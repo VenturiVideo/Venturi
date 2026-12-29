@@ -25,7 +25,7 @@ fn effect_settings_belong_to_the_detached_mixer_viewport() {
             (viewport.viewport_ui_cb)(ui);
             observed.store(
                 ui.memory(|m| {
-                    m.area_rect(egui::Id::new("audio_effect_settings"))
+                    m.area_rect(settings_window_id(&AudioEffectKind::Mono))
                         .is_some()
                 }),
                 Ordering::SeqCst,
@@ -51,7 +51,7 @@ fn effect_settings_belong_to_the_detached_mixer_viewport() {
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         app.frame_ui(ui, &mut eframe::Frame::_new_kittest());
         assert!(ui.memory(|m| {
-            m.area_rect(egui::Id::new("audio_effect_settings"))
+            m.area_rect(settings_window_id(&AudioEffectKind::Mono))
                 .is_none()
         }));
     });
@@ -219,6 +219,8 @@ fn view() -> ChainView<'static> {
     ChainView {
         installed: &[],
         scanning: false,
+        generation: 0,
+        playhead: 0,
         known: &known,
         latency_ms: &latency_ms,
         failed: &failed,
@@ -402,4 +404,58 @@ fn applying_a_chain_closes_the_settings_of_that_strip() {
     assert!(state.open_effect.is_some());
     state.follow_edit(&apply, timeline, MixerChannel::Master);
     assert_eq!(state.open_effect, None);
+}
+
+#[test]
+fn a_settings_window_is_not_left_as_wide_as_the_one_opened_before_it() {
+    let compressor = AudioEffectKind::MultibandCompressor(vv_core::MultibandCompressor::DEFAULT);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    let mut timeline = plugin_timeline();
+    timeline.master.effects = [&compressor, &meter]
+        .map(|kind| AudioEffect::new(kind.clone()))
+        .into();
+    let mut project = Project::default();
+    let id = project.timelines.insert(timeline);
+    let width_after = |opened: &[usize]| {
+        let ctx = egui::Context::default();
+        let mut state = MixerPanelState::default();
+        for &index in opened {
+            state.open_effect = Some((id, MixerChannel::Master, index));
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let mut presets = EffectPresets {
+                        compressor: &mut Vec::new(),
+                        eq: &mut Vec::new(),
+                        chain: &mut Vec::new(),
+                        default_master_chain: &mut None,
+                    };
+                    let timeline = &project.timelines[id];
+                    effect_window(
+                        ui.ctx(),
+                        &mut state,
+                        &project,
+                        id,
+                        timeline,
+                        None,
+                        &mut presets,
+                        &view(),
+                    );
+                });
+                output.textures_delta.clear();
+            }
+        }
+        let rect = ctx.memory(|m| m.area_rect(settings_window_id(&meter)));
+        rect.unwrap().width()
+    };
+
+    let alone = width_after(&[1]);
+    assert!(alone < 790.0, "{alone}");
+    assert_eq!(width_after(&[0, 1]), alone);
 }
