@@ -72,11 +72,14 @@ impl PoolMenus<String, String> for LibraryMenus {
 }
 
 impl VenturiApp {
-    pub(crate) fn poll_library(&mut self) {
+    pub(crate) fn poll_library(&mut self, ctx: &egui::Context) {
         let errors = self.library.poll();
         if !errors.is_empty() {
             self.project_error =
                 Some(t!("library.save_failed", error = errors.join("\n")).into_owned());
+        }
+        if self.library.is_saving() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -350,14 +353,10 @@ impl VenturiApp {
             .map(|f| f.name.as_str())
             .collect();
         let name = new_folder_name(&taken);
-        match self.library.add_folder(name.clone(), parent.clone()) {
-            Ok(folder) => {
-                let pool = &mut self.library_ui.pool;
-                pool.expanded.extend(parent);
-                pool.start_rename(RenameTarget::Folder(folder), name);
-            }
-            Err(e) => self.library_result(Err(e)),
-        }
+        let folder = self.library.add_folder(name.clone(), parent.clone());
+        let pool = &mut self.library_ui.pool;
+        pool.expanded.extend(parent);
+        pool.start_rename(RenameTarget::Folder(folder), name);
     }
 
     pub(crate) fn show_library(&mut self, ui: &mut egui::Ui, preview_action: &mut Option<Browsed>) {
@@ -441,27 +440,12 @@ impl VenturiApp {
         );
         for event in events {
             match event {
-                PoolEvent::Rename(id, name) => {
-                    let result = self.library.rename_asset(&id, name);
-                    self.library_result(result);
-                }
-                PoolEvent::RenameFolder(id, name) => {
-                    let result = self.library.rename_folder(&id, name);
-                    self.library_result(result);
-                }
+                PoolEvent::Rename(id, name) => self.library.rename_asset(&id, name),
+                PoolEvent::RenameFolder(id, name) => self.library.rename_folder(&id, name),
                 PoolEvent::NewFolder(parent) => self.new_library_folder(parent),
-                PoolEvent::DeleteFolder(id) => {
-                    let result = self.library.remove_folder(&id);
-                    self.library_result(result);
-                }
-                PoolEvent::MoveItems(ids, folder) => {
-                    let result = self.library.move_assets(&ids, folder);
-                    self.library_result(result);
-                }
-                PoolEvent::MoveFolder(id, parent) => {
-                    let result = self.library.move_folder(&id, parent);
-                    self.library_result(result);
-                }
+                PoolEvent::DeleteFolder(id) => self.library.remove_folder(&id),
+                PoolEvent::MoveItems(ids, folder) => self.library.move_assets(&ids, folder),
+                PoolEvent::MoveFolder(id, parent) => self.library.move_folder(&id, parent),
                 PoolEvent::Open(id) => *preview_action = Some(Browsed::Asset(id)),
                 // Imported only once the drag leaves the library, see below.
                 PoolEvent::DragStarted(_) => {}

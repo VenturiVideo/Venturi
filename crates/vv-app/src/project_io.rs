@@ -415,9 +415,7 @@ impl VenturiApp {
         }
         let tree = vv_session::MediaTree::scan(&media);
         let origin = self.clipboard_origin();
-        if let Err(e) = self.library.import_tree(tree, folder, origin) {
-            self.project_error = Some(t!("library.save_failed", error = e).into_owned());
-        }
+        self.library.import_tree(tree, folder, origin);
     }
 
     /// Dropped or passed on the command line: a project is opened and an

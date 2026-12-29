@@ -3,6 +3,7 @@
 //! JSON file each so they can be synced or handed around one by one, and the
 //! folders the assets are sorted in.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use vv_core::clipboard::{ClipboardOrigin, ClipboardPayload};
 use vv_core::{Clip, MediaItem, Project, Rational};
 use vv_session::MediaTree;
+use vv_session::worker::Worker;
 
 use crate::paste_attributes::{Attribute, KeyframeAnchor, TimelineFormat};
 use crate::settings::Shortcut;
@@ -51,6 +53,15 @@ struct FoldersFile {
 impl Asset {
     pub fn item(&self) -> Option<&MediaItem> {
         self.payload.media_items().next()
+    }
+
+    fn to_file(&self) -> AssetFile {
+        AssetFile {
+            version: VERSION,
+            name: self.name.clone(),
+            folder: self.folder.clone(),
+            payload: self.payload.to_text(),
+        }
     }
 
     /// Whether a file it needs, also inside a compound clip, is gone.
@@ -113,10 +124,62 @@ struct PendingAsset {
     done: mpsc::Receiver<Result<Option<Asset>, String>>,
 }
 
+enum Change {
+    Write(PathBuf, Result<String, String>),
+    Remove(PathBuf, mpsc::Sender<Result<(), String>>),
+}
+
+/// The library's folder. Its JSON files change on one thread, in the order
+/// asked: a synced write waits for the disk, and a bulk move makes many.
+struct Disk {
+    root: PathBuf,
+    written: mpsc::Receiver<Result<(), String>>,
+    unwritten: Cell<usize>,
+    /// Dropping it waits for the queued changes.
+    worker: Worker<Change>,
+}
+
+impl Disk {
+    fn open(root: PathBuf) -> Self {
+        let (tx, written) = mpsc::channel();
+        let worker = Worker::spawn(move |changes: mpsc::Receiver<Change>| {
+            for change in changes {
+                // Nobody listens any more while the library closes.
+                let _ = match change {
+                    Change::Write(path, text) => {
+                        tx.send(text.and_then(|text| write_text(&path, &text)))
+                    }
+                    Change::Remove(path, done) => done.send(remove_file(&path)),
+                };
+            }
+        });
+        Self {
+            root,
+            written,
+            unwritten: Cell::new(0),
+            worker,
+        }
+    }
+
+    /// In the background; `Library::poll` returns the error, if any.
+    fn write(&self, path: PathBuf, value: &impl Serialize) {
+        if self.worker.send(Change::Write(path, to_json(value))) {
+            self.unwritten.set(self.unwritten.get() + 1);
+        }
+    }
+
+    /// Waits for the writes before it: one of them could bring the file back.
+    fn remove(&self, path: PathBuf) -> Result<(), String> {
+        let (tx, done) = mpsc::channel();
+        self.worker.send(Change::Remove(path, tx));
+        done.recv().map_err(|e| e.to_string())?
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Library {
     /// `None`: no home directory, the library is in memory only.
-    root: Option<PathBuf>,
+    disk: Option<Disk>,
     pub assets: Vec<Asset>,
     pub folders: Vec<LibraryFolder>,
     pub presets: Vec<(String, AttributePreset)>,
@@ -164,7 +227,7 @@ impl Library {
             .collect();
         presets.sort_by_cached_key(|(_, p)| p.name.to_lowercase());
         Self {
-            root: Some(root),
+            disk: Some(Disk::open(root)),
             assets,
             folders,
             presets,
@@ -180,7 +243,7 @@ impl Library {
     /// Copies the files of `payload` into the library in the background.
     pub fn add_asset(&mut self, name: String, folder: Option<String>, payload: ClipboardPayload) {
         let (tx, done) = mpsc::channel();
-        let root = self.root.clone();
+        let root = self.root().map(Path::to_owned);
         let asset = Asset {
             id: new_id(),
             name: name.clone(),
@@ -206,7 +269,8 @@ impl Library {
         tree: MediaTree,
         parent: Option<String>,
         origin: ClipboardOrigin,
-    ) -> Result<(), String> {
+    ) {
+        let known = self.folders.len();
         let mut ids: Vec<String> = Vec::with_capacity(tree.folders.len());
         for (name, inside) in tree.folders {
             let parent = inside.map(|i| ids[i].clone()).or_else(|| parent.clone());
@@ -215,11 +279,10 @@ impl Library {
                 .iter()
                 .find(|f| f.parent == parent && f.name == name)
                 .map(|f| f.id.clone());
-            let id = match existing {
-                Some(id) => id,
-                None => self.add_folder(name, parent)?,
-            };
-            ids.push(id);
+            ids.push(existing.unwrap_or_else(|| self.push_folder(name, parent)));
+        }
+        if self.folders.len() > known {
+            self.save_folders();
         }
         let present: Vec<(u64, Option<String>)> = self
             .assets
@@ -236,7 +299,7 @@ impl Library {
             let folder = inside.map(|i| ids[i].clone()).or_else(|| parent.clone());
             jobs.push((path, folder, tx));
         }
-        let root = self.root.clone();
+        let root = self.root().map(Path::to_owned);
         std::thread::spawn(move || {
             for (path, folder, tx) in jobs {
                 let result = file_asset(&path, folder, origin).and_then(|asset| {
@@ -255,12 +318,22 @@ impl Library {
                 let _ = tx.send(result);
             }
         });
-        Ok(())
     }
 
-    /// Collects the finished copies; returns the errors.
+    /// Whether changes are still on their way to the disk.
+    pub fn is_saving(&self) -> bool {
+        self.disk.as_ref().is_some_and(|d| d.unwritten.get() > 0)
+    }
+
+    /// Collects the finished copies and writes; returns the errors.
     pub fn poll(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
+        if let Some(disk) = &self.disk {
+            for result in disk.written.try_iter() {
+                disk.unwritten.set(disk.unwritten.get() - 1);
+                errors.extend(result.err());
+            }
+        }
         let mut i = 0;
         while i < self.pending.len() {
             match self.pending[i].done.try_recv() {
@@ -288,36 +361,37 @@ impl Library {
         self.assets.insert(at, asset);
     }
 
-    pub fn rename_asset(&mut self, id: &str, name: String) -> Result<(), String> {
+    pub fn rename_asset(&mut self, id: &str, name: String) {
         let Some(index) = self.assets.iter().position(|a| a.id == id) else {
-            return Ok(());
+            return;
         };
         let mut asset = self.assets.remove(index);
         asset.name = name;
-        let result = self.save_asset(&asset);
+        self.save_asset(&asset);
         self.insert_asset(asset);
-        result
     }
 
-    pub fn move_assets(&mut self, ids: &[String], folder: Option<String>) -> Result<(), String> {
+    pub fn move_assets(&mut self, ids: &[String], folder: Option<String>) {
         for index in 0..self.assets.len() {
             if ids.contains(&self.assets[index].id) && self.assets[index].folder != folder {
                 self.assets[index].folder = folder.clone();
-                self.save_asset(&self.assets[index])?;
+                self.save_asset(&self.assets[index]);
             }
         }
-        Ok(())
     }
 
-    fn save_asset(&self, asset: &Asset) -> Result<(), String> {
-        match &self.root {
-            Some(root) => write_asset(root, asset),
-            None => Ok(()),
+    fn save_asset(&self, asset: &Asset) {
+        if let Some(disk) = &self.disk {
+            disk.write(asset_path(&disk.root, &asset.id), &asset.to_file());
         }
+    }
+
+    fn root(&self) -> Option<&Path> {
+        self.disk.as_ref().map(|d| d.root.as_path())
     }
 
     pub fn media_dir(&self) -> Option<PathBuf> {
-        self.root.as_ref().map(|root| root.join("media"))
+        self.root().map(|root| root.join("media"))
     }
 
     /// Looks for the missing files of the asset under `base_dir`, by name,
@@ -341,7 +415,7 @@ impl Library {
                 None => missing += 1,
             }
         }
-        self.save_asset(&self.assets[index])?;
+        self.save_asset(&self.assets[index]);
         Ok(missing)
     }
 
@@ -349,36 +423,41 @@ impl Library {
         self.folders.iter().find(|f| f.id == id)
     }
 
-    pub fn add_folder(&mut self, name: String, parent: Option<String>) -> Result<String, String> {
+    pub fn add_folder(&mut self, name: String, parent: Option<String>) -> String {
+        let id = self.push_folder(name, parent);
+        self.save_folders();
+        id
+    }
+
+    fn push_folder(&mut self, name: String, parent: Option<String>) -> String {
         let id = new_id();
         self.folders.push(LibraryFolder {
             id: id.clone(),
             name,
             parent,
         });
-        self.save_folders()?;
-        Ok(id)
+        id
     }
 
-    pub fn rename_folder(&mut self, id: &str, name: String) -> Result<(), String> {
+    pub fn rename_folder(&mut self, id: &str, name: String) {
         if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) {
             folder.name = name;
         }
-        self.save_folders()
+        self.save_folders();
     }
 
     /// The caller checks that `parent` is not inside `id`.
-    pub fn move_folder(&mut self, id: &str, parent: Option<String>) -> Result<(), String> {
+    pub fn move_folder(&mut self, id: &str, parent: Option<String>) {
         if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) {
             folder.parent = parent;
         }
-        self.save_folders()
+        self.save_folders();
     }
 
     /// As in the project's pool, its content moves up one level.
-    pub fn remove_folder(&mut self, id: &str) -> Result<(), String> {
+    pub fn remove_folder(&mut self, id: &str) {
         let Some(index) = self.folders.iter().position(|f| f.id == id) else {
-            return Ok(());
+            return;
         };
         let removed = self.folders.remove(index);
         for folder in &mut self.folders {
@@ -392,20 +471,19 @@ impl Library {
             .filter(|a| a.folder.as_deref() == Some(id))
             .map(|a| a.id.clone())
             .collect();
-        self.move_assets(&contained, removed.parent)?;
-        self.save_folders()
+        self.move_assets(&contained, removed.parent);
+        self.save_folders();
     }
 
-    fn save_folders(&self) -> Result<(), String> {
-        match &self.root {
-            Some(root) => write_json(
-                &root.join("folders.json"),
+    fn save_folders(&self) {
+        if let Some(disk) = &self.disk {
+            disk.write(
+                disk.root.join("folders.json"),
                 &FoldersFile {
                     version: VERSION,
                     folders: self.folders.clone(),
                 },
-            ),
-            None => Ok(()),
+            );
         }
     }
 
@@ -415,11 +493,11 @@ impl Library {
             return Ok(());
         };
         let removed = self.assets.remove(index);
-        let Some(root) = &self.root else {
+        let Some(disk) = &self.disk else {
             return Ok(());
         };
-        remove_file(&root.join("assets").join(format!("{id}.json")))?;
-        let media_dir = root.join("media");
+        disk.remove(asset_path(&disk.root, id))?;
+        let media_dir = disk.root.join("media");
         for item in removed.payload.files() {
             let used = self
                 .assets
@@ -449,22 +527,18 @@ impl Library {
             .map(|(id, _)| id.clone())
     }
 
-    pub fn add_preset(&mut self, preset: AttributePreset) -> Result<String, String> {
+    pub fn add_preset(&mut self, preset: AttributePreset) -> String {
         let id = new_id();
         self.presets.push((id.clone(), preset.clone()));
-        self.update_preset(&id, |p| *p = preset)?;
-        Ok(id)
+        self.update_preset(&id, |p| *p = preset);
+        id
     }
 
     /// Changes a preset and saves it. A shortcut taken by this preset is
     /// taken away from the others.
-    pub fn update_preset(
-        &mut self,
-        id: &str,
-        change: impl FnOnce(&mut AttributePreset),
-    ) -> Result<(), String> {
+    pub fn update_preset(&mut self, id: &str, change: impl FnOnce(&mut AttributePreset)) {
         let Some(index) = self.presets.iter().position(|(i, _)| i == id) else {
-            return Ok(());
+            return;
         };
         change(&mut self.presets[index].1);
         let mut dirty = vec![index];
@@ -476,22 +550,20 @@ impl Library {
                 }
             }
         }
-        let result = match &self.root {
-            Some(root) => dirty.iter().try_for_each(|&i| {
+        if let Some(disk) = &self.disk {
+            for i in dirty {
                 let (id, preset) = &self.presets[i];
-                write_json(&root.join("presets").join(format!("{id}.json")), preset)
-            }),
-            None => Ok(()),
-        };
+                disk.write(preset_path(&disk.root, id), preset);
+            }
+        }
         self.presets
             .sort_by_cached_key(|(_, p)| p.name.to_lowercase());
-        result
     }
 
     pub fn remove_preset(&mut self, id: &str) -> Result<(), String> {
         self.presets.retain(|(i, _)| i != id);
-        match &self.root {
-            Some(root) => remove_file(&root.join("presets").join(format!("{id}.json"))),
+        match &self.disk {
+            Some(disk) => disk.remove(preset_path(&disk.root, id)),
             None => Ok(()),
         }
     }
@@ -533,7 +605,7 @@ fn store_asset(root: &Path, mut asset: Asset) -> Result<Asset, String> {
             item.path = copy_to_media(&media_dir, &item.path, item.content_hash)?;
         }
     }
-    write_asset(root, &asset)?;
+    write_text(&asset_path(root, &asset.id), &to_json(&asset.to_file())?)?;
     Ok(asset)
 }
 
@@ -675,22 +747,21 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn write_asset(root: &Path, asset: &Asset) -> Result<(), String> {
-    write_json(
-        &root.join("assets").join(format!("{}.json", asset.id)),
-        &AssetFile {
-            version: VERSION,
-            name: asset.name.clone(),
-            folder: asset.folder.clone(),
-            payload: asset.payload.to_text(),
-        },
-    )
+fn asset_path(root: &Path, id: &str) -> PathBuf {
+    root.join("assets").join(format!("{id}.json"))
 }
 
-fn write_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+fn preset_path(root: &Path, id: &str) -> PathBuf {
+    root.join("presets").join(format!("{id}.json"))
+}
+
+fn to_json(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     vv_core::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }

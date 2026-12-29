@@ -5679,8 +5679,7 @@ fn a_library_asset_previews_without_joining_the_project_until_dragged() {
     let mut app = VenturiApp::default();
     let origin = app.clipboard_origin();
     app.library
-        .import_tree(vv_session::MediaTree::scan(&[path]), None, origin)
-        .unwrap();
+        .import_tree(vv_session::MediaTree::scan(&[path]), None, origin);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while app.library.pending().next().is_some() {
         let errors = app.library.poll();
