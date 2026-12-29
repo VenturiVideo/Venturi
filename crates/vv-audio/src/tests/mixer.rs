@@ -3249,6 +3249,7 @@ fn rejected_loudness_does_not_replace_the_last_accepted_measurement() {
     let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
     let clock = PlaybackClock::default();
     clock.play();
+    let allocations = ALLOCS.with(|c| c.get());
     clock.render_buffer(&snap, &mut state, 0, &mut out);
     assert!(out.iter().any(|s| *s != 0.0));
     let before = tap.latest();
@@ -3263,6 +3264,7 @@ fn rejected_loudness_does_not_replace_the_last_accepted_measurement() {
     clock.render_buffer(&snap, &mut state, 2 * frames as u64, &mut out);
     assert_eq!(tap.latest().1, 3 * frames as u64);
     assert!(tap.reading().true_peak < -15.0);
+    assert_eq!(ALLOCS.with(|c| c.get()) - allocations, 0);
 }
 
 #[test]
