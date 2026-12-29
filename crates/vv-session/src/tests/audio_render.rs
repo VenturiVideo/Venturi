@@ -2044,9 +2044,8 @@ fn the_levels_on_disk_drop_the_least_recently_used_files_over_their_budget() {
     );
 }
 
-#[test]
-fn a_level_read_back_from_disk_counts_as_use() {
-    let root = TempDir::new("vv-session-levels-touch");
+fn check_reading_a_level_counts_as_use(name: &str, read_only: bool) {
+    let root = TempDir::new(name);
     let source = root.join("a.wav");
     std::fs::write(&source, b"x").unwrap();
     let stamp = stamp(&source).unwrap();
@@ -2065,6 +2064,12 @@ fn a_level_read_back_from_disk_counts_as_use() {
         .set_modified(old)
         .unwrap();
 
+    if read_only {
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+    }
+
     // A new session: only the file has it.
     let fresh = LevelCache {
         dir: cache.dir.clone(),
@@ -2073,6 +2078,18 @@ fn a_level_read_back_from_disk_counts_as_use() {
     assert_eq!(fresh.get(1), Some(part));
     let touched = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert!(touched > old, "the prune must not take it first");
+}
+
+#[test]
+fn a_level_read_back_from_disk_counts_as_use() {
+    check_reading_a_level_counts_as_use("vv-session-levels-touch", false);
+}
+
+/// Windows does not change the time of a read-only file at all.
+#[cfg(unix)]
+#[test]
+fn a_read_only_level_read_back_from_disk_counts_as_use() {
+    check_reading_a_level_counts_as_use("vv-session-levels-touch-read-only", true);
 }
 
 #[test]

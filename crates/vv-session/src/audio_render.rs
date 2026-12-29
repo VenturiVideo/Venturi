@@ -628,8 +628,13 @@ impl LevelCache {
         let path = self.path(key)?;
         let bytes = std::fs::read(&path).ok()?;
         // The prune drops by last use, not by when the file was written.
-        // Windows changes the time only through a writable handle.
-        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+        // Windows changes the time only through a writable handle, which Unix
+        // denies for a read-only file.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .or_else(|_| std::fs::File::open(&path));
+        if let Ok(file) = file {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
         let (sources, part) = decode_parts(&bytes)?;
