@@ -468,3 +468,100 @@ fn a_name_as_long_as_the_filesystem_allows_still_saves() {
 
     assert_eq!(timeline_names(&path), ["Long"]);
 }
+
+#[test]
+fn a_file_with_the_name_of_a_temp_file_is_left_alone() {
+    let dir = TempDir::new("vv-core-persistence-taken");
+    let path = dir.join("project.vvproj");
+    let taken = dir.join(format!(
+        ".venturi-save.{}.{}.tmp",
+        std::process::id(),
+        SAVE.load(Ordering::Relaxed)
+    ));
+    std::fs::write(&taken, "precious").unwrap();
+
+    save_project(&titled("Saved"), &path).expect("save failed");
+
+    assert_eq!(timeline_names(&path), ["Saved"]);
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "precious");
+}
+
+#[cfg(unix)]
+#[test]
+fn access_that_cannot_be_kept_is_narrowed() {
+    let without_group = |mode| mode_to_give(mode, false, true);
+    assert_eq!(without_group(0o640), 0o600);
+    assert_eq!(without_group(0o664), 0o644);
+    assert_eq!(without_group(0o604), 0o600, "the old group had no access");
+    assert_eq!(mode_to_give(0o664, true, false), 0o600);
+    assert_eq!(mode_to_give(0o664, true, true), 0o664);
+}
+
+#[cfg(unix)]
+#[test]
+fn saving_over_a_project_keeps_its_group() {
+    use std::os::unix::fs::{MetadataExt, chown};
+    let dir = TempDir::new("vv-core-persistence-group");
+    let path = dir.join("project.vvproj");
+    save_project(&titled("First"), &path).expect("save failed");
+    let own = std::fs::metadata(&path).unwrap().gid();
+    let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+    let changed = String::from_utf8(groups.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|gid| gid.parse().unwrap())
+        .find(|&gid: &u32| gid != own && chown(&path, None, Some(gid)).is_ok());
+    let Some(gid) = changed else {
+        eprintln!("skipped: the user has one group");
+        return;
+    };
+
+    save_project(&titled("Second"), &path).expect("save failed");
+
+    assert_eq!(timeline_names(&path), ["Second"]);
+    assert_eq!(std::fs::metadata(&path).unwrap().gid(), gid);
+}
+
+/// `user::rw-`, `user:<uid>:rw-`, `group::---`, `mask::rw-`, `other::---`.
+#[cfg(target_os = "linux")]
+fn acl_for(uid: u32) -> Vec<u8> {
+    const NO_ID: u32 = u32::MAX;
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, NO_ID),
+        (0x02, 6, uid),
+        (0x04, 0, NO_ID),
+        (0x10, 6, NO_ID),
+        (0x20, 0, NO_ID),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saving_over_a_project_keeps_its_acl_and_not_the_one_of_the_folder() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new("vv-core-persistence-acl");
+    let (shared, private) = (dir.join("shared.vvproj"), dir.join("private.vvproj"));
+    save_project(&titled("First"), &shared).expect("save failed");
+    save_project(&titled("First"), &private).expect("save failed");
+    let of_file = acl_for(12345);
+    if xattr::set(&shared, ACL, &of_file).is_err()
+        || xattr::set(&*dir, "system.posix_acl_default", &acl_for(54321)).is_err()
+    {
+        eprintln!("skipped: no ACLs on this filesystem");
+        return;
+    }
+    let mode = std::fs::metadata(&private).unwrap().mode();
+
+    save_project(&titled("Second"), &shared).expect("save failed");
+    save_project(&titled("Second"), &private).expect("save failed");
+
+    assert_eq!(xattr::get(&shared, ACL).unwrap(), Some(of_file));
+    assert_eq!(xattr::get(&private, ACL).unwrap(), None);
+    assert_eq!(std::fs::metadata(&private).unwrap().mode(), mode);
+}

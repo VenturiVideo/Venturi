@@ -207,6 +207,39 @@ fn project_copies_reuse_an_identical_file_and_never_overwrite_another() {
         dir.join("logo (2).png")
     );
     assert_eq!(std::fs::read(&first).unwrap(), b"logo");
+
+    std::fs::write(&other, b"icon").unwrap();
+    assert_eq!(
+        copy_for_project(&other, &dir, &|_| true).unwrap(),
+        dir.join("logo (3).png"),
+        "same size, other content"
+    );
+
+    std::fs::write(&other, b"home").unwrap();
+    let asked = std::cell::Cell::new(0);
+    let stop_at_second = |_| {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(copy_for_project(&other, &dir, &stop_at_second).is_err());
+    assert_eq!(asked.get(), 2, "asked again after a mismatch");
+}
+
+#[test]
+fn a_project_copy_skips_a_name_it_cannot_read() {
+    let root = vv_media::test_support::TempDir::new("vv-app-library-unreadable-copy");
+    let dir = root.join("project");
+    // A folder opens like a file of its size, but reading it fails.
+    let unreadable = dir.join("logo.png");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    let size = std::fs::metadata(&unreadable).unwrap().len();
+    let src = root.join("logo.png");
+    std::fs::write(&src, vec![7; size as usize]).unwrap();
+
+    assert_eq!(
+        copy_for_project(&src, &dir, &|_| true).unwrap(),
+        dir.join("logo (2).png")
+    );
 }
 
 fn wait_for_pending(library: &mut Library) {

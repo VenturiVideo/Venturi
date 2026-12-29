@@ -67,7 +67,7 @@ pub fn run(request: RelinkRequest, progress: &RelinkProgress) -> Option<RelinkOu
             let index = if offline.is_empty() {
                 Default::default()
             } else {
-                index_media_by_filename(&base_dir)
+                index_media_by_filename(&base_dir, &progress.cancel)?
             };
             if progress.cancel.load(Ordering::Relaxed) {
                 return None;
@@ -101,15 +101,18 @@ pub fn run(request: RelinkRequest, progress: &RelinkProgress) -> Option<RelinkOu
 }
 
 /// All the files under `base_dir` by name: on equal names the least nested
-/// one wins.
-pub fn index_media_by_filename(base_dir: &Path) -> HashMap<std::ffi::OsString, PathBuf> {
+/// one wins. `None` if cancelled.
+pub fn index_media_by_filename(
+    base_dir: &Path,
+    cancel: &AtomicBool,
+) -> Option<HashMap<std::ffi::OsString, PathBuf>> {
     let mut index = HashMap::new();
-    for path in crate::forced_relink::files_under(base_dir) {
+    for path in crate::forced_relink::files_under(base_dir, cancel)? {
         if let Some(name) = path.file_name() {
             index.entry(name.to_owned()).or_insert(path);
         }
     }
-    index
+    Some(index)
 }
 
 #[cfg(test)]
