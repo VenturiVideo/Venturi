@@ -853,6 +853,7 @@ impl MixState {
         }
         for nested in self.nested.iter_mut().flatten() {
             nested.rendered.clear();
+            nested.state.next = None;
         }
         self.idle.fill(Idle::SETTLED);
     }
@@ -888,7 +889,7 @@ impl NestedState {
     /// Within the capacity: no allocations, it runs in the callback.
     fn continue_from(&mut self, previous: &NestedState) {
         self.state.continue_from(&previous.state);
-        if self.channels != previous.channels {
+        if self.channels != previous.channels || previous.state.next.is_none() {
             return;
         }
         let ch = self.channels;
