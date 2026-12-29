@@ -3,7 +3,7 @@
 //! length of the timeline (plans/AUDIO_LIVE_MIX.md §3.2). The levels of
 //! the normalizations are rendered the same way, by segment (§3.3).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -968,45 +968,57 @@ impl<'c> StreamingAudio<'c> {
         for reader in &mut self.readers {
             reader.used = false;
         }
-        for (i, (path, stream, frames)) in to_read.iter().enumerate() {
-            if last && i > 0 && to_read[i - 1].0 != *path {
-                self.readers.retain(|r| r.path != to_read[i - 1].0);
+        let mut to_read = VecDeque::from(to_read);
+        while let Some(key) = to_read.pop_front() {
+            let window = self.read_window(&key, &to_read)?;
+            if last && to_read.front().is_none_or(|next| next.0 != key.0) {
+                self.readers.retain(|r| r.path != key.0);
             }
-            // A stream the file does not have is `Missing`.
-            if *stream >= self.stream_count(path)? {
-                continue;
+            if let Some(window) = window {
+                self.windows.insert(key, window);
             }
-            let reader = match self
-                .readers
-                .iter()
-                .position(|r| r.serves(path, *stream, frames.start))
-            {
-                Some(reader) => reader,
-                None => {
-                    let mut streams: Vec<usize> = to_read[i..]
-                        .iter()
-                        .take_while(|(p, _, f)| {
-                            p == path && f.start <= frames.start + READ_AHEAD_FRAMES
-                        })
-                        .map(|(_, s, _)| *s)
-                        .filter(|s| *s < self.cache.streams[path])
-                        .collect();
-                    streams.sort_unstable();
-                    streams.dedup();
-                    self.readers
-                        .push(Reader::open(path.clone(), streams, frames.start));
-                    self.readers.len() - 1
-                }
-            };
-            let window = self.readers[reader].read(*stream, frames.clone())?;
-            self.windows
-                .insert((path.clone(), *stream, frames.clone()), window);
         }
         self.readers.retain(|reader| reader.used && !last);
         for reader in &mut self.readers {
             reader.trim();
         }
         Ok(())
+    }
+
+    fn read_window(
+        &mut self,
+        key: &WindowKey,
+        remaining: &VecDeque<WindowKey>,
+    ) -> Result<Option<SampleBlocks>, ExportError> {
+        let (path, stream, frames) = key;
+        // A stream the file does not have is `Missing`.
+        let count = self.stream_count(path)?;
+        if *stream >= count {
+            return Ok(None);
+        }
+        let reader = match self
+            .readers
+            .iter()
+            .position(|r| r.serves(path, *stream, frames.start))
+        {
+            Some(reader) => reader,
+            None => {
+                let mut streams: Vec<usize> = std::iter::once(key)
+                    .chain(remaining)
+                    .take_while(|(p, _, f)| {
+                        p == path && f.start <= frames.start + READ_AHEAD_FRAMES
+                    })
+                    .map(|(_, s, _)| *s)
+                    .filter(|s| *s < count)
+                    .collect();
+                streams.sort_unstable();
+                streams.dedup();
+                self.readers
+                    .push(Reader::open(path.clone(), streams, frames.start));
+                self.readers.len() - 1
+            }
+        };
+        self.readers[reader].read(*stream, frames.clone()).map(Some)
     }
 
     fn stream_count(&mut self, path: &Path) -> Result<usize, ExportError> {

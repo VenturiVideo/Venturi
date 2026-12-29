@@ -347,6 +347,25 @@ fn a_stream_the_file_does_not_have_is_silent() {
 }
 
 #[test]
+fn the_last_chunk_reads_each_file_even_with_a_missing_stream_in_the_queue() {
+    let dir = TempDir::new("vv-audio-render-test");
+    let a = chirp(&dir, "a.wav", 48_000, 2);
+    let b = chirp(&dir, "b.wav", 48_000, 2);
+    let first = (a.clone(), 0, 0..1024);
+    let missing = (a.clone(), 1, 1024..2048);
+    let next = (b, 0, 0..1024);
+    let mut cache = LevelCache::default();
+    let mut audio = StreamingAudio::new(&mut cache);
+    audio
+        .load([first.clone(), missing.clone(), next.clone()].into(), true)
+        .unwrap();
+    assert!(audio.windows.contains_key(&first));
+    assert!(!audio.windows.contains_key(&missing));
+    assert!(audio.windows.contains_key(&next));
+    assert!(audio.readers.is_empty());
+}
+
+#[test]
 fn a_break_from_the_sink_stops_the_render() {
     let dir = TempDir::new("vv-audio-render-test");
     let mut project = Project::default();
