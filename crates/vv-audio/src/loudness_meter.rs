@@ -91,6 +91,15 @@ pub struct LoudnessMeter {
 }
 
 impl LoudnessMeter {
+    fn copy_state(&mut self, other: &Self) {
+        self.weighted.copy_state(&other.weighted);
+        self.true_peak.copy_state(&other.true_peak);
+        self.recent = other.recent;
+        self.seen = other.seen;
+        self.bins.copy_from_slice(other.bins.as_ref());
+        self.reading = other.reading;
+    }
+
     pub fn new(sample_rate: u32, channels: u16) -> Self {
         let channels = channels.max(1) as usize;
         let mut true_peak = TruePeak::new(channels);
@@ -199,10 +208,18 @@ fn integrated(bins: &[(u32, f64); BINS]) -> f64 {
     loudness(mean(from.min(BINS - 1)))
 }
 
+// One output buffer can span several mix blocks. Keep its accumulated
+// measurements separate until the playback clock accepts the whole buffer.
+struct TapState {
+    accepted: LoudnessMeter,
+    staged: LoudnessMeter,
+    pending: Option<(u64, u64)>,
+}
+
 /// A meter fed by the realtime callback and read by the UI.
 pub struct LoudnessTap {
     /// Locked by the callback only, so never contended.
-    meter: Mutex<(LoudnessMeter, u64)>,
+    meter: Mutex<TapState>,
     channels: usize,
     id: u64,
     /// Odd while the callback writes `reading`, `position` and
@@ -221,7 +238,11 @@ impl LoudnessTap {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             version: AtomicU64::new(0),
-            meter: Mutex::new((LoudnessMeter::new(sample_rate, channels), 0)),
+            meter: Mutex::new(TapState {
+                accepted: LoudnessMeter::new(sample_rate, channels),
+                staged: LoudnessMeter::new(sample_rate, channels),
+                pending: None,
+            }),
             channels: channels.max(1) as usize,
             reading: LoudnessReading::NONE
                 .to_array()
@@ -233,25 +254,54 @@ impl LoudnessTap {
     }
 
     /// `samples` start at timeline audio frame `time`.
-    pub(crate) fn record(&self, samples: &[f32], time: u64) {
+    pub(crate) fn stage(&self, samples: &[f32], time: u64) {
         let Ok(mut guard) = self.meter.try_lock() else {
             return;
         };
-        let (meter, next) = &mut *guard;
+        let TapState {
+            accepted,
+            staged,
+            pending,
+        } = &mut *guard;
         let resets = self.resets.load(Ordering::Relaxed);
-        if resets != self.resets_done.load(Ordering::Relaxed) {
-            meter.reset();
-        } else if *next != time {
-            meter.jump();
+        let (next, previous_resets) = pending.unwrap_or_else(|| {
+            staged.copy_state(accepted);
+            (
+                self.position.load(Ordering::Relaxed),
+                self.resets_done.load(Ordering::Relaxed),
+            )
+        });
+        if resets != previous_resets {
+            staged.reset();
+        } else if next != time {
+            staged.jump();
         }
-        *next = time + (samples.len() / self.channels) as u64;
-        meter.push(samples);
+        staged.push(samples);
+        *pending = Some((time + (samples.len() / self.channels) as u64, resets));
+    }
+
+    pub(crate) fn finish_buffer(&self, played: bool) {
+        let Ok(mut guard) = self.meter.try_lock() else {
+            return;
+        };
+        let TapState {
+            accepted,
+            staged,
+            pending,
+        } = &mut *guard;
+        let Some((next, resets)) = pending.take() else {
+            return;
+        };
+        if !played {
+            return;
+        }
+        std::mem::swap(accepted, staged);
         let version = self.version.load(Ordering::Relaxed);
         self.version.store(version + 1, Ordering::Relaxed);
         fence(Ordering::Release);
         self.resets_done.store(resets, Ordering::Relaxed);
-        self.position.store(*next, Ordering::Relaxed);
-        for (slot, value) in self.reading.iter().zip(meter.reading().to_array()) {
+        self.position.store(next, Ordering::Relaxed);
+        for (slot, value) in self.reading.iter().zip(accepted.reading().to_array()) {
             slot.store(value.to_bits(), Ordering::Relaxed);
         }
         self.version.store(version + 2, Ordering::Release);

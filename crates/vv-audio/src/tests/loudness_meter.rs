@@ -64,18 +64,21 @@ fn a_jump_empties_the_windows_and_a_reset_everything() {
     let tap = LoudnessTap::new(RATE, 2);
     let tone = sine(0.1, 4.0);
     let frames = (tone.len() / 2) as u64;
-    tap.record(&tone, 0);
+    tap.stage(&tone, 0);
+    tap.finish_buffer(true);
     let before = tap.reading();
     assert!(before.short_term.is_finite());
 
-    tap.record(&sine(0.1, 0.2), frames + 1000);
+    tap.stage(&sine(0.1, 0.2), frames + 1000);
+    tap.finish_buffer(true);
     let after = tap.reading();
     assert_eq!(after.short_term, f32::NEG_INFINITY);
     assert_eq!(after.integrated, before.integrated);
 
     tap.reset();
     assert_eq!(tap.reading(), LoudnessReading::NONE);
-    tap.record(&sine(0.01, 1.0), 0);
+    tap.stage(&sine(0.01, 1.0), 0);
+    tap.finish_buffer(true);
     assert!((tap.reading().integrated + 40.0).abs() < 0.1);
 }
 
@@ -86,14 +89,18 @@ fn nothing_from_before_a_reset_or_a_jump_is_measured_after_it() {
     let silence = vec![0.0; 2 * RATE as usize];
 
     let tap = LoudnessTap::new(RATE, 2);
-    tap.record(&partial, 0);
+    tap.stage(&partial, 0);
+    tap.finish_buffer(true);
     tap.reset();
-    tap.record(&silence, frames);
+    tap.stage(&silence, frames);
+    tap.finish_buffer(true);
     assert_eq!(tap.reading(), LoudnessReading::NONE);
 
     let tap = LoudnessTap::new(RATE, 2);
-    tap.record(&partial, 0);
-    tap.record(&silence, frames + 1000);
+    tap.stage(&partial, 0);
+    tap.finish_buffer(true);
+    tap.stage(&silence, frames + 1000);
+    tap.finish_buffer(true);
     assert_eq!(tap.reading().integrated, f32::NEG_INFINITY);
     assert!(tap.reading().true_peak > -0.1, "the peak stays");
 }
@@ -118,11 +125,61 @@ fn a_reading_measured_before_a_reset_stays_hidden_until_the_next_one() {
     let tap = LoudnessTap::new(RATE, 2);
     let tone = sine(0.5, 1.0);
     let frames = (tone.len() / 2) as u64;
-    tap.record(&tone, 0);
+    tap.stage(&tone, 0);
+    tap.finish_buffer(true);
     let before = tap.reading();
     tap.reset();
     tap.reset();
     assert_eq!(tap.latest(), (LoudnessReading::NONE, frames));
-    tap.record(&tone, frames);
+    tap.stage(&tone, frames);
+    tap.finish_buffer(true);
     assert_eq!(tap.latest(), (before, 2 * frames));
+}
+
+#[test]
+fn a_rejected_multiblock_buffer_leaves_the_running_history_intact() {
+    let tap = LoudnessTap::new(RATE, 2);
+    let mut reference = LoudnessMeter::new(RATE, 2);
+    let tone = sine(0.1, 1.0);
+    let loud = sine(0.9, 0.1);
+    let mut frame = 0;
+    for chunk in tone.chunks(512) {
+        tap.stage(chunk, frame);
+        tap.finish_buffer(true);
+        reference.push(chunk);
+        frame += (chunk.len() / 2) as u64;
+        assert_eq!(tap.latest(), (reference.reading(), frame));
+    }
+    let before = tap.latest();
+    let mut pos = frame;
+    for chunk in loud.chunks(512) {
+        tap.stage(chunk, pos);
+        pos += (chunk.len() / 2) as u64;
+        assert_eq!(tap.latest(), before);
+    }
+    tap.finish_buffer(false);
+    assert_eq!(tap.latest(), before);
+    for chunk in tone.chunks(512) {
+        tap.stage(chunk, frame);
+        reference.push(chunk);
+        frame += (chunk.len() / 2) as u64;
+    }
+    tap.finish_buffer(true);
+    assert_eq!(tap.latest(), (reference.reading(), frame));
+}
+
+#[test]
+fn resetting_a_staged_meter_never_revives_the_old_reading() {
+    let tap = LoudnessTap::new(RATE, 2);
+    let tone = sine(0.5, 0.1);
+    tap.stage(&tone, 0);
+    tap.reset();
+    tap.finish_buffer(true);
+    assert_eq!(tap.reading(), LoudnessReading::NONE);
+    tap.stage(&tone, 0);
+    tap.finish_buffer(false);
+    assert_eq!(tap.reading(), LoudnessReading::NONE);
+    tap.stage(&tone, 0);
+    tap.finish_buffer(true);
+    assert_ne!(tap.reading(), LoudnessReading::NONE);
 }

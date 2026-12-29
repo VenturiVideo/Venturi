@@ -3228,3 +3228,62 @@ fn a_seek_during_a_mix_wins_over_the_pending_advance() {
     assert_eq!(buffer, [0.0; 32]);
     assert_eq!(clock.playing_position(), Some(320));
 }
+
+#[test]
+fn rejected_loudness_does_not_replace_the_last_accepted_measurement() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 40)]);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    track.mix.effects = vec![vv_core::AudioEffect::new(meter)];
+    let tl = timeline(vec![track]);
+    let rate = 48_000;
+    let frames = 4800;
+    let mut source = |_: &Path, _| {
+        let mut tone = [0.05, 0.05, -0.05, -0.05].repeat(rate as usize);
+        tone[frames..2 * frames].iter_mut().for_each(|s| *s *= 10.0);
+        Some(SampleBlocks::contiguous(Arc::new(tone), 0, 1))
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, rate, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = vec![0.0; frames];
+    let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
+    let clock = PlaybackClock::default();
+    clock.play();
+    clock.render_buffer(&snap, &mut state, 0, &mut out);
+    assert!(out.iter().any(|s| *s != 0.0));
+    let before = tap.latest();
+    assert_eq!(before.1, frames as u64);
+    let start = clock.playing_position().unwrap();
+    clock.pause();
+    clock.render_buffer(&snap, &mut state, start, &mut out);
+    assert!(out.iter().all(|s| *s == 0.0));
+    assert_eq!(tap.latest(), before);
+    clock.seek(2 * frames as u64);
+    clock.play();
+    clock.render_buffer(&snap, &mut state, 2 * frames as u64, &mut out);
+    assert_eq!(tap.latest().1, 3 * frames as u64);
+    assert!(tap.reading().true_peak < -15.0);
+}
+
+#[test]
+fn rejected_effects_reset_even_if_the_seek_lands_at_the_block_end() {
+    let (project, tl) = plugin_timeline(vec![vst3(1, b"")]);
+    let plugin = FakePlugin::new(0.5);
+    let mut source = PluginSource {
+        plugin: Some(plugin.clone()),
+        ..Default::default()
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = [0.0; 10];
+    let clock = PlaybackClock::default();
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(10);
+    clock.render_buffer(&snap, &mut state, start, &mut out);
+    let before = plugin.resets.load(Ordering::Relaxed);
+    clock.render_buffer(&snap, &mut state, 10, &mut out);
+    assert_eq!(plugin.resets.load(Ordering::Relaxed), before + 1);
+    clock.render_buffer(&snap, &mut state, 20, &mut out);
+    assert_eq!(plugin.resets.load(Ordering::Relaxed), before + 1);
+}

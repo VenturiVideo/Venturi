@@ -921,7 +921,13 @@ impl NestedState {
             let old = self.rendered.len();
             self.rendered
                 .resize(old + (frames.end - have) as usize * ch, 0.0);
-            mix_into(mix, &mut self.state, have, &mut self.rendered[old..], false);
+            mix_into(
+                mix,
+                &mut self.state,
+                have,
+                &mut self.rendered[old..],
+                Metering::Off,
+            );
         }
         Rendered {
             samples: &self.rendered[..(frames.end - self.from) as usize * ch],
@@ -1971,19 +1977,25 @@ pub fn sample_to_timeline_frame(sample: u64, fps: f64, sample_rate: u32) -> Fram
 /// starting from timeline audio frame `start`, with the effects starting
 /// from scratch.
 pub fn mix_range(snapshot: &MixSnapshot, start: u64, out: &mut [f32]) {
-    mix_into(snapshot, &mut MixState::new(snapshot), start, out, false);
+    mix_into(
+        snapshot,
+        &mut MixState::new(snapshot),
+        start,
+        out,
+        Metering::Off,
+    );
 }
 
 /// `mix_range` with the hosted plugins passing through.
 pub fn mix_range_without_plugins(snapshot: &MixSnapshot, start: u64, out: &mut [f32]) {
     let mut state = MixState::without_plugins(snapshot);
-    mix_into(snapshot, &mut state, start, out, false);
+    mix_into(snapshot, &mut state, start, out, Metering::Off);
 }
 
 /// `mix_range` carrying on the effects from the previous call through
 /// `state`: a mix split into calls equals a single one.
 pub fn mix_range_from(snapshot: &MixSnapshot, state: &mut MixState, start: u64, out: &mut [f32]) {
-    mix_into(snapshot, state, start, out, false);
+    mix_into(snapshot, state, start, out, Metering::Off);
 }
 
 /// `mix_range` for the output stream: the effects carry on from the
@@ -1995,7 +2007,13 @@ pub fn mix_range_metered(
     start: u64,
     out: &mut [f32],
 ) {
-    mix_into(snapshot, state, start, out, true);
+    mix_into(snapshot, state, start, out, Metering::Immediate);
+}
+
+enum Metering<'a> {
+    Off,
+    Immediate,
+    Playback(&'a PlaybackClock),
 }
 
 fn mix_into(
@@ -2003,8 +2021,9 @@ fn mix_into(
     state: &mut MixState,
     start: u64,
     out: &mut [f32],
-    metered: bool,
+    mode: Metering<'_>,
 ) {
+    let metered = !matches!(mode, Metering::Off);
     out.fill(0.0);
     let ch = snapshot.channels as usize;
     if ch == 0 {
@@ -2058,7 +2077,7 @@ fn mix_into(
                         silence.fill(0.0);
                         for meter in snapshot.meters.track_inserts(*track) {
                             if let Some(tap) = &meter.loudness {
-                                tap.record(silence, block_time);
+                                tap.stage(silence, block_time);
                             }
                         }
                     }
@@ -2122,6 +2141,26 @@ fn mix_into(
         }
     }
     if metered {
+        let played = match mode {
+            Metering::Playback(clock) => clock.commit_buffer(start, frames as u64, out),
+            _ => true,
+        };
+        let meters = &snapshot.meters;
+        for insert in meters
+            .track_inserts
+            .iter()
+            .flatten()
+            .chain(&meters.master_inserts)
+        {
+            if let Some(tap) = &insert.loudness {
+                tap.finish_buffer(played);
+            }
+        }
+        if !played {
+            // A seek can land exactly at the end of the rejected block.
+            state.next = None;
+            return;
+        }
         for (track, peak) in state.peaks.iter().enumerate() {
             if let Some(meter) = snapshot.meters.track(track) {
                 meter.raise(mono_as_stereo(*peak, ch));
@@ -2151,7 +2190,7 @@ fn apply_inserts(
             Insert::Meter { .. } => {
                 let tap = meters.and_then(|m| m.get(index)?.loudness.as_deref());
                 if let Some(tap) = tap {
-                    tap.record(samples, time);
+                    tap.stage(samples, time);
                 }
             }
             Insert::Gain(_) | Insert::ClipGains(_) if index >= skip_from => {}
@@ -2534,7 +2573,17 @@ impl PlaybackClock {
         (state & Self::PLAYING != 0).then_some(state & Self::MAX_SAMPLE)
     }
 
-    fn commit_buffer(&self, pos: u64, frames: u64, data: &mut [f32]) {
+    fn render_buffer(
+        &self,
+        snapshot: &MixSnapshot,
+        state: &mut MixState,
+        start: u64,
+        out: &mut [f32],
+    ) {
+        mix_into(snapshot, state, start, out, Metering::Playback(self));
+    }
+
+    fn commit_buffer(&self, pos: u64, frames: u64, data: &mut [f32]) -> bool {
         let next = pos.saturating_add(frames).min(Self::MAX_SAMPLE);
         if self
             .0
@@ -2548,7 +2597,9 @@ impl PlaybackClock {
         {
             // Resume will render these samples again if pause won the race.
             data.fill(0.0);
+            return false;
         }
+        true
     }
 }
 
@@ -2622,22 +2673,15 @@ impl Mixer {
                         && current.mix.channels as usize == ch
                     {
                         let frames = (data.len() / ch) as u64;
-                        let advance = match &current.stretched {
-                            Some(window) => {
-                                render_stretched(window, channels, pos, data);
-                                frames * window.tempo
-                            }
-                            None => {
-                                match current.effects.try_lock() {
-                                    Ok(mut effects) => {
-                                        mix_range_metered(&current.mix, &mut effects, pos, data)
-                                    }
-                                    Err(_) => data.fill(0.0),
-                                }
-                                frames
-                            }
-                        };
-                        cb_clock.commit_buffer(pos, advance, data);
+                        if let Some(window) = &current.stretched {
+                            render_stretched(window, channels, pos, data);
+                            cb_clock.commit_buffer(pos, frames * window.tempo, data);
+                        } else if let Ok(mut effects) = current.effects.try_lock() {
+                            cb_clock.render_buffer(&current.mix, &mut effects, pos, data);
+                        } else {
+                            data.fill(0.0);
+                            cb_clock.commit_buffer(pos, frames, data);
+                        }
                     } else {
                         data.fill(0.0);
                     }
