@@ -17,7 +17,7 @@ use vv_audio::mixer::{
     remix_channels_into,
 };
 use vv_audio::{
-    LevelAnalysis, LevelReading, LevelSegment, PluginHandle, PluginRequest, SampleBlocks,
+    LevelAnalysis, LevelReading, LevelSegment, Measured, PluginHandle, PluginRequest, SampleBlocks,
     StretchRequest, Stretcher,
 };
 use vv_core::{Project, Timeline};
@@ -56,6 +56,19 @@ pub fn render_offline(
     sink: impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Result<(), ExportError> {
     render(project, Mix::Timeline(timeline), range, levels, sink)
+}
+
+/// Like `render_offline`, but what reaches the effect `at.insert` of the
+/// strip `at.channel`, before its fader.
+pub fn render_strip_offline(
+    project: &Project,
+    timeline: &Timeline,
+    at: Measured,
+    range: Range<u64>,
+    levels: &mut LevelCache,
+    sink: impl FnMut(&[f32]) -> ControlFlow<()>,
+) -> Result<(), ExportError> {
+    render(project, Mix::Strip(timeline, at), range, levels, sink)
 }
 
 /// The level `analysis` describes, from the measures of its segments:
@@ -309,6 +322,8 @@ pub fn stretch_offline(
 #[derive(Clone, Copy)]
 enum Mix<'a> {
     Timeline(&'a Timeline),
+    /// A strip up to one of its effects.
+    Strip(&'a Timeline, Measured),
     /// A normalization's input.
     Measured(&'a LevelAnalysis<'a>),
     /// A pitch-corrected clip's input, in its own time.
@@ -327,6 +342,16 @@ impl Mix<'_> {
             Mix::Timeline(timeline) => {
                 MixSnapshot::from_timeline_range(project, timeline, rate, channels, source, range)
             }
+            Mix::Strip(timeline, at) => MixSnapshot::measured(
+                project,
+                timeline,
+                at,
+                rate,
+                channels,
+                source,
+                Some(range),
+                0,
+            ),
             Mix::Measured(analysis) => analysis.snapshot(source, Some(range), (rate, channels)),
             Mix::Stretch(request) => request.snapshot(source, range, (rate, channels)),
         }
