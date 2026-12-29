@@ -55,13 +55,16 @@ impl Asset {
         self.payload.media_items().next()
     }
 
-    fn to_file(&self) -> AssetFile {
-        AssetFile {
-            version: VERSION,
-            name: self.name.clone(),
-            folder: self.folder.clone(),
-            payload: self.payload.to_text(),
-        }
+    fn file(&self, root: &Path) -> JsonFile {
+        JsonFile::new(
+            asset_path(root, &self.id),
+            &AssetFile {
+                version: VERSION,
+                name: self.name.clone(),
+                folder: self.folder.clone(),
+                payload: self.payload.to_text(),
+            },
+        )
     }
 
     /// Whether a file it needs, also inside a compound clip, is gone.
@@ -124,33 +127,76 @@ struct PendingAsset {
     done: mpsc::Receiver<Result<Option<Asset>, String>>,
 }
 
-enum Change {
-    Write(PathBuf, Result<String, String>),
-    Remove(PathBuf, mpsc::Sender<Result<(), String>>),
+type Outcome = Result<(), String>;
+
+/// The new content of a JSON file.
+struct JsonFile {
+    path: PathBuf,
+    text: Result<String, String>,
 }
+
+impl JsonFile {
+    fn new(path: PathBuf, value: &impl Serialize) -> Self {
+        let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string());
+        Self { path, text }
+    }
+
+    fn write(&self) -> Outcome {
+        let error = |path: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let text = self.text.as_ref().map_err(|e| error(&self.path, e))?;
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| error(dir, &e))?;
+        }
+        vv_core::write_atomic(&self.path, text.as_bytes()).map_err(|e| error(&self.path, &e))
+    }
+}
+
+enum Change {
+    /// The last file depends on the others: it is written only if they were.
+    Write(Vec<JsonFile>),
+    Remove(PathBuf),
+}
+
+impl Change {
+    fn apply(&self) -> Outcome {
+        match self {
+            Self::Write(files) => {
+                let Some((last, others)) = files.split_last() else {
+                    return Ok(());
+                };
+                let errors: Vec<String> = others.iter().filter_map(|f| f.write().err()).collect();
+                if errors.is_empty() {
+                    last.write()
+                } else {
+                    Err(errors.join("\n"))
+                }
+            }
+            Self::Remove(path) => remove_file(path),
+        }
+    }
+}
+
+/// A change, and who waits for its outcome.
+type Queued = (Change, Option<mpsc::Sender<Outcome>>);
 
 /// The library's folder. Its JSON files change on one thread, in the order
 /// asked: a synced write waits for the disk, and a bulk move makes many.
 struct Disk {
     root: PathBuf,
-    written: mpsc::Receiver<Result<(), String>>,
+    /// The outcomes of the changes nobody waited for.
+    written: mpsc::Receiver<Outcome>,
     unwritten: Cell<usize>,
     /// Dropping it waits for the queued changes.
-    worker: Worker<Change>,
+    worker: Worker<Queued>,
 }
 
 impl Disk {
     fn open(root: PathBuf) -> Self {
         let (tx, written) = mpsc::channel();
-        let worker = Worker::spawn(move |changes: mpsc::Receiver<Change>| {
-            for change in changes {
+        let worker = Worker::spawn(move |changes: mpsc::Receiver<Queued>| {
+            for (change, waiting) in changes {
                 // Nobody listens any more while the library closes.
-                let _ = match change {
-                    Change::Write(path, text) => {
-                        tx.send(text.and_then(|text| write_text(&path, &text)))
-                    }
-                    Change::Remove(path, done) => done.send(remove_file(&path)),
-                };
+                let _ = waiting.as_ref().unwrap_or(&tx).send(change.apply());
             }
         });
         Self {
@@ -161,17 +207,17 @@ impl Disk {
         }
     }
 
-    /// In the background; `Library::poll` returns the error, if any.
-    fn write(&self, path: PathBuf, value: &impl Serialize) {
-        if self.worker.send(Change::Write(path, to_json(value))) {
+    /// In the background; `Library::poll` returns the errors.
+    fn write(&self, files: Vec<JsonFile>) {
+        if self.worker.send((Change::Write(files), None)) {
             self.unwritten.set(self.unwritten.get() + 1);
         }
     }
 
-    /// Waits for the writes before it: one of them could bring the file back.
-    fn remove(&self, path: PathBuf) -> Result<(), String> {
+    /// Waits for the change, and so for the ones before it.
+    fn apply(&self, change: Change) -> Outcome {
         let (tx, done) = mpsc::channel();
-        self.worker.send(Change::Remove(path, tx));
+        self.worker.send((change, Some(tx)));
         done.recv().map_err(|e| e.to_string())?
     }
 }
@@ -269,7 +315,7 @@ impl Library {
         tree: MediaTree,
         parent: Option<String>,
         origin: ClipboardOrigin,
-    ) {
+    ) -> Result<(), String> {
         let known = self.folders.len();
         let mut ids: Vec<String> = Vec::with_capacity(tree.folders.len());
         for (name, inside) in tree.folders {
@@ -281,8 +327,13 @@ impl Library {
                 .map(|f| f.id.clone());
             ids.push(existing.unwrap_or_else(|| self.push_folder(name, parent)));
         }
-        if self.folders.len() > known {
-            self.save_folders();
+        // Before the assets, which refer to the folders by id.
+        if self.folders.len() > known
+            && let Some(disk) = &self.disk
+            && let Err(e) = disk.apply(Change::Write(vec![self.folders_file(&disk.root)]))
+        {
+            self.folders.truncate(known);
+            return Err(e);
         }
         let present: Vec<(u64, Option<String>)> = self
             .assets
@@ -318,6 +369,7 @@ impl Library {
                 let _ = tx.send(result);
             }
         });
+        Ok(())
     }
 
     /// Whether changes are still on their way to the disk.
@@ -354,6 +406,15 @@ impl Library {
         errors
     }
 
+    /// Waits for the queued writes; returns their errors.
+    pub fn finish_writes(&mut self) -> Vec<String> {
+        self.disk.as_ref().map_or_else(Vec::new, |disk| {
+            let unwritten = disk.unwritten.take();
+            let outcomes = disk.written.iter().take(unwritten);
+            outcomes.filter_map(Result::err).collect()
+        })
+    }
+
     fn insert_asset(&mut self, asset: Asset) {
         let at = self
             .assets
@@ -372,18 +433,32 @@ impl Library {
     }
 
     pub fn move_assets(&mut self, ids: &[String], folder: Option<String>) {
-        for index in 0..self.assets.len() {
-            if ids.contains(&self.assets[index].id) && self.assets[index].folder != folder {
-                self.assets[index].folder = folder.clone();
-                self.save_asset(&self.assets[index]);
+        for file in self.set_folder(ids, folder) {
+            self.save(|_| vec![file]);
+        }
+    }
+
+    /// Returns the files to write.
+    fn set_folder(&mut self, ids: &[String], folder: Option<String>) -> Vec<JsonFile> {
+        let mut files = Vec::new();
+        for asset in &mut self.assets {
+            if ids.contains(&asset.id) && asset.folder != folder {
+                asset.folder = folder.clone();
+                files.extend(self.disk.as_ref().map(|disk| asset.file(&disk.root)));
             }
+        }
+        files
+    }
+
+    /// Queues the files `files` makes for the library's folder.
+    fn save(&self, files: impl FnOnce(&Path) -> Vec<JsonFile>) {
+        if let Some(disk) = &self.disk {
+            disk.write(files(&disk.root));
         }
     }
 
     fn save_asset(&self, asset: &Asset) {
-        if let Some(disk) = &self.disk {
-            disk.write(asset_path(&disk.root, &asset.id), &asset.to_file());
-        }
+        self.save(|root| vec![asset.file(root)]);
     }
 
     fn root(&self) -> Option<&Path> {
@@ -471,20 +546,25 @@ impl Library {
             .filter(|a| a.folder.as_deref() == Some(id))
             .map(|a| a.id.clone())
             .collect();
-        self.move_assets(&contained, removed.parent);
-        self.save_folders();
+        let mut files = self.set_folder(&contained, removed.parent);
+        self.save(|root| {
+            files.push(self.folders_file(root));
+            files
+        });
     }
 
     fn save_folders(&self) {
-        if let Some(disk) = &self.disk {
-            disk.write(
-                disk.root.join("folders.json"),
-                &FoldersFile {
-                    version: VERSION,
-                    folders: self.folders.clone(),
-                },
-            );
-        }
+        self.save(|root| vec![self.folders_file(root)]);
+    }
+
+    fn folders_file(&self, root: &Path) -> JsonFile {
+        JsonFile::new(
+            root.join("folders.json"),
+            &FoldersFile {
+                version: VERSION,
+                folders: self.folders.clone(),
+            },
+        )
     }
 
     /// Also deletes the copied files no other asset uses.
@@ -496,7 +576,7 @@ impl Library {
         let Some(disk) = &self.disk else {
             return Ok(());
         };
-        disk.remove(asset_path(&disk.root, id))?;
+        disk.apply(Change::Remove(asset_path(&disk.root, id)))?;
         let media_dir = disk.root.join("media");
         for item in removed.payload.files() {
             let used = self
@@ -550,11 +630,9 @@ impl Library {
                 }
             }
         }
-        if let Some(disk) = &self.disk {
-            for i in dirty {
-                let (id, preset) = &self.presets[i];
-                disk.write(preset_path(&disk.root, id), preset);
-            }
+        for i in dirty {
+            let (id, preset) = &self.presets[i];
+            self.save(|root| vec![JsonFile::new(preset_path(root, id), preset)]);
         }
         self.presets
             .sort_by_cached_key(|(_, p)| p.name.to_lowercase());
@@ -563,7 +641,7 @@ impl Library {
     pub fn remove_preset(&mut self, id: &str) -> Result<(), String> {
         self.presets.retain(|(i, _)| i != id);
         match &self.disk {
-            Some(disk) => disk.remove(preset_path(&disk.root, id)),
+            Some(disk) => disk.apply(Change::Remove(preset_path(&disk.root, id))),
             None => Ok(()),
         }
     }
@@ -605,7 +683,7 @@ fn store_asset(root: &Path, mut asset: Asset) -> Result<Asset, String> {
             item.path = copy_to_media(&media_dir, &item.path, item.content_hash)?;
         }
     }
-    write_text(&asset_path(root, &asset.id), &to_json(&asset.to_file())?)?;
+    asset.file(root).write()?;
     Ok(asset)
 }
 
@@ -753,17 +831,6 @@ fn asset_path(root: &Path, id: &str) -> PathBuf {
 
 fn preset_path(root: &Path, id: &str) -> PathBuf {
     root.join("presets").join(format!("{id}.json"))
-}
-
-fn to_json(value: &impl Serialize) -> Result<String, String> {
-    serde_json::to_string_pretty(value).map_err(|e| e.to_string())
-}
-
-fn write_text(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    vv_core::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {

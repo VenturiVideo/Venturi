@@ -74,16 +74,28 @@ impl PoolMenus<String, String> for LibraryMenus {
 impl VenturiApp {
     pub(crate) fn poll_library(&mut self, ctx: &egui::Context) {
         let errors = self.library.poll();
-        if !errors.is_empty() {
-            self.project_error =
-                Some(t!("library.save_failed", error = errors.join("\n")).into_owned());
-        }
+        self.show_library_errors(&errors, ctx);
         if self.library.is_saving() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
-    fn library_result(&mut self, result: Result<(), String>) {
+    /// Before the window closes; `false` if there are errors to show first.
+    pub(crate) fn finish_library_writes(&mut self, ctx: &egui::Context) -> bool {
+        let errors = self.library.finish_writes();
+        self.show_library_errors(&errors, ctx);
+        errors.is_empty()
+    }
+
+    fn show_library_errors(&mut self, errors: &[String], ctx: &egui::Context) {
+        if !errors.is_empty() {
+            self.library_result(Err(errors.join("\n")));
+            // The toolbar of this frame is already drawn.
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn library_result(&mut self, result: Result<(), String>) {
         if let Err(e) = result {
             self.project_error = Some(t!("library.save_failed", error = e).into_owned());
         }

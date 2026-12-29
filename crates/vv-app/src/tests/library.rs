@@ -281,7 +281,7 @@ fn a_dropped_folder_becomes_library_folders_with_its_media() {
     let mut library = Library::open(root.join("library"));
 
     let tree = vv_session::MediaTree::scan(std::slice::from_ref(&shots));
-    library.import_tree(tree, None, origin);
+    library.import_tree(tree, None, origin).unwrap();
     wait_for_pending(&mut library);
 
     let folder_name = |library: &Library, asset: &str| {
@@ -301,13 +301,19 @@ fn a_dropped_folder_becomes_library_folders_with_its_media() {
 
     // Dropped again: same folders, nothing duplicated.
     let tree = vv_session::MediaTree::scan(std::slice::from_ref(&shots));
-    library.import_tree(tree, None, origin);
+    library.import_tree(tree, None, origin).unwrap();
     wait_for_pending(&mut library);
     assert_eq!(library.folders.len(), 2);
     assert_eq!(library.assets.len(), 2);
     let library = reopen(library);
     assert_eq!(library.folders.len(), 2);
     assert_eq!(library.assets.len(), 2);
+}
+
+/// Makes writing `path` fail: a folder in the way cannot be replaced.
+fn block(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    std::fs::create_dir(path).unwrap();
 }
 
 /// Assets "0", "1", ... in no folder.
@@ -390,10 +396,7 @@ fn a_failed_move_is_reported_and_does_not_stop_the_others() {
     let root = temp_root("move_error");
     let mut library = library_with_assets(&root, 3);
     let ids: Vec<String> = library.assets.iter().map(|a| a.id.clone()).collect();
-    // A folder in the way of the file cannot be replaced.
-    let blocked = asset_path(&root, "1");
-    std::fs::remove_file(&blocked).unwrap();
-    std::fs::create_dir(&blocked).unwrap();
+    block(&asset_path(&root, "1"));
 
     library.move_assets(&ids, Some("folder".into()));
 
@@ -408,4 +411,44 @@ fn a_failed_move_is_reported_and_does_not_stop_the_others() {
             .iter()
             .all(|a| a.folder.as_deref() == Some("folder"))
     );
+}
+
+#[test]
+fn a_folder_stays_on_disk_when_its_content_cannot_move_out() {
+    let root = temp_root("folder_error");
+    let mut library = library_with_assets(&root, 2);
+    let folder = library.add_folder("Folder".into(), None);
+    library.move_assets(&["0".into(), "1".into()], Some(folder.clone()));
+    assert!(library.finish_writes().is_empty());
+    block(&asset_path(&root, "1"));
+
+    library.remove_folder(&folder);
+
+    let errors = library.finish_writes();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(!library.is_saving());
+    let library = reopen(library);
+    assert!(library.folder(&folder).is_some());
+    assert_eq!(library.assets[0].folder, None, "the other one moved");
+}
+
+#[test]
+fn an_import_whose_folders_cannot_be_saved_adds_nothing() {
+    let root = temp_root("import_error");
+    let shots = root.join("Shots");
+    std::fs::create_dir_all(&shots).unwrap();
+    std::fs::write(shots.join("a.png"), b"never read").unwrap();
+    std::fs::create_dir(root.join("library")).unwrap();
+    let mut library = Library::open(root.join("library"));
+    block(&root.join("library").join("folders.json"));
+    let origin = ClipboardOrigin {
+        instance: 0,
+        epoch: 0,
+    };
+
+    let tree = vv_session::MediaTree::scan(std::slice::from_ref(&shots));
+    assert!(library.import_tree(tree, None, origin).is_err());
+
+    assert!(library.folders.is_empty());
+    assert!(library.pending().next().is_none());
 }

@@ -415,7 +415,8 @@ impl VenturiApp {
         }
         let tree = vv_session::MediaTree::scan(&media);
         let origin = self.clipboard_origin();
-        self.library.import_tree(tree, folder, origin);
+        let result = self.library.import_tree(tree, folder, origin);
+        self.library_result(result);
     }
 
     /// Dropped or passed on the command line: a project is opened and an
@@ -577,7 +578,12 @@ impl VenturiApp {
     /// "save the changes?"; then it is requested again.
     pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
         if self.quit_confirmed {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit_confirmed = self.finish_library_writes(ctx);
+            ctx.send_viewport_cmd(if self.quit_confirmed {
+                egui::ViewportCommand::Close
+            } else {
+                egui::ViewportCommand::CancelClose
+            });
             return;
         }
         if !ctx.input(|i| i.viewport().close_requested()) {
@@ -587,8 +593,10 @@ impl VenturiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_project_switch = Some(ProjectSwitch::Quit);
             ctx.request_repaint();
-        } else {
+        } else if self.finish_library_writes(ctx) {
             self.save_view();
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
 
