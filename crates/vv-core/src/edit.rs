@@ -6,9 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::{
     AddTrack, Clip, ClipId, ClipSource, Command, CommandLabel, CompositeCommand, EffectStack,
-    FrameIdx, History, Keyframed, LiftDelete, LinkClips, LinkGroupId, MediaId, MoveClips, Project,
-    Rational, Rgba, RippleDeleteGap, SlipClip, SplitClip, TimelineId, TitleParams, TrackKind,
-    TrimClip, TrimEdge,
+    FrameIdx, History, Keyframed, LiftDelete, LinkClips, LinkGroupId, MarkerId, MediaId, MoveClips,
+    Project, Rational, Rgba, RippleDeleteGap, SetMarker, SlipClip, SplitClip, TimelineId,
+    TitleParams, TrackKind, TrimClip, TrimEdge,
 };
 
 pub type ClipRef = (usize, ClipId);
@@ -600,6 +600,18 @@ pub fn move_clips(
     timeline_id: TimelineId,
     moves: Vec<(ClipId, usize, usize, FrameIdx)>,
 ) {
+    move_clips_and_markers(project, history, timeline_id, moves, &[], 0);
+}
+
+/// `move_clips`, with `markers` shifted by `marker_delta` in the same undo step.
+pub fn move_clips_and_markers(
+    project: &mut Project,
+    history: &mut History,
+    timeline_id: TimelineId,
+    moves: Vec<(ClipId, usize, usize, FrameIdx)>,
+    markers: &[MarkerId],
+    marker_delta: FrameIdx,
+) {
     // The moved clips stay out of the room making, even at their old place.
     let ranges: Vec<(usize, FrameIdx, FrameIdx)> = moves
         .iter()
@@ -617,6 +629,13 @@ pub fn move_clips(
     let mut commands: Vec<Box<dyn Command>> = Vec::new();
     crate::make_room_for_ranges(project, timeline_id, &ranges, &exclude, &mut commands);
     commands.push(Box::new(MoveClips::new(timeline_id, moves)));
+    if marker_delta != 0 {
+        let timeline = &project.timelines[timeline_id];
+        for marker in markers.iter().filter_map(|&id| timeline.marker(id)) {
+            let moved = marker.shifted(marker_delta);
+            commands.push(Box::new(SetMarker::moved(timeline_id, moved)));
+        }
+    }
     history.do_command(
         project,
         Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),

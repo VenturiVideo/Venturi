@@ -705,3 +705,96 @@ fn a_compound_clip_opens_at_the_frame_under_the_playhead() {
     h.click(center);
     assert_eq!(h.entered, Some((nested, ClipId(1), 299)));
 }
+
+/// Clips at 0..50 and 100..150; the second one is selected together with the
+/// markers at 100 and 120, the one at 20 is not.
+fn marker_selection_harness() -> Harness {
+    let clips = vec![solid(1, 0, 50), solid(2, 100, 50)];
+    let mut h = Harness::new(vec![track(TrackKind::Video, clips)]).with_markers(vec![
+        marker(0, 20, 0),
+        marker(1, 100, 0),
+        marker(2, 120, 10),
+    ]);
+    h.state.set_single_selection(Some((0, ClipId(2))));
+    h.state
+        .select_markers(BTreeSet::from([MarkerId(1), MarkerId(2)]));
+    h
+}
+
+#[test]
+fn selected_markers_follow_the_dragged_clips_in_one_undo_step() {
+    let mut h = marker_selection_harness();
+    let from = h.rect(ClipId(2)).center();
+    h.drag(from, egui::vec2(30.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.clip(0, ClipId(2)).timeline_start, 130);
+    assert_eq!(h.markers(), [(20, 0), (130, 0), (150, 10)]);
+    assert_eq!(h.history.position(), 1);
+
+    // Still selected: a second drag takes them along again.
+    let from = h.rect(ClipId(2)).center();
+    h.drag(from, egui::vec2(-20.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.markers(), [(20, 0), (110, 0), (130, 10)]);
+
+    h.history.undo(&mut h.project);
+    h.history.undo(&mut h.project);
+    assert_eq!(h.clip(0, ClipId(2)).timeline_start, 100);
+    assert_eq!(h.markers(), [(20, 0), (100, 0), (120, 10)]);
+}
+
+#[test]
+fn clicking_a_selected_clip_leaves_the_markers_behind() {
+    let mut h = marker_selection_harness();
+    let from = h.rect(ClipId(2)).center();
+    h.click(from);
+    assert!(h.state.selected_markers().is_none());
+    h.drag(from, egui::vec2(30.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.clip(0, ClipId(2)).timeline_start, 130);
+    assert_eq!(h.markers(), [(20, 0), (100, 0), (120, 10)]);
+}
+
+#[test]
+fn dragging_a_clip_outside_the_selection_leaves_the_markers_behind() {
+    let mut h = marker_selection_harness();
+    let from = h.rect(ClipId(1)).center();
+    h.drag(from, egui::vec2(20.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.clip(0, ClipId(1)).timeline_start, 20);
+    assert_eq!(h.markers(), [(20, 0), (100, 0), (120, 10)]);
+}
+
+#[test]
+fn duplicating_the_selection_leaves_the_markers_behind() {
+    let mut h = marker_selection_harness();
+    h.modifiers = egui::Modifiers::ALT;
+    let from = h.rect(ClipId(2)).center();
+    h.drag(from, egui::vec2(80.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.project.timelines[h.timeline_id].tracks[0].clips.len(), 3);
+    assert_eq!(h.markers(), [(20, 0), (100, 0), (120, 10)]);
+}
+
+#[test]
+fn reselecting_the_same_clips_by_dragging_does_not_bring_the_markers_back() {
+    let mut h = marker_selection_harness();
+    let from = h.rect(ClipId(1)).center();
+    h.drag(from, egui::vec2(20.0 * PX_PER_FRAME, 0.0));
+    for _ in 0..2 {
+        let from = h.rect(ClipId(2)).center();
+        h.drag(from, egui::vec2(10.0 * PX_PER_FRAME, 0.0));
+    }
+    assert_eq!(h.clip(0, ClipId(2)).timeline_start, 120);
+    assert_eq!(h.markers(), [(20, 0), (100, 0), (120, 10)]);
+}
+
+#[test]
+fn a_new_marker_reusing_a_deleted_id_is_not_selected() {
+    let mut h = marker_selection_harness();
+    h.project.timelines[h.timeline_id].markers.pop();
+    h.frame(Vec::new());
+    let id = h.project.timelines[h.timeline_id].alloc_marker_id();
+    assert_eq!(id, MarkerId(2));
+    h.project.timelines[h.timeline_id]
+        .markers
+        .insert(1, marker(id.0, 30, 0));
+    let from = h.rect(ClipId(2)).center();
+    h.drag(from, egui::vec2(10.0 * PX_PER_FRAME, 0.0));
+    assert_eq!(h.markers(), [(20, 0), (30, 0), (110, 0)]);
+}

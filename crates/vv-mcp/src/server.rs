@@ -147,7 +147,9 @@ impl VenturiServer {
         self.call(ToolCall::OpenProject(args)).await
     }
 
-    #[tool(description = "Saves the project, to `path` or to its current file.")]
+    #[tool(
+        description = "Saves the project, to `path` or to its current file. Atomic: a failed save leaves the previous file intact and the project path unchanged."
+    )]
     async fn save_project(&self, Parameters(args): Parameters<SaveProjectArgs>) -> ToolReturn {
         self.call(ToolCall::SaveProject(args)).await
     }
@@ -325,6 +327,16 @@ impl VenturiServer {
     )]
     async fn get_audio_levels(&self, Parameters(args): Parameters<AudioLevelsArgs>) -> ToolReturn {
         self.call(ToolCall::GetAudioLevels(args)).await
+    }
+
+    #[tool(
+        description = "Loudness of what a timeline exports (EBU R128 / ITU-R BS.1770), after its whole mixer: `integrated_lufs`, the one delivery targets such as -14 LUFS are about, `max_momentary_lufs` (400 ms), `max_short_term_lufs` (3 s) and `true_peak_dbtp`. A lossy encode can raise the true peak a little past what is read here. null where the range is silent or too short."
+    )]
+    async fn measure_loudness(
+        &self,
+        Parameters(args): Parameters<MeasureLoudnessArgs>,
+    ) -> ToolReturn {
+        self.call(ToolCall::MeasureLoudness(args)).await
     }
 
     #[tool(
