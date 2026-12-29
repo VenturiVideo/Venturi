@@ -60,6 +60,10 @@ history.remove_silences:
   en: "Remove silences"
   it: "Rimuovi silenzi"
 
+history.cut_words:
+  en: "Cut words"
+  it: "Taglia parole"
+
 history.duplicate_clips:
   en: "Duplicate clips"
   it: "Duplica clip"
@@ -143,6 +147,10 @@ history.remove_audio_effect:
 history.move_audio_effect:
   en: "Move audio effect"
   it: "Sposta effetto audio"
+
+history.apply_audio_chain:
+  en: "Apply effect chain"
+  it: "Applica catena di effetti"
 
 history.edit_audio_effect:
   en: "Edit audio effect"

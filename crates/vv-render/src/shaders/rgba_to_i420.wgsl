@@ -1,5 +1,6 @@
-// Composed RGBA -> dense I420 (Y plane, then U, then V, no padding),
-// BT.709 limited range. Each invocation writes 4 consecutive bytes of the
+// Composed RGBA -> dense I420 (Y plane, then U, then V, no padding) or,
+// with `interleaved`, NV12 (Y plane, then U and V alternating), BT.709
+// limited range. Each invocation writes 4 consecutive bytes of the
 // flat buffer, so the rows do not have to be multiples of 4.
 
 struct Params {
@@ -11,13 +12,15 @@ struct Params {
     // workgroups per dimension).
     row_stride: u32,
     total_words: u32,
+    interleaved: u32,
 }
 
 @group(0) @binding(0) var rgba: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> out_words: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
-// `i`, the byte index, seeds the dither: each byte gets its own noise.
+// `i`, the byte's index in I420, seeds the dither: each byte gets its own
+// noise, the same in both layouts.
 fn to_byte(v: f32, i: u32) -> u32 {
     return u32(clamp(dither_round(v, vec2<u32>(i, 0u)), 0.0, 255.0));
 }
@@ -34,21 +37,25 @@ fn byte_at(i: u32) -> u32 {
     }
     let chroma_len = params.chroma_width * params.chroma_height;
     var j = i - luma_len;
-    let is_v = j >= chroma_len;
-    if is_v {
+    var is_v = j >= chroma_len;
+    if params.interleaved != 0u {
+        is_v = (j & 1u) == 1u;
+        j = j >> 1u;
+    } else if is_v {
         j -= chroma_len;
     }
     if j >= chroma_len {
         return 0u;
     }
+    let seed = luma_len + j;
     let x = i32(j % params.chroma_width) * 2;
     let y = i32(j / params.chroma_width) * 2;
     let c = (pixel(x, y) + pixel(x + 1, y) + pixel(x, y + 1) + pixel(x + 1, y + 1)) * 0.25;
     let chroma = cb_cr(c);
     if is_v {
-        return to_byte(128.0 + 224.0 * chroma.y, i);
+        return to_byte(128.0 + 224.0 * chroma.y, seed + chroma_len);
     }
-    return to_byte(128.0 + 224.0 * chroma.x, i);
+    return to_byte(128.0 + 224.0 * chroma.x, seed);
 }
 
 @compute @workgroup_size(256)

@@ -253,6 +253,16 @@ fn hash_strip(
     available: &mut dyn FnMut(&Vst3Effect) -> Option<u64>,
     h: &mut StableHasher,
 ) {
+    let metered = |e: &vv_core::AudioEffect| matches!(e.kind, AudioEffectKind::LoudnessMeter(_));
+    let unmetered;
+    let strip = if strip.effects.iter().any(metered) {
+        let mut copy = strip.clone();
+        copy.effects.retain(|e| !metered(e));
+        unmetered = copy;
+        &unmetered
+    } else {
+        strip
+    };
     let has_plugin = strip
         .effects
         .iter()
@@ -299,7 +309,7 @@ pub(crate) fn has_state(inserts: &[Insert]) -> bool {
     inserts.iter().any(|insert| {
         matches!(
             insert,
-            Insert::Compressor(_) | Insert::Eq(_) | Insert::Plugin(_)
+            Insert::Compressor(_) | Insert::Eq(_) | Insert::Limiter(_) | Insert::Plugin(_)
         )
     })
 }

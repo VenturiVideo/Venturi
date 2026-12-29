@@ -66,8 +66,44 @@ impl WantedRange {
     }
 }
 
+/// A cached frame, in system memory or left on the GPU.
+#[derive(Clone)]
+pub enum CachedFrame {
+    Cpu(Arc<FrameYuv420>),
+    Gpu(GpuFrame),
+}
+
+/// Opaque here: whoever made it downcasts `frame`.
+#[derive(Clone)]
+pub struct GpuFrame {
+    pub frame: Arc<dyn std::any::Any + Send + Sync>,
+    pub bytes: usize,
+}
+
+impl CachedFrame {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Cpu(frame) => frame.byte_len(),
+            Self::Gpu(frame) => frame.bytes,
+        }
+    }
+
+    pub fn cpu(&self) -> Option<&Arc<FrameYuv420>> {
+        match self {
+            Self::Cpu(frame) => Some(frame),
+            Self::Gpu(_) => None,
+        }
+    }
+}
+
+impl From<Arc<FrameYuv420>> for CachedFrame {
+    fn from(frame: Arc<FrameYuv420>) -> Self {
+        Self::Cpu(frame)
+    }
+}
+
 struct SharedInner {
-    entries: HashMap<MediaId, BTreeMap<FrameIdx, Arc<FrameYuv420>>>,
+    entries: HashMap<MediaId, BTreeMap<FrameIdx, CachedFrame>>,
     bytes_used: usize,
     /// See `set_stride`; absent means 1.
     strides: HashMap<MediaId, FrameIdx>,
@@ -100,7 +136,7 @@ impl SharedFrameCache {
         }
     }
 
-    pub fn get(&self, media_id: MediaId, idx: FrameIdx) -> Option<Arc<FrameYuv420>> {
+    pub fn get(&self, media_id: MediaId, idx: FrameIdx) -> Option<CachedFrame> {
         self.inner
             .lock()
             .unwrap()
@@ -122,7 +158,7 @@ impl SharedFrameCache {
         idx: FrameIdx,
         lo: FrameIdx,
         hi: FrameIdx,
-    ) -> Option<(Arc<FrameYuv420>, Served)> {
+    ) -> Option<(CachedFrame, Served)> {
         let inner = self.inner.lock().unwrap();
         let frames = inner.entries.get(&media_id)?;
         let stride = inner.stride(media_id);
@@ -208,7 +244,8 @@ impl SharedFrameCache {
 
     /// Does not enforce the budget: the caller inserts in priority order and
     /// stops on its own.
-    pub fn insert(&self, media_id: MediaId, idx: FrameIdx, frame: Arc<FrameYuv420>) {
+    pub fn insert(&self, media_id: MediaId, idx: FrameIdx, frame: impl Into<CachedFrame>) {
+        let frame = frame.into();
         let mut inner = self.inner.lock().unwrap();
         let bytes = frame.byte_len();
         if let Some(old) = inner

@@ -35,6 +35,10 @@ impl SlipViewer {
         self.media_id
     }
 
+    pub fn render_aheads(&self) -> impl Iterator<Item = &RenderAhead> {
+        self.ends.iter().map(|(render_ahead, _)| render_ahead)
+    }
+
     /// Both frames, once each side has shown at least one.
     pub fn frames(&mut self, preview: SlipPreview) -> Option<[Arc<FrameYuv420>; 2]> {
         for (side, frame) in [preview.first_frame, preview.last_frame]

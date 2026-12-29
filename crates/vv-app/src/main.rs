@@ -9,6 +9,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod app_menu;
 mod color_window;
 mod compressor_panel;
+mod disk_caches;
 mod eq_panel;
 mod export_dialog;
 mod eyedropper;
@@ -17,9 +18,12 @@ mod grade_panel;
 mod hw_decode;
 mod i18n;
 mod keyframe_editor;
+mod langpacks;
 mod library;
 mod library_copy;
 mod library_ui;
+mod limiter_panel;
+mod loudness_panel;
 mod mask_overlay;
 mod mask_panel;
 mod mcp_host;
@@ -47,6 +51,7 @@ mod theme;
 mod thumbnail_worker;
 mod timeline_audio;
 mod timeline_ui;
+mod transcript_panel;
 mod transport;
 mod viewer_overlay;
 mod viewer_waveform;
@@ -160,11 +165,13 @@ struct PanelTarget {
 }
 
 /// Tab of the properties panel: the parameters of a video clip, those
-/// of its audio part, or the list of everything that is selected.
+/// of its audio part, the transcript of an audio track, or the list of
+/// everything that is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PropertiesTab {
     Video,
     Audio,
+    Transcript,
     Selection,
 }
 
@@ -317,6 +324,9 @@ struct VenturiApp {
     /// egui-wgpu device/queue, shared with the compositor: a texture from
     /// another device cannot be registered in egui. `None` in the tests.
     egui_render_state: Option<eframe::egui_wgpu::RenderState>,
+    /// The UI's device is shared with FFmpeg's Vulkan decoders: the timeline
+    /// preview decodes onto it, without a round trip through system memory.
+    zero_copy: Option<render_ahead::ZeroCopy>,
     /// The clip the Color window edits, which its scopes measure while the
     /// playhead is on it.
     scope_target: Option<PanelTarget>,
@@ -343,6 +353,7 @@ struct VenturiApp {
     /// The export paused the proxies and must resume them; `false` if the
     /// pause was the user's.
     proxy_paused_for_export: bool,
+    preview_paused_for_export: bool,
     /// Generates in the background the waveforms of the media with audio. Created on the first
     /// import.
     waveform_worker: Option<waveform_worker::WaveformWorker>,
@@ -446,13 +457,16 @@ struct VenturiApp {
     /// Paste from the menu: the clipboard's text arrives as a `Paste`
     /// event the next frame.
     menu_paste_pending: bool,
+    /// Ctrl+S: saved at the end of the frame, after the panels applied
+    /// what was typed in the same frame.
+    save_requested: bool,
     speed_dialog: Option<speed_dialog::SpeedDialog>,
     silence_dialog: Option<silence_dialog::SilenceDialog>,
     /// Proposed again at the next silence removal of the session.
     silence_params: vv_session::silence::SilenceParams,
-    /// Speech detected in the streams already analyzed, per
-    /// `(content_hash, stream)`.
-    silence_speech: HashMap<(u64, usize), vv_session::silence::SpeechAnalysis>,
+    transcript_panel: transcript_panel::TranscriptPanel,
+    langpacks: langpacks::Langpacks,
+    disk_caches: disk_caches::DiskCaches,
     /// Attributes ticked in the last "paste attributes": proposed again the
     /// next time, as in the other NLEs.
     paste_attributes_selection: std::collections::HashSet<paste_attributes::Attribute>,
@@ -538,6 +552,7 @@ impl Default for VenturiApp {
             last_viewer_frame_kind: None,
             viewer_keyframe: false,
             egui_render_state: None,
+            zero_copy: None,
             scope_target: None,
             scope_frame: None,
             scope_generation: 0,
@@ -547,6 +562,7 @@ impl Default for VenturiApp {
             slip_viewer: None,
             proxy_worker: None,
             proxy_paused_for_export: false,
+            preview_paused_for_export: false,
             waveform_worker: None,
             thumbnail_worker: None,
             thumbnails: HashMap::new(),
@@ -597,10 +613,13 @@ impl Default for VenturiApp {
             },
             copied_media: Vec::new(),
             menu_paste_pending: false,
+            save_requested: false,
             speed_dialog: None,
             silence_dialog: None,
             silence_params: Default::default(),
-            silence_speech: HashMap::new(),
+            transcript_panel: Default::default(),
+            langpacks: Default::default(),
+            disk_caches: Default::default(),
             paste_attributes_selection: Default::default(),
             paste_attributes_keyframe_mode: paste_attributes::KeyframeMode::MaintainTiming,
             last_export_settings: None,
@@ -799,13 +818,31 @@ impl VenturiApp {
             lookahead_secs,
             behind_secs,
         );
-        render_ahead.set_preview_divisor(self.settings.preview_resolution.divisor());
+        render_ahead.set_preview_divisor(self.preview_divisor());
+        render_ahead.set_paused(self.preview_paused_for_export);
         (render_ahead, preview_media)
     }
 
+    fn preview_divisor(&self) -> u32 {
+        self.settings.preview_resolution.divisor(self.viewer_scale)
+    }
+
+    /// Screen pixels per timeline pixel of the visible viewer.
+    fn set_viewer_scale(&mut self, scale: f64, ctx: &egui::Context) {
+        if scale == self.viewer_scale {
+            return;
+        }
+        let divisor = self.preview_divisor();
+        self.viewer_scale = scale;
+        if self.preview_divisor() != divisor {
+            self.apply_preview_resolution();
+        }
+        ctx.request_repaint();
+    }
+
     pub(crate) fn apply_preview_resolution(&self) {
-        let divisor = self.settings.preview_resolution.divisor();
-        for render_ahead in self.render_aheads() {
+        let divisor = self.preview_divisor();
+        for render_ahead in self.viewer_render_aheads() {
             render_ahead.set_preview_divisor(divisor);
         }
     }
@@ -815,6 +852,12 @@ impl VenturiApp {
         self.render_ahead
             .iter()
             .chain(self.browsing_render_ahead.as_ref().map(|(r, _)| r))
+    }
+
+    /// `render_aheads` and the two of a slip in progress.
+    fn viewer_render_aheads(&self) -> impl Iterator<Item = &render_ahead::RenderAhead> {
+        self.render_aheads()
+            .chain(self.slip_viewer.iter().flat_map(|s| s.render_aheads()))
     }
 
     /// The active Video clip (topmost track among those having one
@@ -1478,7 +1521,7 @@ impl VenturiApp {
             resolution,
             tracks,
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         };
         let mut add = vv_core::AddEntities::new(vv_core::CommandLabel::NewTimeline);
         let (id, _) = add.timeline(&mut self.session.project, timeline, None);
@@ -1505,8 +1548,30 @@ impl VenturiApp {
             resolution,
             tracks: vec![Track::new(TrackKind::Video), Track::new(TrackKind::Audio)],
             markers: Vec::new(),
-            master: Default::default(),
+            master: self.default_master_strip(),
         })
+    }
+
+    /// The master of a new timeline: the default chain preset, if any.
+    fn default_master_strip(&self) -> vv_core::ChannelStrip {
+        let effects = self
+            .settings
+            .default_master_chain
+            .as_deref()
+            .and_then(|name| self.settings.chain_presets.iter().find(|p| p.name == name))
+            .map(|preset| {
+                preset
+                    .params
+                    .iter()
+                    .cloned()
+                    .map(vv_core::AudioEffect::with_fresh_ids)
+                    .collect()
+            })
+            .unwrap_or_default();
+        vv_core::ChannelStrip {
+            effects,
+            ..Default::default()
+        }
     }
 
     /// Opens a timeline as the top level one: the breadcrumb of the compound
@@ -1560,15 +1625,17 @@ impl VenturiApp {
     /// `sync_render_ahead`/`RenderAhead::update_project`).
     fn spawn_render_ahead_if_needed(&mut self, timeline_id: TimelineId) {
         if self.render_ahead.is_none() {
-            self.render_ahead = Some(render_ahead::RenderAhead::spawn(
+            self.render_ahead = Some(render_ahead::RenderAhead::spawn_zero_copy(
                 self.session.project.clone(),
                 timeline_id,
                 self.settings.cache_budget_bytes,
                 self.settings.proxy(),
                 self.settings.lookahead_secs,
                 self.settings.behind_secs,
+                self.zero_copy.clone(),
             ));
             self.apply_preview_resolution();
+            self.pause_preview_while_exporting();
             self.render_ahead_generation = self.session.history.generation();
         }
     }
@@ -1676,6 +1743,16 @@ impl VenturiApp {
             .unwrap_or_else(|| self.session.project.timelines[id].name.clone())
     }
 
+    /// The buffers decode nothing while the session exports (from the MCP
+    /// server too): on NVIDIA, decoding on the UI's device next to a
+    /// composition while the export's GPU context works draws wrong frames.
+    fn pause_preview_while_exporting(&mut self) {
+        self.preview_paused_for_export = self.session.is_exporting();
+        for render_ahead in self.viewer_render_aheads() {
+            render_ahead.set_paused(self.preview_paused_for_export);
+        }
+    }
+
     /// Sends `render_ahead` a copy of the project only when the history has
     /// changed.
     fn sync_render_ahead(&mut self) {
@@ -1755,10 +1832,12 @@ impl VenturiApp {
     /// the cache: the media inside compound clips, at the size the preview
     /// resolution decodes them to.
     fn window_frame_bytes(&self, timeline_id: TimelineId, from: FrameIdx, to: FrameIdx) -> usize {
-        let shown =
-            render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale);
+        let sizes = render_ahead::DecodeSizes {
+            divisor: self.preview_divisor(),
+            shown: render_ahead::shown_sizes(&self.session.project, timeline_id, self.viewer_scale),
+        };
         let mut seen = std::collections::HashSet::new();
-        self.frame_bytes_within(timeline_id, from, to, &shown, &mut seen, 0)
+        self.frame_bytes_within(timeline_id, from, to, &sizes, &mut seen, 0)
     }
 
     fn frame_bytes_within(
@@ -1766,7 +1845,7 @@ impl VenturiApp {
         timeline_id: TimelineId,
         from: FrameIdx,
         to: FrameIdx,
-        shown: &std::collections::HashMap<MediaId, (u32, u32)>,
+        sizes: &render_ahead::DecodeSizes,
         seen: &mut std::collections::HashSet<MediaId>,
         depth: u32,
     ) -> usize {
@@ -1776,7 +1855,6 @@ impl VenturiApp {
         if depth >= vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
-        let divisor = self.settings.preview_resolution.divisor().max(1);
         let mut bytes = 0;
         for (_, clip) in timeline.visible_video_clips() {
             let vv_core::ClipSource::Media(media_id) = clip.source else {
@@ -1792,13 +1870,12 @@ impl VenturiApp {
                 let a = clip.picture_frame_at(clip.timeline_start.max(from));
                 let b = clip.picture_frame_at(clip.timeline_end().min(to) - 1);
                 let (start, end) = (a.min(b), a.max(b) + 1);
-                bytes += self.frame_bytes_within(nested_id, start, end, shown, seen, depth + 1);
+                bytes += self.frame_bytes_within(nested_id, start, end, sizes, seen, depth + 1);
             } else if seen.insert(media_id) {
-                let (w, h) = shown
-                    .get(&media_id)
-                    .copied()
+                let (w, h) = sizes
+                    .max_size(media_id, item)
                     .unwrap_or((item.meta.width, item.meta.height));
-                bytes += vv_media::yuv420_frame_bytes((w / divisor).max(1), (h / divisor).max(1));
+                bytes += vv_media::yuv420_frame_bytes(w, h);
             }
         }
         bytes
@@ -1867,9 +1944,11 @@ impl VenturiApp {
     }
 
     /// Whether the auto balance can measure `targets`: a single clip, under
-    /// the playhead, since it is composed there.
+    /// the playhead, since it is composed there. Not during an export: its
+    /// render would land in the texture the frozen viewer is showing.
     fn can_auto_balance(&self, targets: &[PanelTarget]) -> bool {
-        matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
+        !self.preview_paused_for_export
+            && matches!(targets, [t] if self.isolation_at_playhead(t).is_some())
     }
 
     /// The isolation composing `target` by itself, if the playhead is on it.
@@ -1923,6 +2002,9 @@ impl VenturiApp {
                 frame_provider::OwnedContent::Video { frame, .. } => {
                     Some((frame.width, frame.height))
                 }
+                frame_provider::OwnedContent::GpuVideo { frame, .. } => {
+                    Some((frame.width(), frame.height()))
+                }
                 _ => None,
             })
             .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
@@ -1934,7 +2016,7 @@ impl VenturiApp {
                 let timeline_size = timeline_size.unwrap_or(size);
                 let (out_w, out_h) = vv_render::fit_output_size(size, timeline_size);
                 vv_render::OutputFrame::scaled(out_w, out_h, timeline_size)
-                    .reduced(self.settings.preview_resolution.divisor())
+                    .reduced(self.preview_divisor())
             }
             None => {
                 let (w, h) = timeline_size.unwrap_or((16, 9));
@@ -2057,6 +2139,11 @@ impl VenturiApp {
         output: vv_render::OutputFrame,
     ) {
         self.sync_compositor_precision();
+        // The viewer stays on its last frame for the whole export.
+        if self.preview_paused_for_export && self.video_texture_id.is_some() {
+            self.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
+            return;
+        }
         let unchanged = self.video_texture_id.is_some()
             && self
                 .viewer_content
@@ -2127,6 +2214,7 @@ impl VenturiApp {
             .render_ahead
             .as_ref()
             .is_some_and(|r| !r.is_caught_up() || r.is_standing_in());
+        let preview_divisor = self.preview_divisor();
         let render_ahead = self.render_ahead.as_mut()?;
         // Left over by another composition: the caller reads it for this one.
         render_ahead.take_served_keyframe();
@@ -2150,7 +2238,7 @@ impl VenturiApp {
                 _ => 1,
             };
             let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-                .with_preview_divisor(self.settings.preview_resolution.divisor());
+                .with_preview_divisor(preview_divisor);
             let track_layers = frame_provider::track_layers_at(
                 &self.session.project,
                 timeline,
@@ -2179,7 +2267,7 @@ impl VenturiApp {
             groups.push((clip.effects.matte, track_layers));
         }
         let mut provider = frame_provider::GpuCompounds::new(render_ahead, &self.compositor)
-            .with_preview_divisor(self.settings.preview_resolution.divisor());
+            .with_preview_divisor(preview_divisor);
         Some(frame_provider::stack_layers(
             groups,
             &mut provider,
@@ -2272,7 +2360,7 @@ impl VenturiApp {
             video_start,
             TargetTracks {
                 video: Some(video_track),
-                extra_audio: None,
+                audio: None,
             },
         );
     }
@@ -2365,47 +2453,59 @@ impl VenturiApp {
         any_video: bool,
         any_audio: bool,
     ) -> Option<TargetTracks> {
-        let video = if !any_video {
-            None
-        } else {
-            Some(match target {
-                timeline_ui::MediaDropTarget::NewVideoTrack => timeline_ui::add_track(
-                    &mut self.session.project,
-                    &mut self.session.history,
-                    timeline_id,
-                    TrackKind::Video,
-                ),
-                timeline_ui::MediaDropTarget::Track(track) => {
-                    if self.session.project.timelines[timeline_id].is_locked(track) {
-                        return None;
-                    }
-                    track
-                }
-                _ => match self.session.project.timelines[timeline_id]
-                    .first_unlocked_track_index(TrackKind::Video)
-                {
-                    Some(track) => track,
-                    // No free video track: one is created.
-                    None => timeline_ui::add_track(
-                        &mut self.session.project,
-                        &mut self.session.history,
-                        timeline_id,
-                        TrackKind::Video,
-                    ),
-                },
-            })
-        };
-        let extra_audio = if target == timeline_ui::MediaDropTarget::NewAudioTrack && any_audio {
-            Some(timeline_ui::add_track(
+        if let timeline_ui::MediaDropTarget::Track(track) = target
+            && self.session.project.timelines[timeline_id].is_locked(track)
+        {
+            return None;
+        }
+        let audio = match target {
+            _ if !any_audio => None,
+            timeline_ui::MediaDropTarget::NewAudioTrack => Some(timeline_ui::add_track(
                 &mut self.session.project,
                 &mut self.session.history,
                 timeline_id,
                 TrackKind::Audio,
-            ))
-        } else {
-            None
+            )),
+            timeline_ui::MediaDropTarget::Track(track)
+                if self.session.project.timelines[timeline_id].tracks[track].kind
+                    == TrackKind::Audio =>
+            {
+                Some(track)
+            }
+            _ => None,
         };
-        Some(TargetTracks { video, extra_audio })
+        let video = match target {
+            _ if !any_video => None,
+            timeline_ui::MediaDropTarget::NewVideoTrack => Some(timeline_ui::add_track(
+                &mut self.session.project,
+                &mut self.session.history,
+                timeline_id,
+                TrackKind::Video,
+            )),
+            timeline_ui::MediaDropTarget::Track(track) => Some(track),
+            _ => {
+                // The video follows a new audio track: A3 → V3.
+                let rank = audio
+                    .filter(|_| target == timeline_ui::MediaDropTarget::NewAudioTrack)
+                    .and_then(|a| {
+                        self.session.project.timelines[timeline_id]
+                            .tracks_of_kind(TrackKind::Audio)
+                            .position(|(i, _)| i == a)
+                    })
+                    .unwrap_or(0);
+                Some(
+                    vv_core::edit::unlocked_track_from_rank(
+                        &mut self.session.project,
+                        &mut self.session.history,
+                        timeline_id,
+                        TrackKind::Video,
+                        rank,
+                    )
+                    .0,
+                )
+            }
+        };
+        Some(TargetTracks { video, audio })
     }
 
     fn insert_media_clip(
@@ -2445,7 +2545,12 @@ impl VenturiApp {
             return;
         };
         let before = self.settings.clone();
-        let response = dialog.show(ctx, &mut self.settings);
+        let response = dialog.show(
+            ctx,
+            &mut self.settings,
+            &mut self.langpacks,
+            &mut self.disk_caches,
+        );
         if self.settings.mcp_enabled != before.mcp_enabled {
             self.apply_mcp_setting(ctx);
         }
@@ -2462,6 +2567,18 @@ impl VenturiApp {
                 dlg.pick_folder()
             });
         }
+        if let Some(name) = response.cache.pick_dir {
+            let start = vv_media::disk_cache::dir(name);
+            self.spawn_file_dialog(project_io::DialogKind::CacheFolder(name), move |dlg| {
+                dlg.set_directory(start).pick_folder()
+            });
+        }
+        if let Some(name) = response.cache.reset_dir {
+            self.set_cache_dir(name, None);
+        }
+        if !response.cache.clear.is_empty() {
+            self.clear_disk_caches(ctx, response.cache.clear);
+        }
         if !response.changed {
             return;
         }
@@ -2471,6 +2588,15 @@ impl VenturiApp {
         vv_media::hw::set_budget_bytes(self.settings.hw_decode_budget_bytes());
         if self.settings.hw_decode != before.hw_decode {
             hw_decode::apply(self.settings.hw_decode);
+            if let Some(zero_copy) = &self.zero_copy {
+                let vulkan_first = matches!(
+                    hw_decode::devices().first(),
+                    Some(vv_media::HwDevice::Vulkan(_))
+                );
+                zero_copy
+                    .enabled
+                    .store(vulkan_first, std::sync::atomic::Ordering::Relaxed);
+            }
             for render_ahead in self.render_aheads() {
                 render_ahead.reopen_decoders();
             }
@@ -2482,6 +2608,57 @@ impl VenturiApp {
             render_ahead.set_cache_budget_bytes(self.settings.cache_budget_bytes);
         }
         self.persist_settings();
+    }
+
+    /// `None` is the default folder. A cache moves empty: what the old folder
+    /// holds stays there.
+    pub(crate) fn set_cache_dir(&mut self, name: &'static str, dir: Option<PathBuf>) {
+        let old = vv_media::disk_cache::dir(name);
+        if let Some(dir) = &dir
+            && let Err(e) = vv_media::disk_cache::adopt(name, dir)
+        {
+            self.disk_caches.error = Some(disk_caches::adopt_error_text(name, dir, &e));
+            return;
+        }
+        let previous = match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
+            Some(dir) => self.settings.cache_dirs.insert(name.to_owned(), dir),
+            None => self.settings.cache_dirs.remove(name),
+        };
+        // This cache alone: reapplying all could move another under its workers.
+        vv_media::disk_cache::set_dir(name, self.settings.cache_dirs.get(name).cloned());
+        self.disk_caches.error = None;
+        let moved = vv_media::disk_cache::dir(name) != old;
+        if moved {
+            self.disk_caches.invalidate();
+            self.after_disk_cache_change(&[name]);
+        }
+        // A rejected override may already be using the default at runtime.
+        if moved || previous.as_ref() != self.settings.cache_dirs.get(name) {
+            self.persist_settings();
+        }
+    }
+
+    fn clear_disk_caches(&mut self, ctx: &egui::Context, names: Vec<&'static str>) {
+        // Its encode would land in the folder being emptied.
+        if names.contains(&"proxies") {
+            self.proxy_worker = None;
+        }
+        self.disk_caches.clear(ctx, names);
+    }
+
+    fn poll_disk_caches(&mut self) {
+        let cleared = self.disk_caches.poll();
+        if !cleared.is_empty() {
+            self.after_disk_cache_change(&cleared);
+        }
+    }
+
+    /// The proxies are made again where they now belong.
+    fn after_disk_cache_change(&mut self, names: &[&'static str]) {
+        if names.contains(&"proxies") {
+            self.proxy_worker = None;
+            self.apply_proxy_settings();
+        }
     }
 
     /// A GPU decoder chosen explicitly that cannot open: the setting moves
@@ -2627,6 +2804,7 @@ impl VenturiApp {
                 };
                 if let Some((id, size)) = image {
                     let scale = (screen.width() / size.x).min(screen.height() / size.y);
+                    self.set_viewer_scale(f64::from(scale * ctx.pixels_per_point()), ctx);
                     let rect = egui::Rect::from_center_size(screen.center(), size * scale.max(0.0));
                     ui.painter().image(
                         id,
@@ -2836,7 +3014,18 @@ impl VenturiApp {
         let target = video_targets
             .first()
             .copied()
-            .filter(|t| t.clip_id == clip_id && self.browsing.is_none());
+            .filter(|t| t.clip_id == clip_id && self.browsing.is_none())
+            .filter(|t| {
+                // The key may be gone (removed, undone) while picking.
+                let tl = self
+                    .timeline_id
+                    .map(|id| &self.session.project.timelines[id]);
+                target_effects(tl, t).is_some_and(|e| {
+                    e.filters
+                        .iter()
+                        .any(|f| f.kind == vv_core::FilterKind::ChromaKey)
+                })
+            });
         let Some((timeline_id, info)) = self
             .timeline_id
             .zip(target)
@@ -2931,10 +3120,20 @@ impl VenturiApp {
     }
 
     /// Alt+Y: selects from the playhead forward — the clip under the
-    /// playhead is included, those ending earlier stay out.
+    /// playhead is included, those ending earlier stay out. The markers from
+    /// the playhead on come along when the selection is dragged.
     fn select_clips_from_playhead(&mut self) {
         let playhead = self.timeline_state.playhead;
         self.select_clips(|clip| clip.timeline_end() > playhead);
+        if let Some(timeline_id) = self.timeline_id {
+            let markers = self.session.project.timelines[timeline_id]
+                .markers
+                .iter()
+                .filter(|m| m.start >= playhead)
+                .map(|m| m.id)
+                .collect();
+            self.timeline_state.select_markers(markers);
+        }
     }
 
     /// Selects the clips of the unlocked tracks for which `keep` is true.
@@ -3050,8 +3249,22 @@ impl VenturiApp {
 
     /// Deleting a compound clip deletes its nested timeline
     /// (`vv_core::RemoveMedia`): if it was being edited, one goes back up to the
-    /// upper level that still exists.
+    /// upper level that still exists. A deleted level above it leaves the
+    /// breadcrumb.
     fn leave_removed_timelines(&mut self) {
+        for level in (0..self.timeline_stack.len()).rev() {
+            let id = self.timeline_stack[level];
+            if self.session.project.timelines.contains_key(id) {
+                continue;
+            }
+            self.timeline_stack.remove(level);
+            self.entered_from.remove(level);
+            // Its clip opened the deleted level, not the one now after it:
+            // the playhead inside no longer maps through it.
+            if let Some(parent) = level.checked_sub(1) {
+                self.entered_from[parent].0 = None;
+            }
+        }
         while self
             .timeline_id
             .is_some_and(|id| !self.session.project.timelines.contains_key(id))
@@ -4185,6 +4398,7 @@ impl eframe::App for VenturiApp {
         // host thread between frames (see `mcp_host`).
         self.mcp_checkout();
         self.frame_ui(ui, frame);
+        self.save_if_requested();
         self.mcp_checkin(&ui.ctx().clone());
     }
 
@@ -4203,6 +4417,12 @@ impl eframe::App for VenturiApp {
 }
 
 impl VenturiApp {
+    fn save_if_requested(&mut self) {
+        if std::mem::take(&mut self.save_requested) {
+            self.save_project();
+        }
+    }
+
     fn undo_group_open(&self) -> bool {
         self.edit_drag_group.is_some() || self.timeline_state.holds_undo_group()
     }
@@ -4246,6 +4466,10 @@ impl VenturiApp {
         self.poll_dropped_files(&ui.ctx().clone());
         self.poll_clipboard_image();
         self.poll_plugin_scan();
+        self.langpacks.poll();
+        self.poll_disk_caches();
+        self.poll_transcription();
+        self.langpacks.in_use = self.transcript_panel.job_language();
         self.follow_hw_decode_fallback();
         // What the session applies would land inside the open group.
         if self.edit_drag_group.is_none() && !self.timeline_state.holds_undo_group() {
@@ -4557,11 +4781,7 @@ impl VenturiApp {
                     let proxy_ranges = self.proxy_timeline_ranges();
                     // The buffer advances on another thread: without a repaint the
                     // "buffered" strip would not update.
-                    if self
-                        .render_ahead
-                        .as_ref()
-                        .is_some_and(|r| !r.is_caught_up())
-                    {
+                    if self.render_ahead.as_ref().is_some_and(|r| r.is_filling()) {
                         ui.ctx().request_repaint();
                     }
                     // Audio peaks already in memory (loaded from the cache file
@@ -4646,12 +4866,23 @@ impl VenturiApp {
         self.drive_take();
         // The timeline buffer stays warm during the pool preview too.
         self.sync_render_ahead();
+        self.pause_preview_while_exporting();
         // The check above ran before the sync: a setting changed by it
         // would otherwise wait for an unrelated repaint.
-        if self
-            .render_ahead
+        // The pool preview only until its frame is there: a window larger
+        // than its budget never catches up.
+        let browse_frame_missing = self
+            .browsing_render_ahead
             .as_ref()
-            .is_some_and(|r| !r.is_caught_up())
+            .is_some_and(|(r, media)| {
+                r.is_changing_divisor()
+                    || (r.is_filling() && r.get_frame(*media, self.browse_playhead).is_none())
+            });
+        if self.render_ahead.as_ref().is_some_and(|r| {
+            // In this order: a change applied meanwhile has already reset
+            // `caught_up`.
+            r.is_changing_divisor() || r.is_filling()
+        }) || (self.browsing.is_some() && browse_frame_missing)
         {
             ui.ctx().request_repaint();
         }
@@ -4681,6 +4912,8 @@ impl VenturiApp {
             let presets_before = (
                 self.settings.compressor_presets.clone(),
                 self.settings.eq_presets.clone(),
+                self.settings.chain_presets.clone(),
+                self.settings.default_master_chain.clone(),
             );
             let installed = vv_plugin::installed();
             pending_effects.extend(mixer_panel::show_mixer(
@@ -4693,10 +4926,14 @@ impl VenturiApp {
                 mixer_panel::EffectPresets {
                     compressor: &mut self.settings.compressor_presets,
                     eq: &mut self.settings.eq_presets,
+                    chain: &mut self.settings.chain_presets,
+                    default_master_chain: &mut self.settings.default_master_chain,
                 },
                 &mixer_panel::ChainView {
                     installed: &installed,
                     scanning: self.plugin_scan_rx.is_some(),
+                    generation: self.session.history.generation(),
+                    playhead: self.timeline_state.playhead,
                     known: &|effect| {
                         self.timeline_audio
                             .as_ref()
@@ -4722,12 +4959,32 @@ impl VenturiApp {
                     },
                 },
             ));
+            if let Some(frame) = self.mixer_panel.seek_requested.take()
+                && frame != self.timeline_state.playhead
+            {
+                self.stop_browsing();
+                self.timeline_state.playhead = frame;
+                self.ensure_active_clip_matches_playhead(true);
+                self.sync_selection_to_playhead();
+                self.play_scrub_audio();
+            }
             if std::mem::take(&mut self.mixer_panel.rescan_requested) {
                 self.start_plugin_scan(ui.ctx(), true);
             }
             // Saved at once: a preset must not wait for the periodic save.
-            if (&self.settings.compressor_presets, &self.settings.eq_presets)
-                != (&presets_before.0, &presets_before.1)
+            let presets_after = (
+                &self.settings.compressor_presets,
+                &self.settings.eq_presets,
+                &self.settings.chain_presets,
+                &self.settings.default_master_chain,
+            );
+            if presets_after
+                != (
+                    &presets_before.0,
+                    &presets_before.1,
+                    &presets_before.2,
+                    &presets_before.3,
+                )
             {
                 self.persist_settings();
             }
@@ -4875,10 +5132,19 @@ impl VenturiApp {
                 if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
                     self.last_viewer_frame_kind = None;
                 } else if let Some(frame) = self.browsing_video_frame() {
-                    let output = vv_render::OutputFrame::exact(frame.width, frame.height);
+                    // Displayed at the native size even when decoded smaller:
+                    // the viewer scale, and so the Auto divisor, must not
+                    // depend on the divisor itself.
+                    let native = self
+                        .preview_meta
+                        .as_ref()
+                        .map(|m| (m.width, m.height))
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .unwrap_or((frame.width, frame.height));
+                    let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
                     let layer = frame_provider::OwnedLayer {
                         content: frame_provider::OwnedContent::Video {
-                            source_size: (frame.width, frame.height),
+                            source_size: native,
                             frame,
                         },
                         transform: vv_core::Transform::default(),
@@ -4914,10 +5180,10 @@ impl VenturiApp {
                             paint_keyframes_badge(ui.painter(), rect.intersect(area));
                         }
                         self.viewer_geometry = Some((area, tex_size));
-                        let scale = f64::from(self.viewer_zoom.scale(area, tex_size, ppp));
-                        if scale != self.viewer_scale {
-                            self.viewer_scale = scale;
-                            ui.ctx().request_repaint();
+                        // Under the fullscreen overlay, that one sets the scale.
+                        if !self.viewer_fullscreen {
+                            let scale = self.viewer_zoom.scale(area, tex_size, ppp);
+                            self.set_viewer_scale(f64::from(scale), ui.ctx());
                         }
                         viewer_area = Some(area);
                         viewer_rect = Some(rect);
@@ -5125,6 +5391,7 @@ fn main() -> eframe::Result<()> {
         .as_deref()
         .map(settings::Settings::load)
         .unwrap_or_default();
+    let cache_errors = settings.apply_cache_dirs();
     if settings.intel_experimental_decode {
         // SAFETY: no other thread started yet.
         unsafe { hw_decode::enable_intel_experimental_decode() };
@@ -5140,19 +5407,39 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
+    let zero_copy = preview_zero_copy(settings.hw_decode);
+    let wgpu_setup = match &zero_copy {
+        Some(device) => eframe::egui_wgpu::WgpuSetupExisting {
+            instance: device.instance.clone(),
+            adapter: device.adapter.clone(),
+            device: device.device.clone(),
+            queue: device.queue.clone(),
+        }
+        .into(),
+        None => eframe::egui_wgpu::WgpuSetupCreateNew {
+            device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
+                label: Some("egui wgpu device"),
+                required_limits: vv_render::device_limits(adapter),
+                ..Default::default()
+            }),
+            ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+        }
+        .into(),
+    };
+    let zero_copy = zero_copy.map(|device| {
+        let gpu = device.adapter.get_info();
+        render_ahead::ZeroCopy {
+            at_full_size: gpu.device_type != wgpu::DeviceType::IntegratedGpu,
+            importer: std::sync::Arc::new(device.importer),
+            decoder: device.decoder,
+            enabled: std::sync::Arc::new(true.into()),
+        }
+    });
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport,
         wgpu_options: eframe::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetupCreateNew {
-                device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
-                    label: Some("egui wgpu device"),
-                    required_limits: vv_render::device_limits(adapter),
-                    ..Default::default()
-                }),
-                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
-            }
-            .into(),
+            wgpu_setup,
             ..Default::default()
         },
         ..Default::default()
@@ -5171,6 +5458,7 @@ fn main() -> eframe::Result<()> {
             });
             theme::apply(&cc.egui_ctx);
             let mut app = VenturiApp::default();
+            app.zero_copy = zero_copy;
             let egui_ctx = cc.egui_ctx.clone();
             let plugin_ctx = egui_ctx.clone();
             vv_plugin::set_restart_waker(std::sync::Arc::new(move || plugin_ctx.request_repaint()));
@@ -5182,6 +5470,7 @@ fn main() -> eframe::Result<()> {
             }
             app.settings = settings;
             app.settings.language.apply();
+            app.disk_caches.error = (!cache_errors.is_empty()).then(|| cache_errors.join("\n"));
             // Seeded even when empty so nothing scans on the UI thread.
             vv_plugin::set_installed(app.settings.vst3_plugins.clone().unwrap_or_default());
             if app.settings.needs_plugin_scan() {
@@ -5210,6 +5499,29 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// The UI's device, opened with Vulkan video decode when the Playback
+/// decoder is Vulkan; `None` to let eframe open its own.
+fn preview_zero_copy(mode: hw_decode::HwDecodeMode) -> Option<vv_session::export::ZeroCopyDevice> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    let gpus = vv_render::vulkan_adapters();
+    let first = hw_decode::resolve(mode, &gpus, false).into_iter().next()?;
+    let vv_media::HwDevice::Vulkan(adapter_name) = first else {
+        return None;
+    };
+    // Auto decodes on the integrated GPU of a hybrid laptop: the UI stays on
+    // the discrete one.
+    let on = |t| gpus.iter().any(|g| g.device_type == t);
+    let decodes_on = gpus.iter().find(|g| Some(&g.name) == adapter_name.as_ref());
+    if decodes_on.is_some_and(|g| g.device_type != wgpu::DeviceType::DiscreteGpu)
+        && on(wgpu::DeviceType::DiscreteGpu)
+    {
+        return None;
+    }
+    vv_session::export::open_zero_copy(adapter_name.as_deref())
 }
 
 /// `vv-app mcp [project.vvproj]`: an MCP server on stdin/stdout, no window.
@@ -5271,7 +5583,14 @@ fn run_mcp_server(project: Option<PathBuf>) -> ! {
             std::process::exit(1);
         }
     };
-    seed_installed_from_settings(settings::Settings::default_path().as_deref());
+    let settings_path = settings::Settings::default_path();
+    seed_installed_from_settings(settings_path.as_deref());
+    // Its transcripts are where the app keeps them.
+    if let Some(path) = &settings_path {
+        for error in settings::Settings::load(path).apply_cache_dirs() {
+            eprintln!("cache folder: {error}");
+        }
+    }
     let mut session = vv_session::Session::default();
     if let Some(path) = project
         && let Err(e) = session.open(&path)

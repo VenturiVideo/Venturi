@@ -4,6 +4,13 @@
 use super::*;
 use std::sync::Arc;
 
+fn persistence_error_text(e: &vv_core::PersistenceError) -> String {
+    match e {
+        vv_core::PersistenceError::AlreadyOpen => t!("project.already_open").into_owned(),
+        e => e.to_string(),
+    }
+}
+
 /// Linux dialog filters are case-sensitive globs, so `mp4` becomes `[mM][pP]4`
 /// to show `.MP4` (GoPro). macOS and Windows are already case-insensitive and
 /// do not take globs here.
@@ -48,6 +55,7 @@ pub(crate) enum DialogKind {
     RelinkMedia(Vec<MediaId>),
     RelinkLibraryAsset(String),
     RecordingFolder,
+    CacheFolder(&'static str),
 }
 
 pub(crate) enum DialogOutcome {
@@ -127,8 +135,12 @@ impl VenturiApp {
             E::ImportStarted { job } if !self.is_agent_job(job) => self.import_warnings.clear(),
             E::ImportStarted { .. } => {}
             E::MediaAdded { job, media_id } => {
+                // An agent may have undone the import meanwhile.
+                let Some(item) = self.session.project.media_pool.get(media_id) else {
+                    return;
+                };
                 if !self.is_agent_job(job) {
-                    let meta = self.session.project.media_pool[media_id].meta.clone();
+                    let meta = item.meta.clone();
                     if meta.has_video {
                         self.ensure_timeline_for(&meta, Some(job));
                     } else {
@@ -154,7 +166,7 @@ impl VenturiApp {
                     self.media_pool_state.select_only(imported);
                 }
             }
-            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } => {}
+            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } | E::ImportCancelled { .. } => {}
             E::OtioImported { job, result } => {
                 let by_agent = self.is_agent_job(job);
                 self.apply_otio_merged(result, by_agent)
@@ -333,6 +345,9 @@ impl VenturiApp {
                 self.settings.recording_dir = Some(path);
                 self.persist_settings();
             }
+            (DialogKind::CacheFolder(name), DialogOutcome::File(Some(path))) => {
+                self.set_cache_dir(name, Some(path));
+            }
             (DialogKind::ExportOtio(timeline_id), DialogOutcome::File(Some(path))) => {
                 self.export_otio_to(timeline_id, &path);
             }
@@ -474,13 +489,16 @@ impl VenturiApp {
 
     pub(crate) fn save_project_to(&mut self, path: &Path) {
         self.store_view();
-        self.copy_library_media_into_project(path);
         match self.session.save_to(path) {
             Ok(()) => {
                 self.project_error = None;
+                self.copy_library_media_into_project(path);
                 self.remember_recent_project(path.to_path_buf());
             }
-            Err(e) => self.project_error = Some(t!("project.save_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.save_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 
@@ -641,8 +659,12 @@ impl VenturiApp {
 
     /// Completes the import waiting for the reuse-media dialog (`None`:
     /// cancelled).
-    pub(crate) fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        self.session.finish_otio_import(reuse_existing);
+    pub(crate) fn finish_otio_import(
+        &mut self,
+        job: vv_session::JobId,
+        reuse_existing: Option<bool>,
+    ) {
+        self.session.finish_otio_import(job, reuse_existing);
         self.process_session_events();
     }
 
@@ -658,14 +680,19 @@ impl VenturiApp {
             return;
         }
         self.import_warnings = result.warnings.iter().map(otio_warning_text).collect();
-        if let Some(&timeline_id) = result.timelines.first() {
+        // An agent may have undone the import meanwhile.
+        if let Some(&timeline_id) = result
+            .timelines
+            .first()
+            .filter(|&&id| self.session.project.timelines.contains_key(id))
+        {
             self.open_timeline(timeline_id);
             self.spawn_render_ahead_if_needed(timeline_id);
         }
     }
 
     pub(crate) fn show_otio_merge_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some((name, matches)) = self.session.otio_awaiting_decision() else {
+        let Some((job, name, matches)) = self.session.otio_awaiting_decision() else {
             return;
         };
         let name = name.to_owned();
@@ -693,7 +720,7 @@ impl VenturiApp {
             choice = Some(None);
         }
         if let Some(choice) = choice {
-            self.finish_otio_import(choice);
+            self.finish_otio_import(job, choice);
         }
     }
 
@@ -745,7 +772,10 @@ impl VenturiApp {
                 self.remember_recent_project(path);
                 self.reset_for_replaced_project();
             }
-            Err(e) => self.project_error = Some(t!("project.open_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.open_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 
@@ -762,6 +792,8 @@ impl VenturiApp {
     /// one goes, the first timeline opens.
     pub(crate) fn reset_for_replaced_project(&mut self) {
         self.seen_epoch = self.session.epoch();
+        // Meant for the old project: the new one would get a Save As.
+        self.save_requested = false;
         let project = &self.session.project;
         self.timeline_id = project
             .view
@@ -779,6 +811,7 @@ impl VenturiApp {
         self.last_viewer_frame_kind = None;
         self.browsing_render_ahead = None;
         self.active_clip = None;
+        self.mixer_panel.close_dialogs();
         self.last_synced_playhead = 0;
         self.browsing = None;
         if let Some(audio) = &mut self.timeline_audio {
@@ -956,6 +989,7 @@ impl VenturiApp {
                 accelerator,
                 fps: export::StageStats::fps(stats),
                 busy_share: p.busy_share(stats),
+                copy_share: stats.copy_share(),
             };
             let pipeline = PipelineRows {
                 stages: [
@@ -1002,7 +1036,7 @@ impl VenturiApp {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen_center)
             .show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
+                ui.set_width(EXPORT_DETAILS_WIDTH);
                 if let Some(name) = &file_name {
                     ui.label(egui::RichText::new(name).strong());
                     ui.add_space(4.0);
@@ -1035,11 +1069,22 @@ impl VenturiApp {
                 }
 
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new(t!("project.export_stages").into_owned())
-                    .id_salt("export_stages")
-                    .show(ui, |ui| pipeline.show(ui))
-                    .header_response
-                    .on_hover_text(t!("project.export_stage_hint"));
+                // Temp, not the header's own state: egui persists that across restarts.
+                let open_id = egui::Id::new("export_details_open");
+                let open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+                let details = egui::CollapsingHeader::new(t!("project.export_details"))
+                    .id_salt("export_details")
+                    .open(Some(open))
+                    .show_background(true)
+                    .show_unindented(ui, |ui| {
+                        ui.add_space(4.0);
+                        pipeline.show(ui);
+                    });
+                if details.header_response.clicked() {
+                    ui.data_mut(|d| d.insert_temp(open_id, !open));
+                    details.header_response.request_focus();
+                    ui.ctx().request_repaint();
+                }
 
                 ui.add_space(6.0);
                 if let Some(err) = &error {
@@ -1092,7 +1137,6 @@ impl VenturiApp {
         }
         if self.proxy_worker.as_ref().map(|w| w.quality()) != proxy {
             self.proxy_worker = None;
-            self.proxy_paused_for_export = false;
         }
         let Some(quality) = proxy else {
             return;
@@ -1119,6 +1163,10 @@ impl VenturiApp {
         let worker = self
             .proxy_worker
             .get_or_insert_with(|| proxy_worker::ProxyWorker::spawn(quality));
+        // A worker replaced during an export must not slow it down either.
+        if self.proxy_paused_for_export {
+            worker.set_paused(true);
+        }
         for (path, content_hash, frames) in media {
             worker.enqueue(path, content_hash, frames);
         }
@@ -1297,11 +1345,15 @@ fn otio_warning_text(warning: &vv_core::OtioWarning) -> String {
     .into_owned()
 }
 
+const EXPORT_DETAILS_WIDTH: f32 = 520.0;
+
 struct StageRow {
     name: std::borrow::Cow<'static, str>,
     accelerator: Option<String>,
     fps: Option<f64>,
     busy_share: Option<f64>,
+    /// Of the busy time.
+    copy_share: Option<f64>,
 }
 
 /// The "pipeline speed" details of the export window.
@@ -1324,60 +1376,127 @@ impl PipelineRows {
         let fps_text = |fps: Option<f64>| {
             fps.map_or_else(|| "—".to_owned(), |fps| format!("{} fps", format_fps(fps)))
         };
-        let right = |ui: &mut egui::Ui, text: egui::RichText| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(text.monospace())
-            });
+        let percent = |share: Option<f64>| {
+            share.map_or_else(|| "—".to_owned(), |share| format!("{:.0}%", share * 100.0))
         };
+        let cell = |ui: &mut egui::Ui, width, layout, text| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, ui.spacing().interact_size.y),
+                layout,
+                |ui| {
+                    ui.set_width(width);
+                    ui.add(egui::Label::new(text).truncate().selectable(false))
+                },
+            )
+            .inner
+        };
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        // The five columns and four gutters fit the progress bar above them.
+        let [
+            stage_width,
+            device_width,
+            speed_width,
+            busy_width,
+            copy_width,
+        ] = [88.0, 106.0, 88.0, 98.0, 108.0];
 
-        ui.set_width(ui.available_width());
         egui::Grid::new("export_stages")
-            .num_columns(2)
-            .spacing([16.0, 4.0])
+            .num_columns(5)
+            .spacing([8.0, 5.0])
+            .striped(true)
             .show(ui, |ui| {
+                let heading = |text| egui::RichText::new(text).weak();
+                cell(
+                    ui,
+                    stage_width,
+                    left,
+                    heading(t!("project.export_col_stage")),
+                );
+                cell(
+                    ui,
+                    device_width,
+                    left,
+                    heading(t!("project.export_col_device")),
+                );
+                for (width, title, hint) in [
+                    (
+                        speed_width,
+                        t!("project.export_col_speed"),
+                        t!("project.export_col_speed_hint"),
+                    ),
+                    (
+                        busy_width,
+                        t!("project.export_col_busy"),
+                        t!("project.export_col_busy_hint"),
+                    ),
+                    (
+                        copy_width,
+                        t!("project.export_col_copy"),
+                        t!("project.export_col_copy_hint"),
+                    ),
+                ] {
+                    cell(ui, width, right, heading(title)).on_hover_text(hint);
+                }
+                ui.end_row();
+
                 for (i, stage) in self.stages.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(stage.name.as_ref());
-                        if let Some(accelerator) = &stage.accelerator {
-                            ui.weak(format!("({accelerator})"));
-                        }
-                    });
-                    // One monospace label, so the two figures line up in columns.
-                    let share = stage
-                        .busy_share
-                        .map_or_else(String::new, |share| format!("{:.0}%", share * 100.0));
-                    let mut text =
-                        egui::RichText::new(format!("{}  {share:>4}", fps_text(stage.fps)));
-                    if bottleneck == Some(i) {
-                        text = text.color(ui.visuals().warn_fg_color);
+                    let warn = (bottleneck == Some(i)).then(|| ui.visuals().warn_fg_color);
+                    let tint = |text: egui::RichText| match warn {
+                        Some(color) => text.color(color),
+                        None => text,
+                    };
+                    cell(
+                        ui,
+                        stage_width,
+                        left,
+                        tint(egui::RichText::new(stage.name.as_ref())),
+                    )
+                    .on_hover_text(stage.name.as_ref());
+                    let accelerator = stage.accelerator.as_deref().unwrap_or("—");
+                    cell(ui, device_width, left, egui::RichText::new(accelerator))
+                        .on_hover_text(accelerator);
+                    for (width, figure) in [
+                        (speed_width, fps_text(stage.fps)),
+                        (busy_width, percent(stage.busy_share)),
+                        (copy_width, percent(stage.copy_share)),
+                    ] {
+                        cell(
+                            ui,
+                            width,
+                            right,
+                            tint(egui::RichText::new(figure).monospace()),
+                        );
                     }
-                    right(ui, text);
                     ui.end_row();
                 }
 
-                ui.strong(t!("project.export_stage_output"));
-                right(
+                cell(
                     ui,
-                    egui::RichText::new(format!("{}      ", fps_text(self.output_fps))).strong(),
+                    stage_width,
+                    left,
+                    egui::RichText::new(t!("project.export_stage_output")).strong(),
+                );
+                cell(ui, device_width, left, egui::RichText::new(""));
+                cell(
+                    ui,
+                    speed_width,
+                    right,
+                    egui::RichText::new(fps_text(self.output_fps))
+                        .monospace()
+                        .strong(),
                 );
                 ui.end_row();
-
-                for (label, duration) in [
-                    (t!("project.export_startup"), self.startup),
-                    (t!("project.export_finalize"), self.finalize),
-                ] {
-                    if let Some(duration) = duration {
-                        ui.weak(label);
-                        right(
-                            ui,
-                            egui::RichText::new(format!("{}      ", format_elapsed(duration)))
-                                .weak(),
-                        );
-                        ui.end_row();
-                    }
-                }
             });
+
+        for (label, duration) in [
+            (t!("project.export_startup"), self.startup),
+            (t!("project.export_finalize"), self.finalize),
+        ] {
+            if let Some(duration) = duration {
+                ui.weak(format!("{label}: {}", format_elapsed(duration)));
+            }
+        }
     }
 }
 

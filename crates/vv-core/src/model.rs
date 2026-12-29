@@ -32,6 +32,19 @@ pub struct LinkGroupId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
+/// Follows a track while its index shifts. Not saved: a loaded track gets
+/// a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackId(u64);
+
+impl TrackId {
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Unique within its timeline, see `Timeline::alloc_marker_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MarkerId(pub u64);
@@ -57,6 +70,14 @@ impl Marker {
 
     pub fn end(&self) -> FrameIdx {
         self.start + self.duration
+    }
+
+    /// Moved by `delta`, stopping at frame 0.
+    pub fn shifted(&self, delta: FrameIdx) -> Self {
+        Self {
+            start: (self.start + delta).max(0),
+            ..self.clone()
+        }
     }
 }
 
@@ -2533,6 +2554,10 @@ pub enum AudioEffectKind {
         mode: NormalizeMode,
         #[serde(default)]
         set_level: SetLevel,
+        /// Loudness mode only: the gain stops where the true peak would pass
+        /// this, in dBTP. `None` lets the peaks clip.
+        #[serde(default)]
+        peak_ceiling_db: Option<f32>,
     },
     MultibandCompressor(MultibandCompressor),
     /// Every channel gets their average: a voice recorded on one side
@@ -2540,18 +2565,24 @@ pub enum AudioEffectKind {
     Mono,
     Equalizer(Equalizer),
     Vst3(Vst3Effect),
+    Limiter(Limiter),
+    /// Measures what reaches it and lets it through untouched.
+    LoudnessMeter(LoudnessMeter),
 }
 
 impl AudioEffectKind {
-    pub const ALL: [AudioEffectKind; 4] = [
+    pub const ALL: [AudioEffectKind; 6] = [
         AudioEffectKind::Normalize {
             target_db: NORMALIZE_TARGET_DEFAULT,
             mode: NormalizeMode::SamplePeak,
             set_level: SetLevel::Relative,
+            peak_ceiling_db: Some(PEAK_CEILING_DEFAULT),
         },
         AudioEffectKind::MultibandCompressor(MultibandCompressor::DEFAULT),
         AudioEffectKind::Equalizer(Equalizer::DEFAULT),
+        AudioEffectKind::Limiter(Limiter::DEFAULT),
         AudioEffectKind::Mono,
+        AudioEffectKind::LoudnessMeter(LoudnessMeter::DEFAULT),
     ];
 }
 
@@ -2625,6 +2656,39 @@ impl EqBand {
     }
 }
 
+/// Keeps the true peak under `ceiling_db` (dBTP), looking ahead so the
+/// peaks are turned down instead of clipped.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limiter {
+    pub ceiling_db: f32,
+    pub release_ms: f32,
+}
+
+impl Limiter {
+    pub const DEFAULT: Self = Self {
+        ceiling_db: -1.0,
+        release_ms: 100.0,
+    };
+    pub const CEILING_RANGE_DB: (f32, f32) = (-12.0, 0.0);
+    pub const RELEASE_RANGE_MS: (f32, f32) = (10.0, 1000.0);
+}
+
+/// What the readings of a loudness meter are compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessMeter {
+    pub target_lufs: f32,
+    pub peak_limit_db: f32,
+}
+
+impl LoudnessMeter {
+    pub const DEFAULT: Self = Self {
+        target_lufs: -14.0,
+        peak_limit_db: -1.0,
+    };
+    /// Around the target, still on it.
+    pub const TOLERANCE_LU: f32 = 1.0;
+}
+
 /// Three bands split at `crossovers_hz`, each with its own compressor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MultibandCompressor {
@@ -2632,14 +2696,34 @@ pub struct MultibandCompressor {
     pub crossovers_hz: [f32; 2],
     /// Low, mid, high.
     pub bands: [CompressorBand; 3],
+    /// Added to every band's threshold: how hard it compresses overall,
+    /// keeping the differences between the bands.
+    #[serde(default)]
+    pub threshold_offset_db: f32,
+    /// After the bands are summed back.
+    #[serde(default)]
+    pub output_db: f32,
 }
 
 impl MultibandCompressor {
     pub const DEFAULT: Self = Self {
         crossovers_hz: [200.0, 2000.0],
         bands: [CompressorBand::DEFAULT; 3],
+        threshold_offset_db: 0.0,
+        output_db: 0.0,
     };
     pub const CROSSOVER_RANGE_HZ: (f32, f32) = (20.0, 20_000.0);
+    pub const THRESHOLD_OFFSET_RANGE_DB: (f32, f32) = (-24.0, 24.0);
+    pub const OUTPUT_RANGE_DB: (f32, f32) = (-12.0, 12.0);
+
+    /// Without the overall controls: what a preset holds.
+    pub fn shape(&self) -> Self {
+        Self {
+            threshold_offset_db: 0.0,
+            output_db: 0.0,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2667,9 +2751,11 @@ impl CompressorBand {
 }
 
 pub const NORMALIZE_TARGET_DEFAULT: f32 = -1.0;
+pub const PEAK_CEILING_DEFAULT: f32 = -1.0;
+pub const PEAK_CEILING_RANGE: std::ops::RangeInclusive<f32> = -10.0..=0.0;
 
 /// How a normalization measures the level.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NormalizeMode {
     #[default]
     SamplePeak,
@@ -2722,6 +2808,8 @@ pub enum SetLevel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(skip, default = "TrackId::fresh")]
+    pub id: TrackId,
     pub kind: TrackKind,
     /// Always sorted by `timeline_start`, never overlapping.
     pub clips: Vec<Clip>,
@@ -2759,6 +2847,7 @@ pub struct Track {
 impl Track {
     pub fn new(kind: TrackKind) -> Self {
         Self {
+            id: TrackId::fresh(),
             kind,
             clips: Vec::new(),
             muted: false,

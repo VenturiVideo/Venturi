@@ -68,10 +68,28 @@ From the workspace root:
 ```sh
 cargo build -p vv-app            # debug
 cargo build -p vv-app --release  # release (optimised, much slower to compile)
+cargo build -p vv-app --profile fast-release
 ```
+
+`fast-release` is optimised like release but builds in parallel (no LTO);
+the binary is in `target/fast-release`. For local testing, not for shipping.
 
 The first build is slow (`ffmpeg-next`'s bindgen + compiling `wgpu`);
 subsequent ones are incremental.
+
+With `--features parakeet-webgpu`, the app also offers the Parakeet
+transcription engine (settings, Transcript): one multilingual model on the
+GPU, downloaded at first use. It runs on ONNX Runtime, loaded at run time
+from `../lib/venturi` next to the binary's folder, or from `VV_ORT_DIR`. For
+the cargo builds, download it once (Linux x86_64 only):
+
+```sh
+scripts/fetch-onnxruntime.sh "${CARGO_TARGET_DIR:-target}/lib/venturi"
+```
+
+It is not linked because the prebuilt static library needs a CPU with BMI2
+even to start the app. `vv-transcribe` also has `parakeet-cuda`, for NVIDIA
+GPUs through CUDA, which does link it.
 
 ## Run
 

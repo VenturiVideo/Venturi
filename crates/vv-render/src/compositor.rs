@@ -7,7 +7,9 @@
 //!   registers the texture in egui-wgpu. Requires `Compositor::new` on the
 //!   same device as egui.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vv_core::{BlendMode, ColorMatrix, ProcessingPrecision, Transform};
 use wgpu::util::DeviceExt;
 
@@ -138,6 +140,13 @@ pub enum LayerContent<'a> {
         /// reduced-resolution proxy.
         source_size: (u32, u32),
     },
+    /// A decoded frame already on the GPU (`video_interop`): drawn like
+    /// `Video`, without uploading its planes.
+    GpuVideo {
+        frame: &'a crate::video_interop::GpuYuvFrame,
+        /// As in `Video`.
+        source_size: (u32, u32),
+    },
     /// A frame already composed and resident on the GPU: the nested timeline of
     /// a compound clip, which becomes a layer again in the outer timeline without
     /// going through the CPU. Premultiplied RGBA — see `Fill::Rgba`.
@@ -220,10 +229,9 @@ impl WorkSpace {
         let (sw, sh) = (texture_size.0.max(1) as f32, texture_size.1.max(1) as f32);
         // Output pixels per source texel at zoom 1.
         let fit_scale = (output.width as f32 / sw).min(output.height as f32 / sh);
-        let zoom = transform.zoom[0]
-            .abs()
-            .max(transform.zoom[1].abs())
-            .max(1.0);
+        let zoom = (transform.zoom[0].abs().max(transform.zoom[1].abs())
+            * output.view.max_magnification(output))
+        .max(1.0);
         // No more texels than the output shows.
         let scale = (fit_scale * zoom).min(1.0);
         let texels_per_pixel =
@@ -382,11 +390,114 @@ enum Fill {
 /// Pixel resolution of the produced texture and the logical one of the
 /// timeline, in which position and anchor are expressed. They coincide
 /// on export; the preview composes at the resolution of the decoded frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputFrame {
     pub width: u32,
     pub height: u32,
     pub timeline_size: (u32, u32),
+    /// The adjustment layers above, folded into each layer below them.
+    view: View,
+}
+
+/// Affine map from the output uv (Y down) to the uv of the frame a layer is
+/// drawn in: the inverse of the transforms of the adjustment layers above it.
+/// Folding them into each layer samples its source once, at its native
+/// resolution, instead of resampling the stack composed at the output's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct View {
+    linear: [[f32; 2]; 2],
+    offset: [f32; 2],
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            linear: [[1.0, 0.0], [0.0, 1.0]],
+            offset: [0.0, 0.0],
+        }
+    }
+}
+
+impl View {
+    /// `self`, then the inverse of the adjustment transform `t`, as
+    /// `layer_point` and the fit-free sampling of transform.wgsl compute it.
+    fn then_inverse_of(self, t: &Transform, output: OutputFrame) -> Self {
+        let (frame_w, frame_h) = (
+            output.timeline_size.0.max(1) as f32,
+            output.timeline_size.1.max(1) as f32,
+        );
+        let aspect = (output.width as f32 / output.height.max(1) as f32).max(1e-4);
+        let zoom = [t.zoom[0].abs().max(1e-4), t.zoom[1].abs().max(1e-4)];
+        let flip = [
+            if t.flip[0] { -1.0 } else { 1.0 },
+            if t.flip[1] { -1.0 } else { 1.0 },
+        ];
+        let anchor = [t.anchor[0] / frame_w, -t.anchor[1] / frame_h];
+        let center = [
+            0.5 + t.position[0] / frame_w + anchor[0],
+            0.5 - t.position[1] / frame_h + anchor[1],
+        ];
+        let (sn, cs) = t.rotation.to_radians().sin_cos();
+        // flip * zoom⁻¹ * aspect⁻¹ * rotation * aspect.
+        let linear = [
+            [flip[0] * cs / zoom[0], flip[0] * sn / aspect / zoom[0]],
+            [-flip[1] * sn * aspect / zoom[1], flip[1] * cs / zoom[1]],
+        ];
+        let inverse = Self {
+            linear,
+            offset: [
+                flip[0] * anchor[0] + 0.5 - linear[0][0] * center[0] - linear[0][1] * center[1],
+                flip[1] * anchor[1] + 0.5 - linear[1][0] * center[0] - linear[1][1] * center[1],
+            ],
+        };
+        inverse.after(self)
+    }
+
+    /// `other`, then `self`.
+    fn after(self, other: Self) -> Self {
+        let [a, b] = self.linear;
+        let [c, d] = other.linear;
+        Self {
+            linear: [
+                [a[0] * c[0] + a[1] * d[0], a[0] * c[1] + a[1] * d[1]],
+                [b[0] * c[0] + b[1] * d[0], b[0] * c[1] + b[1] * d[1]],
+            ],
+            offset: [
+                a[0] * other.offset[0] + a[1] * other.offset[1] + self.offset[0],
+                b[0] * other.offset[0] + b[1] * other.offset[1] + self.offset[1],
+            ],
+        }
+    }
+
+    /// Output pixels per pixel of the frame drawn through it.
+    fn magnification(&self) -> f32 {
+        let [a, b] = self.linear;
+        1.0 / (a[0] * b[1] - a[1] * b[0]).abs().sqrt().max(1e-6)
+    }
+
+    /// Like `magnification`, along the most magnified direction: what a
+    /// raster of the frame needs to stay sharp under a non-uniform zoom.
+    fn max_magnification(&self, output: OutputFrame) -> f32 {
+        let aspect = output.width as f32 / output.height.max(1) as f32;
+        let [a, b] = self.linear;
+        // In pixels, where uv is stretched by the aspect ratio.
+        let m = [a[0], a[1] * aspect, b[0] / aspect, b[1]].map(f64::from);
+        let squares: f64 = m.iter().map(|v| v * v).sum();
+        let det = (m[0] * m[3] - m[1] * m[2]).abs();
+        // The smallest singular value from the largest: subtracting the two
+        // terms cancels out when they differ by orders of magnitude.
+        let largest =
+            ((squares + (squares * squares - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+        (largest / det.max(1e-12)) as f32
+    }
+
+    fn uniform(&self) -> [[f32; 4]; 2] {
+        let [a, b] = self.linear;
+        [
+            [a[0], a[1], self.offset[0], 0.0],
+            [b[0], b[1], self.offset[1], 0.0],
+        ]
+    }
 }
 
 impl OutputFrame {
@@ -396,6 +507,7 @@ impl OutputFrame {
             width,
             height,
             timeline_size: (width, height),
+            view: View::default(),
         }
     }
 
@@ -406,6 +518,24 @@ impl OutputFrame {
             width,
             height,
             timeline_size,
+            view: View::default(),
+        }
+    }
+
+    /// The same frame seen through the adjustment transform `t`, for the
+    /// layers below it.
+    fn through(self, t: &Transform) -> Self {
+        Self {
+            view: self.view.then_inverse_of(t, self),
+            ..self
+        }
+    }
+
+    /// For what is already composed in output space.
+    fn unviewed(self) -> Self {
+        Self {
+            view: View::default(),
+            ..self
         }
     }
 
@@ -440,7 +570,8 @@ struct TransformUniform {
     color: [f32; 4],
     solid: [f32; 4],
     /// x: opacity of the whole layer. y: id of the compositing method
-    /// (`blend_shader_id`). z: opacity of an adjustment layer, w: 1 if it is one.
+    /// (`blend_shader_id`). z: opacity of an adjustment layer, w: 1 if it is one,
+    /// 2 if its source is already drawn through its transform.
     extra: [f32; 4],
     /// x: 1 if U/V are interleaved in the U texture (NV12).
     planes: [f32; 4],
@@ -452,6 +583,8 @@ struct TransformUniform {
     filter_params: [[f32; 4]; MAX_LAYER_FILTERS / 4],
     /// More parameters per slot, see `filter_extra`.
     filter_extra: [[f32; 4]; MAX_LAYER_FILTERS],
+    /// `OutputFrame::view`: rows of the affine map, offset in z.
+    view: [[f32; 4]; 2],
 }
 
 impl TransformUniform {
@@ -530,6 +663,7 @@ impl TransformUniform {
             filters: pack_filter_slots(filters, |f| filter_shader_id(f.kind)),
             filter_params: pack_filter_slots(filters, |f| f.amount),
             filter_extra: filter_extra(filters),
+            view: output.view.uniform(),
         }
     }
 }
@@ -600,7 +734,10 @@ impl MaskUniform {
             .max(1e-4);
         uniform.header = [
             masks.len().min(MAX_MASKS) as f32,
-            output.timeline_size.0 as f32 / output.width.max(1) as f32 / zoom,
+            output.timeline_size.0 as f32
+                / output.width.max(1) as f32
+                / zoom
+                / output.view.magnification(),
             output.timeline_size.0 as f32,
             output.timeline_size.1 as f32,
         ];
@@ -654,6 +791,9 @@ struct WorkPipelines {
     /// Like `normal`, but in REPLACE: used by the compositing methods
     /// other than Normal (see `blend_shader_id`).
     blend: wgpu::RenderPipeline,
+    /// `normal` and `blend` with the chroma key compiled in (`CHROMA_KEY`).
+    normal_keyed: wgpu::RenderPipeline,
+    blend_keyed: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     /// The two passes of `Compositor::grown`.
@@ -663,6 +803,20 @@ struct WorkPipelines {
 }
 
 impl WorkPipelines {
+    /// The transform pipeline for a pass applying `filters`: `replace` picks
+    /// `blend` over `normal`.
+    fn transform(&self, replace: bool, filters: &[vv_core::FilterValue]) -> &wgpu::RenderPipeline {
+        let keyed = filters
+            .iter()
+            .any(|f| f.kind == vv_core::FilterKind::ChromaKey);
+        match (replace, keyed) {
+            (false, false) => &self.normal,
+            (true, false) => &self.blend,
+            (false, true) => &self.normal_keyed,
+            (true, true) => &self.blend_keyed,
+        }
+    }
+
     fn new(
         device: &wgpu::Device,
         bind_group_layout: &wgpu::BindGroupLayout,
@@ -685,7 +839,12 @@ impl WorkPipelines {
             immediate_size: 0,
         });
 
-        let transform_pipeline = |label, blend, format| {
+        let transform_pipeline = |label, blend, format, keyed: bool| {
+            let constants = [("CHROMA_KEY", f64::from(u8::from(keyed)))];
+            let compilation_options = wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -693,7 +852,7 @@ impl WorkPipelines {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     buffers: &[],
-                    compilation_options: Default::default(),
+                    compilation_options: compilation_options.clone(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
@@ -703,7 +862,7 @@ impl WorkPipelines {
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
-                    compilation_options: Default::default(),
+                    compilation_options,
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
@@ -720,11 +879,25 @@ impl WorkPipelines {
             "vv-render transform pipeline",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             format,
+            false,
         );
         let blend = transform_pipeline(
             "vv-render blend pipeline",
             Some(wgpu::BlendState::REPLACE),
             format,
+            false,
+        );
+        let normal_keyed = transform_pipeline(
+            "vv-render keyed transform pipeline",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            format,
+            true,
+        );
+        let blend_keyed = transform_pipeline(
+            "vv-render keyed blend pipeline",
+            Some(wgpu::BlendState::REPLACE),
+            format,
+            true,
         );
 
         let module = |label, source: &str| {
@@ -814,6 +987,8 @@ impl WorkPipelines {
             format,
             normal,
             blend,
+            normal_keyed,
+            blend_keyed,
             blur,
             shadow,
             grow_rows,
@@ -855,6 +1030,21 @@ impl GradeUniform {
             ],
         }
     }
+}
+
+thread_local! {
+    static COPY_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Time this thread spent moving frames between system and GPU memory
+/// since the last call: the CPU side of the uploads (their DMA runs with
+/// the composition) and the I420 readbacks.
+pub fn take_copy_time() -> Duration {
+    COPY_TIME.take()
+}
+
+fn add_copy_time(start: Instant) {
+    COPY_TIME.set(COPY_TIME.get() + start.elapsed());
 }
 
 pub struct Compositor {
@@ -925,6 +1115,66 @@ impl Drop for PooledTexture {
 
 /// Past that, the textures of no longer used sizes are let go.
 const MAX_POOLED: usize = 32;
+
+/// Caps of a title's raster under zoomed-in adjustments: it is a full frame
+/// uploaded every frame.
+const MAX_TITLE_MAGNIFICATION: f32 = 4.0;
+const MAX_TITLE_PIXELS: f32 = 7680.0 * 4320.0;
+
+/// Folds per output frame. A partial adjustment (not opaque, masked or
+/// blended) recomposes the whole stack below it, folds included: 2^n for n
+/// of them. Past the budget, adjustments are drawn over the composed stack
+/// as before folding existed, softer.
+const MAX_FOLDS: u32 = 16;
+
+thread_local! {
+    /// Folds left to the outermost composition on this thread.
+    static FOLDS_LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOLD_LIMIT: Cell<u32> = const { Cell::new(MAX_FOLDS) };
+    static FOLDS_DONE: Cell<u32> = const { Cell::new(0) };
+}
+
+struct FoldBudget {
+    outermost: bool,
+}
+
+impl FoldBudget {
+    fn enter() -> Self {
+        let outermost = FOLDS_LEFT.get().is_none();
+        if outermost {
+            #[cfg(test)]
+            let limit = FOLD_LIMIT.get();
+            #[cfg(not(test))]
+            let limit = MAX_FOLDS;
+            FOLDS_LEFT.set(Some(limit));
+        }
+        Self { outermost }
+    }
+
+    /// All `n`, or none if fewer are left.
+    fn take(&self, n: u32) -> bool {
+        let left = FOLDS_LEFT.get().unwrap_or(0);
+        let enough = left >= n;
+        if enough {
+            FOLDS_LEFT.set(Some(left - n));
+            #[cfg(test)]
+            FOLDS_DONE.set(FOLDS_DONE.get() + n);
+        }
+        enough
+    }
+}
+
+impl Drop for FoldBudget {
+    fn drop(&mut self) {
+        if self.outermost {
+            FOLDS_LEFT.set(None);
+        }
+    }
+}
 
 fn take_sized(
     pool: &mut Vec<wgpu::Texture>,
@@ -1234,6 +1484,51 @@ impl Compositor {
     /// Like `render_layers`, but dense I420 BT.709 limited: doing the conversion on
     /// the GPU saves doing it on the CPU and halves the readback.
     pub fn render_layers_i420(&self, layers: &[Layer], output: OutputFrame) -> Vec<u8> {
+        let (pool, len) = self.convert_to_yuv(layers, output, false);
+        let I420Buffers {
+            storage,
+            readback,
+            size,
+            ..
+        } = pool.i420.as_ref().unwrap();
+
+        // Waits for the composition first, so the readback time is the copy alone.
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wgpu device poll failed");
+        let start = Instant::now();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vv-render i420 readback encoder"),
+            });
+        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, *size);
+        crate::submit(&self.queue, Some(encoder.finish()));
+        let frame = self.map_read(readback, |data| data[..len].to_vec());
+        add_copy_time(start);
+        frame
+    }
+
+    /// Like `render_layers_i420`, but dense NV12 left on the GPU: `take`
+    /// gets the buffer holding it, valid as submitted until it returns.
+    pub fn render_layers_nv12_with<R>(
+        &self,
+        layers: &[Layer],
+        output: OutputFrame,
+        take: impl FnOnce(&wgpu::Buffer) -> R,
+    ) -> R {
+        let (pool, _) = self.convert_to_yuv(layers, output, true);
+        take(&pool.i420.as_ref().unwrap().storage)
+    }
+
+    /// Submits the composition and its conversion into the pool's `i420`
+    /// storage buffer; with the pool, the length of the frame in bytes.
+    fn convert_to_yuv(
+        &self,
+        layers: &[Layer],
+        output: OutputFrame,
+        interleaved: bool,
+    ) -> (std::sync::MutexGuard<'_, TexturePool>, usize) {
         const WORKGROUP: u32 = 256;
         const MAX_GROUPS_PER_DIM: u32 = 65535;
 
@@ -1246,7 +1541,16 @@ impl Compositor {
         let groups = total_words.div_ceil(WORKGROUP);
         let groups_x = groups.min(MAX_GROUPS_PER_DIM);
         let groups_y = groups.div_ceil(groups_x);
-        let params: [u32; 8] = [w, h, cw, ch, groups_x * WORKGROUP, total_words, 0, 0];
+        let params: [u32; 8] = [
+            w,
+            h,
+            cw,
+            ch,
+            groups_x * WORKGROUP,
+            total_words,
+            interleaved.into(),
+            0,
+        ];
 
         let buffer_size = total_words as wgpu::BufferAddress * 4;
         let mut pool = self.pool.lock().unwrap();
@@ -1276,7 +1580,6 @@ impl Compositor {
         let I420Buffers {
             storage,
             params: params_buffer,
-            readback,
             ..
         } = pool.i420.as_ref().unwrap();
         self.queue
@@ -1315,11 +1618,9 @@ impl Compositor {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
-        encoder.copy_buffer_to_buffer(storage, 0, readback, 0, buffer_size);
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [work]);
-
-        self.map_read(readback, |data| data[..len].to_vec())
+        (pool, len)
     }
 
     /// Like `render_layers_i420`, but RGBA8 with a transparent background
@@ -1368,7 +1669,7 @@ impl Compositor {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
 
         self.map_read(&output_buffer, |data| {
             let mut out = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
@@ -1499,7 +1800,7 @@ impl Compositor {
             wgpu::LoadOp::Load,
             Some((&bind_group, &self.work.matte)),
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         give_back(&mut self.scratch.lock().unwrap(), [matte_texture]);
         PooledTexture {
             texture: Some(out),
@@ -1549,7 +1850,7 @@ impl Compositor {
             wgpu::LoadOp::Clear(TRANSPARENT),
             Some((&bind_group, &self.resolve_pipeline)),
         );
-        self.queue.submit(Some(encoder.finish()));
+        crate::submit(&self.queue, Some(encoder.finish()));
         // A copy stays in the pool: the next frame of the same size draws
         // over it, after the GPU has finished with this one (same queue).
         give_back(&mut self.pool.lock().unwrap().outputs, [output.clone()]);
@@ -1575,6 +1876,42 @@ impl Compositor {
         output: OutputFrame,
         clear: wgpu::Color,
     ) -> wgpu::Texture {
+        let budget = FoldBudget::enter();
+        // What an adjustment hides entirely need not be composed onto the target.
+        let hidden = layers
+            .iter()
+            .rposition(|l| {
+                folds(l) && l.opacity >= 1.0 && l.masks.is_empty() && l.blend == BlendMode::Normal
+            })
+            .unwrap_or(0);
+        let blurring = layers
+            .iter()
+            .rposition(|l| matches!(l.content, LayerContent::Adjustment) && blurs(l));
+        // Flattened below a blur, reserved by the composition of the rest.
+        let fold = (output.view != View::default() && blurring.is_some())
+            || budget.take(layers[hidden..].iter().filter(|l| folds(l)).count() as u32);
+        // A blurring adjustment reads the whole frame of its stack, and so
+        // does one drawn over it unfolded: below a folded one, it is
+        // composed in that frame and drawn through it.
+        if output.view != View::default()
+            && let Some(last) =
+                blurring.or_else(|| (!fold).then(|| layers.iter().rposition(folds)).flatten())
+        {
+            let flat = self.compose(&layers[..=last], output.unviewed(), clear);
+            let flattened = Layer::new(
+                LayerContent::Texture {
+                    texture: &flat,
+                    source_size: output.timeline_size,
+                },
+                Transform::default(),
+            );
+            let rest: Vec<Layer> = std::iter::once(flattened)
+                .chain(layers[last + 1..].iter().map(|l| Layer { ..*l }))
+                .collect();
+            let composed = self.compose_into(output_texture, &rest, output, clear);
+            give_back(&mut self.scratch.lock().unwrap(), [flat]);
+            return composed;
+        }
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut rec = self.recording();
         // No layers: only the clear remains.
@@ -1587,7 +1924,11 @@ impl Compositor {
             );
         }
         let mut first = true;
-        for layer in layers {
+        // Unfolded, an adjustment draws the stack below it.
+        let start = if fold { hidden } else { 0 };
+        for (i, layer) in layers.iter().enumerate().skip(start) {
+            let folded = (fold && folds(layer))
+                .then(|| self.compose(&layers[..i], output.through(&layer.transform), clear));
             self.compose_layer(
                 &mut rec,
                 &output_texture,
@@ -1596,10 +1937,29 @@ impl Compositor {
                 output,
                 clear,
                 &mut first,
+                folded.as_ref(),
             );
+            rec.scratch.push(folded);
         }
         self.submit(rec);
         output_texture
+    }
+
+    /// A title is rasterized: magnified by the adjustments above, it needs
+    /// more pixels than the output to stay sharp.
+    fn title_raster_size(&self, output: OutputFrame) -> (u32, u32) {
+        let (w, h) = (output.width.max(1) as f32, output.height.max(1) as f32);
+        let max_side = self.device.limits().max_texture_dimension_2d as f32;
+        let magnification = output
+            .view
+            .max_magnification(output)
+            .min(MAX_TITLE_MAGNIFICATION);
+        // Quarter steps: a keyframed zoom reuses the cached rasters.
+        let factor = ((magnification * 4.0).ceil() / 4.0)
+            .min(max_side / w.max(h))
+            .min((MAX_TITLE_PIXELS / (w * h)).sqrt())
+            .max(1.0);
+        ((w * factor).round() as u32, (h * factor).round() as u32)
     }
 
     fn recording(&self) -> Recording {
@@ -1618,7 +1978,7 @@ impl Compositor {
     }
 
     fn submit(&self, rec: Recording) {
-        self.queue.submit(Some(rec.encoder.finish()));
+        crate::submit(&self.queue, Some(rec.encoder.finish()));
         give_back(
             &mut self.scratch.lock().unwrap(),
             rec.scratch.into_iter().flatten(),
@@ -1629,7 +1989,8 @@ impl Compositor {
     }
 
     /// Composes `layer` onto `target`, cleared to `clear` by the first pass
-    /// that reaches it (`first`, shared by the layers of the stack).
+    /// that reaches it (`first`, shared by the layers of the stack). `folded`:
+    /// for an adjustment, the stack below already drawn through its transform.
     fn compose_layer(
         &self,
         rec: &mut Recording,
@@ -1639,6 +2000,7 @@ impl Compositor {
         output: OutputFrame,
         clear: wgpu::Color,
         first: &mut bool,
+        folded: Option<&wgpu::Texture>,
     ) {
         let Layer {
             content,
@@ -1661,11 +2023,7 @@ impl Compositor {
             backdrops.push(texture);
             view
         };
-        let pipeline = if blend == BlendMode::Normal && !is_adjustment {
-            &self.work.normal
-        } else {
-            &self.work.blend
-        };
+        let replace = blend != BlendMode::Normal || is_adjustment;
         let chain = FilterChain::new(filters, matches!(content, LayerContent::Solid(_)));
         // An adjustment has no shape of its own to cast.
         if let Some(shadow) = chain.shadow.filter(|_| !is_adjustment) {
@@ -1676,6 +2034,13 @@ impl Compositor {
                 .filter(|f| f.kind != vv_core::FilterKind::DropShadow)
                 .copied()
                 .collect();
+            let unshadowed = Layer {
+                filters: &unshadowed,
+                ..*layer
+            };
+            // Cast in the frame of the stack, where what casts it may lie
+            // outside the output, then drawn through the adjustments above.
+            let stack_frame = output.unviewed();
             let alone = self.scratch_texture(output.width, output.height);
             let alone_view = alone.create_view(&wgpu::TextureViewDescriptor::default());
             self.compose_layer(
@@ -1683,13 +2048,13 @@ impl Compositor {
                 &alone,
                 &alone_view,
                 &Layer {
-                    filters: &unshadowed,
                     blend: BlendMode::Normal,
-                    ..*layer
+                    ..unshadowed
                 },
-                output,
+                stack_frame,
                 TRANSPARENT,
                 &mut true,
+                None,
             );
             if *first {
                 self.pass(
@@ -1699,6 +2064,40 @@ impl Compositor {
                     None,
                 );
                 *first = false;
+            }
+            if output.view != View::default() {
+                let cast = self.scratch_texture(output.width, output.height);
+                let cast_view = cast.create_view(&wgpu::TextureViewDescriptor::default());
+                self.pass(
+                    &mut rec.encoder,
+                    &cast_view,
+                    wgpu::LoadOp::Clear(TRANSPARENT),
+                    None,
+                );
+                self.shadow_pass(rec, &cast_view, &alone, &shadow, stack_frame);
+                for layer in [
+                    Layer::new(
+                        LayerContent::Texture {
+                            texture: &cast,
+                            source_size: output.timeline_size,
+                        },
+                        Transform::default(),
+                    ),
+                    unshadowed,
+                ] {
+                    self.compose_layer(
+                        rec,
+                        target,
+                        target_view,
+                        &layer,
+                        output,
+                        clear,
+                        first,
+                        None,
+                    );
+                }
+                rec.scratch.extend([Some(alone), Some(cast)]);
+                return;
             }
             self.shadow_pass(rec, target_view, &alone, &shadow, output);
             let composed = Layer {
@@ -1711,7 +2110,16 @@ impl Compositor {
                     Transform::default(),
                 )
             };
-            self.compose_layer(rec, target, target_view, &composed, output, clear, first);
+            self.compose_layer(
+                rec,
+                target,
+                target_view,
+                &composed,
+                output.unviewed(),
+                clear,
+                first,
+                None,
+            );
             rec.scratch.push(Some(alone));
             return;
         }
@@ -1735,6 +2143,7 @@ impl Compositor {
                 output,
                 TRANSPARENT,
                 &mut true,
+                None,
             );
             let composed = Layer {
                 blend,
@@ -1747,7 +2156,16 @@ impl Compositor {
                     Transform::default(),
                 )
             };
-            self.compose_layer(rec, target, target_view, &composed, output, clear, first);
+            self.compose_layer(
+                rec,
+                target,
+                target_view,
+                &composed,
+                output.unviewed(),
+                clear,
+                first,
+                None,
+            );
             rec.scratch.push(Some(alone));
             return;
         }
@@ -1787,19 +2205,20 @@ impl Compositor {
                 trailing,
                 blend,
                 &backdrop_view,
-                is_adjustment.then_some(clear),
+                is_adjustment.then_some((clear, false)),
                 masks,
             );
             self.pass(
                 &mut rec.encoder,
                 target_view,
                 wgpu::LoadOp::Load,
-                Some((&bind_group, pipeline)),
+                Some((&bind_group, self.work.transform(replace, trailing))),
             );
             rec.scratch.extend([backdrop, Some(blurred)]);
             return;
         }
         let filters = &chain.leading;
+        let pipeline = self.work.transform(replace, filters);
         let backdrop_start = rec.scratch.len();
         let bind_groups = match content {
             LayerContent::Video { frame, source_size } => vec![self.layer_bind_group(
@@ -1810,6 +2229,19 @@ impl Compositor {
                 *source_size,
                 (frame.width, frame.height),
                 Fill::Video,
+                *opacity,
+                filters,
+                blend,
+                &backdrop_view(&mut rec.scratch),
+                masks,
+            )],
+            LayerContent::GpuVideo { frame, source_size } => vec![self.gpu_layer_bind_group(
+                &mut rec.planes,
+                frame,
+                transform,
+                output,
+                *source_size,
+                (frame.width(), frame.height()),
                 *opacity,
                 filters,
                 blend,
@@ -1833,12 +2265,17 @@ impl Compositor {
                 None,
                 masks,
             )],
-            // The copy of the stack is both the source and the backdrop.
+            // The copy of the stack is the backdrop, and the source unless
+            // the stack was drawn through the transform.
             LayerContent::Adjustment => {
                 let stack = backdrop_view(&mut rec.scratch);
+                let source = folded.map_or_else(
+                    || stack.clone(),
+                    |t| t.create_view(&wgpu::TextureViewDescriptor::default()),
+                );
                 vec![self.texture_bind_group(
                     &mut rec.planes,
-                    &stack,
+                    &source,
                     (output.width, output.height),
                     transform,
                     output,
@@ -1847,7 +2284,7 @@ impl Compositor {
                     filters,
                     blend,
                     &stack,
-                    Some(clear),
+                    Some((clear, folded.is_some() || output.view != View::default())),
                     masks,
                 )]
             }
@@ -1870,7 +2307,7 @@ impl Compositor {
                 let render = crate::text::render_title(
                     title,
                     output.timeline_size,
-                    (output.width, output.height),
+                    self.title_raster_size(output),
                 );
                 let mut groups = Vec::with_capacity(render.layers.len());
                 for (mask, color) in &render.layers {
@@ -1954,10 +2391,14 @@ impl Compositor {
             LayerContent::Video { frame, source_size } => {
                 ((frame.width, frame.height), *source_size)
             }
+            LayerContent::GpuVideo { frame, source_size } => {
+                ((frame.width(), frame.height()), *source_size)
+            }
             LayerContent::Texture {
                 texture,
                 source_size,
             } => ((texture.width(), texture.height()), *source_size),
+            LayerContent::Text(_) => (self.title_raster_size(output), output.timeline_size),
             _ => ((output.width, output.height), output.timeline_size),
         };
         let mut space = WorkSpace::of_source(texture_size, transform, output);
@@ -1976,6 +2417,19 @@ impl Compositor {
                 size,
                 size,
                 Fill::Video,
+                1.0,
+                leading,
+                BlendMode::Normal,
+                &no_backdrop,
+                &[],
+            )],
+            LayerContent::GpuVideo { frame: yuv, .. } => vec![self.gpu_layer_bind_group(
+                planes,
+                yuv,
+                &identity,
+                frame,
+                size,
+                size,
                 1.0,
                 leading,
                 BlendMode::Normal,
@@ -2025,11 +2479,7 @@ impl Compositor {
                 &[],
             )],
             LayerContent::Text(title) => {
-                let render = crate::text::render_title(
-                    title,
-                    output.timeline_size,
-                    (output.width, output.height),
-                );
+                let render = crate::text::render_title(title, output.timeline_size, texture_size);
                 render
                     .layers
                     .iter()
@@ -2067,7 +2517,7 @@ impl Compositor {
                 &mut rec.encoder,
                 &current_view,
                 load,
-                Some((group, &self.work.normal)),
+                Some((group, self.work.transform(false, leading))),
             );
             load = wgpu::LoadOp::Load;
         }
@@ -2098,7 +2548,7 @@ impl Compositor {
                     &mut rec.encoder,
                     &target.create_view(&wgpu::TextureViewDescriptor::default()),
                     wgpu::LoadOp::Clear(TRANSPARENT),
-                    Some((&group, &self.work.normal)),
+                    Some((&group, self.work.transform(false, run))),
                 );
                 rec.scratch
                     .push(Some(std::mem::replace(&mut current, target)));
@@ -2435,15 +2885,87 @@ impl Compositor {
             (frame.width, frame.height)
         };
         let a_texture = self.plane_texture(frame.alpha, alpha_w, alpha_h);
-        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let u_view = u_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let v_view = v_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let a_view = a_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut uniform = TransformUniform::new(
-            transform,
+        let bind_group = self.planes_bind_group(
+            [&y_texture, &u_texture, &v_texture, &a_texture],
+            matches!(frame.chroma, YuvChroma::Interleaved(_)),
             frame.matrix,
             frame.full_range,
+            transform,
+            output,
+            source_size,
+            fit_size,
+            fill,
+            opacity,
+            filters,
+            blend,
+            backdrop,
+            masks,
+        );
+        planes.extend([y_texture, u_texture, v_texture, a_texture]);
+        bind_group
+    }
+
+    /// Like `layer_bind_group` for a frame whose planes are already on the
+    /// GPU: they belong to the frame, only the placeholders go to `planes`.
+    fn gpu_layer_bind_group(
+        &self,
+        planes: &mut Vec<wgpu::Texture>,
+        frame: &crate::video_interop::GpuYuvFrame,
+        transform: &Transform,
+        output: OutputFrame,
+        source_size: (u32, u32),
+        fit_size: (u32, u32),
+        opacity: f32,
+        filters: &[vv_core::FilterValue],
+        blend: BlendMode,
+        backdrop: &wgpu::TextureView,
+        masks: &[vv_core::MaskValue],
+    ) -> wgpu::BindGroup {
+        let v_texture = self.plane_texture(&[128], 1, 1);
+        let a_texture = self.plane_texture(OPAQUE, 1, 1);
+        let bind_group = self.planes_bind_group(
+            [frame.y(), frame.uv(), &v_texture, &a_texture],
+            true,
+            frame.matrix,
+            frame.full_range,
+            transform,
+            output,
+            source_size,
+            fit_size,
+            Fill::Video,
+            opacity,
+            filters,
+            blend,
+            backdrop,
+            masks,
+        );
+        planes.extend([v_texture, a_texture]);
+        bind_group
+    }
+
+    fn planes_bind_group(
+        &self,
+        [y, u, v, a]: [&wgpu::Texture; 4],
+        interleaved: bool,
+        matrix: ColorMatrix,
+        full_range: bool,
+        transform: &Transform,
+        output: OutputFrame,
+        source_size: (u32, u32),
+        fit_size: (u32, u32),
+        fill: Fill,
+        opacity: f32,
+        filters: &[vv_core::FilterValue],
+        blend: BlendMode,
+        backdrop: &wgpu::TextureView,
+        masks: &[vv_core::MaskValue],
+    ) -> wgpu::BindGroup {
+        let [y_view, u_view, v_view, a_view] =
+            [y, u, v, a].map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let mut uniform = TransformUniform::new(
+            transform,
+            matrix,
+            full_range,
             fit_factors(
                 (fit_size.0.max(1) as f32, fit_size.1.max(1) as f32),
                 (output.width as f32, output.height as f32),
@@ -2455,17 +2977,15 @@ impl Compositor {
             filters,
             blend,
         );
-        if matches!(frame.chroma, YuvChroma::Interleaved(_)) {
+        if interleaved {
             uniform.planes[0] = 1.0;
         }
-        let bind_group = self.bind_group_for(
+        self.bind_group_for(
             [&y_view, &u_view, &v_view, &a_view, backdrop],
             &uniform,
             &MaskUniform::new(masks, transform, output),
             &GradeUniform::new(filters),
-        );
-        planes.extend([y_texture, u_texture, v_texture, a_texture]);
-        bind_group
+        )
     }
 
     /// Like `layer_bind_group`, but the source is an already composed RGBA
@@ -2473,8 +2993,9 @@ impl Compositor {
     /// only asks for a filterable float 2D texture, and the work format satisfies
     /// it as much as `R8Unorm` — and the other slots take the 1x1
     /// placeholders, which with `Fill::Rgba` the shader does not sample (except the alpha,
-    /// which must stay opaque). `adjustment_clear` = draw it as an adjustment
-    /// layer (`LayerContent::Adjustment`) over a timeline with that clear.
+    /// which must stay opaque). `adjustment` = draw it as an adjustment
+    /// layer (`LayerContent::Adjustment`) over a timeline with that clear,
+    /// from a source already drawn through its transform if the flag is set.
     fn texture_bind_group(
         &self,
         planes: &mut Vec<wgpu::Texture>,
@@ -2487,7 +3008,7 @@ impl Compositor {
         filters: &[vv_core::FilterValue],
         blend: BlendMode,
         backdrop: &wgpu::TextureView,
-        adjustment_clear: Option<wgpu::Color>,
+        adjustment: Option<(wgpu::Color, bool)>,
         masks: &[vv_core::MaskValue],
     ) -> wgpu::BindGroup {
         let u_texture = self.plane_texture(&[128], 1, 1);
@@ -2512,9 +3033,14 @@ impl Compositor {
             filters,
             blend,
         );
-        if let Some(clear) = adjustment_clear {
+        if let Some((clear, drawn_through)) = adjustment {
             // The opacity moves from the layer's coverage to the final mix.
-            uniform.extra = [1.0, uniform.extra[1], opacity.clamp(0.0, 1.0), 1.0];
+            uniform.extra = [
+                1.0,
+                uniform.extra[1],
+                opacity.clamp(0.0, 1.0),
+                if drawn_through { 2.0 } else { 1.0 },
+            ];
             uniform.solid = [
                 clear.r as f32,
                 clear.g as f32,
@@ -2636,6 +3162,7 @@ impl Compositor {
                 view_formats: &[],
             })
         });
+        let start = Instant::now();
         self.queue.write_texture(
             texture.as_image_copy(),
             data,
@@ -2646,6 +3173,7 @@ impl Compositor {
             },
             texture.size(),
         );
+        add_copy_time(start);
         texture
     }
 
@@ -2740,6 +3268,24 @@ impl Compositor {
             pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// An adjustment that moves, scales, rotates or flips the stack: drawn by
+/// folding its transform into the layers below (see `View`). Not one that
+/// blurs: the stack drawn through it lacks what lies just outside the frame.
+fn folds(layer: &Layer) -> bool {
+    let t = &layer.transform;
+    matches!(layer.content, LayerContent::Adjustment)
+        && !blurs(layer)
+        && (t.zoom[0].abs() != 1.0
+            || t.zoom[1].abs() != 1.0
+            || t.position != [0.0, 0.0]
+            || t.rotation.rem_euclid(360.0) != 0.0
+            || t.flip != [false, false])
+}
+
+fn blurs(layer: &Layer) -> bool {
+    !FilterChain::new(layer.filters, false).blurs.is_empty()
 }
 
 /// Letterbox/pillarbox factors passed to the shader: >1 on the axis that

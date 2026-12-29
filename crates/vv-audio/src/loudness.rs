@@ -51,10 +51,9 @@ impl LevelMeter {
                 meter.pending.drain(..drop);
             }
             Kind::Loudness(meter) => {
-                let (energy, frames, segments) = (meter.energy, meter.frames, meter.segments.len());
-                meter.push(samples);
-                meter.segments.truncate(segments);
-                (meter.energy, meter.frames) = (energy, frames);
+                let (energy, frames) = (meter.weighted.energy, meter.weighted.frames);
+                meter.weighted.push(samples, |_| {});
+                (meter.weighted.energy, meter.weighted.frames) = (energy, frames);
             }
         }
     }
@@ -72,9 +71,9 @@ impl LevelMeter {
             }
             Kind::TruePeak(meter) => LevelParts::Peak(meter.finish()),
             Kind::Loudness(meter) => LevelParts::Loudness {
-                segment_frames: meter.segment_frames,
+                segment_frames: meter.weighted.segment_frames,
                 segments: meter.segments,
-                tail: (meter.energy, meter.frames),
+                tail: (meter.weighted.energy, meter.weighted.frames),
             },
         }
     }
@@ -144,42 +143,49 @@ impl LevelParts {
 
 /// 4x oversampling, as in BS.1770 Annex 2 (here a Hann-windowed sinc).
 const OVERSAMPLING: usize = 4;
-const TAPS: usize = 12;
+pub(crate) const TAPS: usize = 12;
 /// Frames of the window after the one being interpolated.
-const LOOKAHEAD: usize = TAPS / 2;
+pub(crate) const LOOKAHEAD: usize = TAPS / 2;
+
+/// Interpolation between two samples, per phase: `TAPS` coefficients over
+/// the window whose frame `LOOKAHEAD - 1` is the earlier of the two.
+pub(crate) type TruePeakPhases = [[f32; TAPS]; OVERSAMPLING - 1];
+
+pub(crate) fn true_peak_phases() -> TruePeakPhases {
+    std::array::from_fn(|p| {
+        let offset = (p + 1) as f64 / OVERSAMPLING as f64;
+        let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
+            let x = k as f64 - (LOOKAHEAD - 1) as f64 - offset;
+            let sinc = if x == 0.0 {
+                1.0
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            };
+            let hann = 0.5 * (1.0 + (std::f64::consts::PI * x / LOOKAHEAD as f64).cos());
+            sinc * hann
+        });
+        // Unity gain at DC.
+        let sum: f64 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        taps.map(|t| t as f32)
+    })
+}
 /// The signal around a part that its measure reads (`LevelMeter::warm_up`,
 /// `LevelMeter::into_parts`).
 pub const LOOKAHEAD_FRAMES: u64 = LOOKAHEAD as u64;
 
-struct TruePeak {
+pub(crate) struct TruePeak {
     channels: usize,
-    /// Per phase between two samples, `TAPS` coefficients.
-    phases: [[f32; TAPS]; OVERSAMPLING - 1],
+    phases: TruePeakPhases,
     /// The frames whose interpolation still needs the ones after them,
     /// preceded by the window before them.
     pending: Vec<f32>,
-    peak: f32,
+    pub(crate) peak: f32,
 }
 
 impl TruePeak {
-    fn new(channels: usize) -> Self {
-        let phases = std::array::from_fn(|p| {
-            let offset = (p + 1) as f64 / OVERSAMPLING as f64;
-            let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
-                let x = k as f64 - (LOOKAHEAD - 1) as f64 - offset;
-                let sinc = if x == 0.0 {
-                    1.0
-                } else {
-                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
-                };
-                let hann = 0.5 * (1.0 + (std::f64::consts::PI * x / LOOKAHEAD as f64).cos());
-                sinc * hann
-            });
-            // Unity gain at DC.
-            let sum: f64 = taps.iter().sum();
-            taps.iter_mut().for_each(|t| *t /= sum);
-            taps.map(|t| t as f32)
-        });
+    pub(crate) fn new(channels: usize) -> Self {
+        let phases = true_peak_phases();
         Self {
             channels,
             phases,
@@ -189,7 +195,18 @@ impl TruePeak {
         }
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    /// Forgets the signal, not the peak. No allocations.
+    pub(crate) fn restart(&mut self) {
+        self.pending.clear();
+        self.pending.resize((LOOKAHEAD - 1) * self.channels, 0.0);
+    }
+
+    /// Room for blocks of `frames`, so that pushing them never allocates.
+    pub(crate) fn reserve(&mut self, frames: usize) {
+        self.pending.reserve((frames + TAPS) * self.channels);
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32]) {
         self.peak = samples.iter().fold(self.peak, |p, s| p.max(s.abs()));
         self.pending.extend_from_slice(samples);
         let ch = self.channels;
@@ -212,7 +229,7 @@ impl TruePeak {
         self.pending.drain(..(frames - TAPS + 1) * ch);
     }
 
-    fn finish(mut self) -> f32 {
+    pub(crate) fn finish(mut self) -> f32 {
         // Silence after the end too.
         let tail = vec![0.0; LOOKAHEAD * self.channels];
         self.push(&tail);
@@ -221,24 +238,43 @@ impl TruePeak {
 }
 
 /// Gating blocks of 400 ms overlapping by 75%: one every 100 ms.
-const SEGMENTS_PER_BLOCK: usize = 4;
-const ABSOLUTE_GATE_LUFS: f64 = -70.0;
-const RELATIVE_GATE_LU: f64 = -10.0;
+pub(crate) const SEGMENTS_PER_BLOCK: usize = 4;
+pub(crate) const ABSOLUTE_GATE_LUFS: f64 = -70.0;
+pub(crate) const RELATIVE_GATE_LU: f64 = -10.0;
 
 struct Loudness {
-    channels: usize,
-    weights: Vec<f64>,
-    filters: Vec<[Biquad; 2]>,
-    segment_frames: usize,
-    /// Weighted energy of the current segment and its frames so far.
-    energy: f64,
-    frames: usize,
+    weighted: Weighted,
     /// Weighted energy of each 100 ms segment completed.
     segments: Vec<f64>,
 }
 
 impl Loudness {
     fn new(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            weighted: Weighted::new(sample_rate, channels),
+            segments: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        self.weighted
+            .push(samples, |energy| self.segments.push(energy));
+    }
+}
+
+/// The K-weighted energy of a signal, by 100 ms segments.
+pub(crate) struct Weighted {
+    channels: usize,
+    weights: Vec<f64>,
+    filters: Vec<[Biquad; 2]>,
+    pub(crate) segment_frames: usize,
+    /// Weighted energy of the current segment and its frames so far.
+    energy: f64,
+    frames: usize,
+}
+
+impl Weighted {
+    pub(crate) fn new(sample_rate: u32, channels: usize) -> Self {
         let rate = sample_rate.max(1) as f64;
         // Surround weights on 5.1 (L R C LFE Ls Rs); the device order of
         // anything else is unknown, all of it counts alike.
@@ -256,11 +292,19 @@ impl Loudness {
             segment_frames: (rate / 10.0).round().max(1.0) as usize,
             energy: 0.0,
             frames: 0,
-            segments: Vec::new(),
         }
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    /// Forgets the signal. No allocations.
+    pub(crate) fn restart(&mut self) {
+        for filter in self.filters.iter_mut().flatten() {
+            (filter.x, filter.y) = ([0.0; 2], [0.0; 2]);
+        }
+        (self.energy, self.frames) = (0.0, 0);
+    }
+
+    /// `segment` receives the energy of each segment completed.
+    pub(crate) fn push(&mut self, samples: &[f32], mut segment: impl FnMut(f64)) {
         for frame in samples.chunks_exact(self.channels) {
             for ((sample, [shelf, high_pass]), weight) in
                 frame.iter().zip(&mut self.filters).zip(&self.weights)
@@ -270,7 +314,7 @@ impl Loudness {
             }
             self.frames += 1;
             if self.frames == self.segment_frames {
-                self.segments.push(self.energy);
+                segment(self.energy);
                 self.energy = 0.0;
                 self.frames = 0;
             }
@@ -295,7 +339,6 @@ fn gated_loudness(
     if blocks.is_empty() && frames > 0 {
         blocks.push((segments.iter().sum::<f64>() + tail_energy) / frames as f64);
     }
-    let loudness = |mean_square: f64| -0.691 + 10.0 * mean_square.log10();
     let gated_mean = |gate: f64| {
         let above: Vec<f64> = blocks
             .iter()
@@ -306,6 +349,11 @@ fn gated_loudness(
     };
     let relative_gate = loudness(gated_mean(ABSOLUTE_GATE_LUFS)?) + RELATIVE_GATE_LU;
     gated_mean(relative_gate.max(ABSOLUTE_GATE_LUFS)).map(loudness)
+}
+
+/// LUFS of a weighted mean square.
+pub(crate) fn loudness(mean_square: f64) -> f64 {
+    -0.691 + 10.0 * mean_square.log10()
 }
 
 /// Direct form I.

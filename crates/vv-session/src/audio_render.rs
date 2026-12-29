@@ -18,7 +18,7 @@ use vv_audio::mixer::{
     remix_channels_into,
 };
 use vv_audio::{
-    BLOCK_FRAMES, LevelAnalysis, LevelReading, LevelSegment, PluginHandle, PluginRequest,
+    BLOCK_FRAMES, LevelAnalysis, LevelReading, LevelSegment, Measured, PluginHandle, PluginRequest,
     SampleBlocks, StretchRequest, Stretcher,
 };
 use vv_core::{Project, Timeline};
@@ -54,6 +54,19 @@ pub fn render_offline(
     sink: impl FnMut(&[f32]) -> ControlFlow<()>,
 ) -> Result<(), ExportError> {
     render(project, Mix::Timeline(timeline), range, levels, sink)
+}
+
+/// Like `render_offline`, but what reaches the effect `at.insert` of the
+/// strip `at.channel`, before its fader.
+pub fn render_strip_offline(
+    project: &Project,
+    timeline: &Timeline,
+    at: Measured,
+    range: Range<u64>,
+    levels: &mut LevelCache,
+    sink: impl FnMut(&[f32]) -> ControlFlow<()>,
+) -> Result<(), ExportError> {
+    render(project, Mix::Strip(timeline, at), range, levels, sink)
 }
 
 /// The level `analysis` describes, from the measures of its segments:
@@ -307,6 +320,8 @@ pub fn stretch_offline(
 #[derive(Clone, Copy)]
 enum Mix<'a> {
     Timeline(&'a Timeline),
+    /// A strip up to one of its effects.
+    Strip(&'a Timeline, Measured),
     /// A normalization's input.
     Measured(&'a LevelAnalysis<'a>),
     /// A pitch-corrected clip's input, in its own time.
@@ -325,6 +340,16 @@ impl Mix<'_> {
             Mix::Timeline(timeline) => {
                 MixSnapshot::from_timeline_range(project, timeline, rate, channels, source, range)
             }
+            Mix::Strip(timeline, at) => MixSnapshot::measured(
+                project,
+                timeline,
+                at,
+                rate,
+                channels,
+                source,
+                Some(range),
+                0,
+            ),
             Mix::Measured(analysis) => analysis.snapshot(source, Some(range), (rate, channels)),
             Mix::Stretch(request) => request.snapshot(source, range, (rate, channels)),
         }
@@ -411,7 +436,9 @@ fn render_chunks(
 pub struct LevelCache {
     /// With the threads of a measure, and with the measures they nest.
     shared: Arc<SharedLevels>,
+    /// Asked on every use when `on_disk`: Settings can move it meanwhile.
     dir: Option<PathBuf>,
+    on_disk: bool,
     /// Audio streams of each file, for every render through this cache.
     streams: HashMap<PathBuf, usize>,
     /// The files read by the renders through it, for `Stamp`.
@@ -464,6 +491,7 @@ impl Default for LevelCache {
         Self {
             shared: Arc::default(),
             dir: None,
+            on_disk: false,
             streams: HashMap::new(),
             reads: HashSet::new(),
             threads: std::thread::available_parallelism().map_or(1, usize::from),
@@ -482,16 +510,16 @@ impl Default for LevelCache {
 impl LevelCache {
     /// In memory in this crate's tests: they would fill the user's cache.
     pub fn on_disk() -> Self {
-        let dir = (!cfg!(test)).then(|| vv_media::cache_dir("levels"));
+        let on_disk = !cfg!(test);
         // Once per process: the preview and an export share the directory.
         static PRUNED: std::sync::Once = std::sync::Once::new();
         PRUNED.call_once(|| {
-            if let Some(dir) = &dir {
-                prune_levels(dir, MAX_ON_DISK_BYTES);
+            if on_disk {
+                prune_levels(&vv_media::cache_dir("levels"), MAX_ON_DISK_BYTES);
             }
         });
         Self {
-            dir,
+            on_disk,
             ..Self::default()
         }
     }
@@ -501,6 +529,7 @@ impl LevelCache {
         Self {
             shared: self.shared.clone(),
             dir: self.dir.clone(),
+            on_disk: self.on_disk,
             streams: self.streams.clone(),
             reads: HashSet::new(),
             threads: 1,
@@ -569,7 +598,12 @@ impl LevelCache {
     }
 
     fn path(&self, key: u64) -> Option<PathBuf> {
-        Some(self.dir.as_ref()?.join(format!("{key:016x}.level")))
+        let dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None if self.on_disk => vv_media::cache_dir("levels"),
+            None => return None,
+        };
+        Some(dir.join(format!("{key:016x}.level")))
     }
 
     fn get(&self, key: u64) -> Option<LevelParts> {
