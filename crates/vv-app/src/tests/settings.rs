@@ -573,3 +573,19 @@ fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
     assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
     assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }
+
+#[test]
+fn the_intel_experimental_flags_are_saved_apart() {
+    let dir = TempDir::new("settings_intel");
+    let path = dir.join("settings.json");
+    let settings = Settings {
+        intel_experimental_encode: true,
+        ..Settings::default()
+    };
+
+    settings.save(&path).unwrap();
+
+    let loaded = Settings::load(&path);
+    assert!(loaded.intel_experimental_encode);
+    assert!(!loaded.intel_experimental_decode);
+}

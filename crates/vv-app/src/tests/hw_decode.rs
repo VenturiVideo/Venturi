@@ -106,3 +106,15 @@ fn device_labels_name_the_backend_and_the_gpu() {
         "Vulkan, Intel(R) UHD Graphics 620"
     );
 }
+
+#[test]
+fn a_driver_flag_joins_the_ones_already_set_once() {
+    let with_encode = |set: &str| {
+        let mut flags = set.to_owned();
+        add_flag(&mut flags, "video-encode");
+        flags
+    };
+    assert_eq!(with_encode(""), "video-encode");
+    assert_eq!(with_encode("video-decode"), "video-decode,video-encode");
+    assert_eq!(with_encode("video-encode,bt"), "video-encode,bt");
+}
