@@ -562,19 +562,6 @@ fn the_scanned_state_is_written_as_before() {
 }
 
 #[test]
-fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
-    let auto = PreviewResolution::Auto;
-    assert_eq!(auto.divisor(1.0), 1);
-    assert_eq!(auto.divisor(2.0), 1, "zoomed in");
-    assert_eq!(auto.divisor(0.6), 1);
-    assert_eq!(auto.divisor(0.5), 2);
-    assert_eq!(auto.divisor(0.31), 3, "4K in a 1200-pixel viewer");
-    assert_eq!(auto.divisor(0.05), 4);
-    assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
-    assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
-}
-
-#[test]
 fn the_intel_experimental_flags_are_saved_apart() {
     let dir = TempDir::new("settings_intel");
     let path = dir.join("settings.json");
@@ -588,4 +575,17 @@ fn the_intel_experimental_flags_are_saved_apart() {
     let loaded = Settings::load(&path);
     assert!(loaded.intel_experimental_encode);
     assert!(!loaded.intel_experimental_decode);
+}
+
+#[test]
+fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
+    let auto = PreviewResolution::Auto;
+    assert_eq!(auto.divisor(1.0), 1);
+    assert_eq!(auto.divisor(2.0), 1, "zoomed in");
+    assert_eq!(auto.divisor(0.6), 1);
+    assert_eq!(auto.divisor(0.5), 2);
+    assert_eq!(auto.divisor(0.31), 3, "4K in a 1200-pixel viewer");
+    assert_eq!(auto.divisor(0.05), 4);
+    assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
+    assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }

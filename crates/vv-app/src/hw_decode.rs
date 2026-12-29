@@ -1,6 +1,7 @@
 //! Which GPU decodes video (Settings > Playback): the setting resolved to
 //! the devices every decoder of the app tries, in order.
 
+use std::ffi::OsString;
 use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 use vv_media::HwDevice;
 use vv_render::wgpu;
@@ -51,7 +52,7 @@ const INTEL_VENDOR_ID: u32 = 0x8086;
 /// No other thread may be running (`std::env::set_var`).
 pub unsafe fn enable_intel_experimental(decode: bool, encode: bool) {
     const VARIABLE: &str = "ANV_DEBUG";
-    let mut flags = std::env::var(VARIABLE).unwrap_or_default();
+    let mut flags = std::env::var_os(VARIABLE).unwrap_or_default();
     for (enabled, flag) in [(decode, "video-decode"), (encode, "video-encode")] {
         if enabled {
             add_flag(&mut flags, flag);
@@ -62,14 +63,15 @@ pub unsafe fn enable_intel_experimental(decode: bool, encode: bool) {
     }
 }
 
-fn add_flag(flags: &mut String, flag: &str) {
-    if flags.split(',').any(|f| f == flag) {
+fn add_flag(flags: &mut OsString, flag: &str) {
+    let mut set = flags.as_encoded_bytes().split(|&byte| byte == b',');
+    if set.any(|f| f == flag.as_bytes()) {
         return;
     }
     if !flags.is_empty() {
-        flags.push(',');
+        flags.push(",");
     }
-    flags.push_str(flag);
+    flags.push(flag);
 }
 
 /// `None` while `start` is still enumerating the GPUs.
