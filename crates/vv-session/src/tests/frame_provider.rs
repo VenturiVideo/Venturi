@@ -387,6 +387,7 @@ fn a_compound_clip_has_no_layer_until_its_nested_media_is_ready() {
 
 fn video_track(clips: Vec<Clip>) -> Track {
     Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips,
         muted: false,
@@ -432,6 +433,7 @@ fn crossing_offsets_clear_a_zoomed_clip_fully_off_screen() {
     let left = solid_clip(1, 0, 100, [1.0, 1.0]);
     let right = solid_clip(2, 100, 100, [2.0, 2.0]);
     let track = Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![left.clone(), right.clone()],
         muted: false,
