@@ -62,3 +62,9 @@ fn a_cancelled_relink_returns_nothing() {
     );
     assert!(outcome.is_none());
 }
+
+#[test]
+fn a_cancelled_scan_stops() {
+    let dir = TempDir::new("vv-session-relink-cancelled-scan");
+    assert!(index_media_by_filename(&dir, &AtomicBool::new(true)).is_none());
+}

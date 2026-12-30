@@ -196,6 +196,38 @@ fn audio_levels_of_a_media_and_of_the_timeline() {
 }
 
 #[test]
+fn the_loudness_of_a_timeline_is_of_its_sound_and_null_for_its_silence() {
+    let dir = test_dir("loudness");
+    let path = silence_then_tone(&dir);
+    let mut session = Session::default();
+    let media = media_id(&import(&mut session, &[&path]));
+    let fps = session.project.media_pool.values().next().unwrap().meta.fps;
+    let second = fps.as_f64().round() as i64;
+    let timeline = timeline_from(&mut session, &media);
+    insert(&mut session, &timeline, &media, 0);
+    let measure = |start, end| {
+        ToolCall::MeasureLoudness(MeasureLoudnessArgs {
+            timeline_id: timeline.clone(),
+            start,
+            end,
+        })
+    };
+
+    let whole = run_deferred(&mut session, measure(None, None))
+        .unwrap()
+        .value;
+    let integrated = whole["integrated_lufs"].as_f64().unwrap();
+    assert!((-40.0..0.0).contains(&integrated), "{whole}");
+    assert!(whole["revision"].is_string());
+    assert!(whole["true_peak_dbtp"].as_f64().unwrap() > integrated);
+    let silence = run_deferred(&mut session, measure(None, Some(second / 2)))
+        .unwrap()
+        .value;
+    assert!(silence["integrated_lufs"].is_null(), "{silence}");
+    assert!(error(&mut session, measure(Some(5), Some(5))).contains("empty range"));
+}
+
+#[test]
 fn timeline_audio_levels_wait_for_the_plugin_scan() {
     let dir = test_dir("levels-scan");
     let path = silence_then_tone(&dir);

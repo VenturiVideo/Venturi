@@ -10,6 +10,7 @@ mod filter;
 pub mod levels;
 pub mod limiter;
 pub mod loudness;
+pub mod loudness_meter;
 pub mod mixer;
 pub mod recorder;
 pub mod spectrum;
