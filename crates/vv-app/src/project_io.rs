@@ -1515,6 +1515,7 @@ fn decoders_label(decoders: &[Option<vv_media::HwDevice>]) -> Option<String> {
 fn encoder_label(codec: vv_media::VideoCodec) -> &'static str {
     match codec {
         vv_media::VideoCodec::X264 => "x264, CPU",
+        vv_media::VideoCodec::X265 => "x265, CPU",
         vv_media::VideoCodec::Nvenc => "NVENC",
         vv_media::VideoCodec::VideoToolbox => "VideoToolbox",
         vv_media::VideoCodec::Vulkan => "Vulkan",

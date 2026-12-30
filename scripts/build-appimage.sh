@@ -1,5 +1,5 @@
 #!/bin/bash
-# AppImage with FFmpeg (libx264, NVENC) and libx264 bundled as shared
+# AppImage with FFmpeg (libx264, libx265, NVENC) and its codecs bundled as shared
 # libraries. glibc, ALSA, Vulkan and the NVIDIA driver stay the system ones.
 #
 # Usage: scripts/build-appimage.sh
@@ -90,13 +90,13 @@ patchelf --remove-rpath "$APPDIR"/usr/lib/*.so.*
 # Honest bundle check: the build machine has system ffmpeg, so `ldd` would
 # resolve the libav from there, masking a broken bundle (missing rpath or
 # uncopied library) that then blows up on a different distro.
-# Instead we check that every required libav*/libx264 soname really is
+# Instead we check that every required libav*/libx26* soname really is
 # inside the AppDir.
 # The codec libraries are needed by libavcodec, not by vv-app: its
 # dependencies are checked too.
 for so in $(patchelf --print-needed "$APPDIR/usr/bin/vv-app" "$APPDIR"/usr/lib/libavcodec.so.*); do
     case "$so" in
-        libav*|libsw*|libpostproc*|libx264*|libmp3lame*|libopus*|libvorbis*|libogg*)
+        libav*|libsw*|libpostproc*|libx26[45]*|libmp3lame*|libopus*|libvorbis*|libogg*)
             if [ ! -e "$APPDIR/usr/lib/$so" ]; then
                 echo "required library missing from the bundle: $so" >&2
                 exit 1

@@ -1,4 +1,4 @@
-//! Export: walks the timeline and writes H.264+AAC with the same layers and
+//! Export: walks the timeline and writes H.264 or HEVC, and AAC, with the same layers and
 //! the same mix as the preview. Runs on a dedicated thread, on a
 //! snapshot of the project.
 

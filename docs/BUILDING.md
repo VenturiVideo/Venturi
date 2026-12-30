@@ -192,7 +192,7 @@ scripts/build-appimage.sh
 ```
 
 Produces `target/appimage/Venturi-<arch>.AppImage` with FFmpeg compiled from
-source inside it (shared libraries, with libx264, librubberband, zlib,
+source inside it (shared libraries, with libx264, libx265, librubberband, zlib,
 NVENC, Vulkan encode and the encoders of the voiceover takes: libmp3lame, libopus,
 libvorbis): the target machine needs neither FFmpeg nor RPM Fusion.
 glibc, ALSA, Vulkan and the NVIDIA driver, if any (NVENC requires >= 550),
@@ -215,7 +215,7 @@ The `Release` GitHub Actions workflow (`.github/workflows/release.yml`) builds
 the same image and runs the same script on x86_64 and aarch64 runners, see
 [Releases](#releases).
 
-The AppImage is GPL (it includes libx264) and does not include FDK-AAC:
+The AppImage is GPL (it includes libx264 and libx265) and does not include FDK-AAC:
 export uses FFmpeg's native AAC encoder.
 
 ### macOS (Apple Silicon)
@@ -224,10 +224,11 @@ export uses FFmpeg's native AAC encoder.
 scripts/build-macos.sh
 ```
 
-Must run on a Mac with the Xcode command line tools, `pkgconf`, `meson` and
-`ninja` (`brew install pkgconf meson ninja`; meson builds rubberband). Produces
+Must run on a Mac with the Xcode command line tools, `cmake`, `pkgconf`,
+`meson` and `ninja` (`brew install cmake pkgconf meson ninja`; cmake builds
+x265, meson rubberband). Produces
 `target/macos/Venturi.app` and `target/macos/Venturi-arm64.dmg`, with FFmpeg
-(libx264, librubberband, zlib, libmp3lame, libopus, libvorbis,
+(libx264, libx265, librubberband, zlib, libmp3lame, libopus, libvorbis,
 VideoToolbox) bundled in
 `Contents/Frameworks`.
 

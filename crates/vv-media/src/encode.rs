@@ -1,6 +1,7 @@
-//! Encoding + muxing into MP4 (H.264 x264/NVENC/VideoToolbox/Vulkan + AAC). It receives already
-//! composited I420 frames (BT.709 limited) and already mixed PCM; it only
-//! converts the audio into the AAC encoder's native format.
+//! Encoding + muxing into MP4 (H.264 x264/NVENC/VideoToolbox/Vulkan or HEVC
+//! x265, + AAC). It receives already composited I420 frames (BT.709 limited)
+//! and already mixed PCM; it only converts the audio into the AAC encoder's
+//! native format.
 
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::sample::{Sample, Type as SampleType};
@@ -15,13 +16,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
     X264,
+    X265,
     Nvenc,
     VideoToolbox,
     Vulkan,
 }
 
 impl VideoCodec {
-    pub const ALL: [Self; 4] = [Self::X264, Self::Nvenc, Self::VideoToolbox, Self::Vulkan];
+    pub const ALL: [Self; 5] = [
+        Self::X264,
+        Self::X265,
+        Self::Nvenc,
+        Self::VideoToolbox,
+        Self::Vulkan,
+    ];
 
     /// The GPU encoders to default to, the first available one: Vulkan
     /// ahead of NVENC, since it encodes what a Vulkan decoder left on the
@@ -37,15 +45,16 @@ impl VideoCodec {
     /// The encoders that can exist on this platform.
     pub fn choices() -> &'static [Self] {
         if cfg!(target_os = "macos") {
-            &[Self::X264, Self::VideoToolbox]
+            &[Self::X264, Self::X265, Self::VideoToolbox]
         } else {
-            &[Self::X264, Self::Nvenc, Self::Vulkan]
+            &[Self::X264, Self::X265, Self::Nvenc, Self::Vulkan]
         }
     }
 
     fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::X264 => "libx264",
+            Self::X265 => "libx265",
             Self::Nvenc => "h264_nvenc",
             Self::VideoToolbox => "h264_videotoolbox",
             Self::Vulkan => "h264_vulkan",
@@ -55,7 +64,7 @@ impl VideoCodec {
     /// From fastest to slowest.
     pub fn presets(self) -> &'static [&'static str] {
         match self {
-            Self::X264 => &[
+            Self::X264 | Self::X265 => &[
                 "ultrafast",
                 "superfast",
                 "veryfast",
@@ -74,8 +83,8 @@ impl VideoCodec {
     pub fn default_preset(self) -> &'static str {
         match self {
             // At equal CRF, quality similar to "medium", ~3× faster and
-            // ~2× larger files.
-            Self::X264 => "superfast",
+            // ~2× larger files (x264).
+            Self::X264 | Self::X265 => "superfast",
             Self::Nvenc => "p5",
             Self::VideoToolbox | Self::Vulkan => "",
         }
@@ -84,7 +93,7 @@ impl VideoCodec {
     /// The scale of `VideoSettings::quality`.
     pub fn quality_range(self) -> std::ops::RangeInclusive<u8> {
         match self {
-            Self::X264 | Self::Nvenc | Self::Vulkan => 0..=51,
+            Self::X264 | Self::X265 | Self::Nvenc | Self::Vulkan => 0..=51,
             Self::VideoToolbox => 1..=100,
         }
     }
@@ -97,7 +106,7 @@ impl VideoCodec {
 
     pub fn default_quality(self) -> u8 {
         match self {
-            Self::X264 | Self::Nvenc => 20,
+            Self::X264 | Self::X265 | Self::Nvenc => 20,
             // A constant QP spends more than a CRF at the same number.
             Self::Vulkan => 23,
             Self::VideoToolbox => 65,
@@ -130,7 +139,8 @@ impl VideoCodec {
     /// Like `is_available` without blocking: the first call starts the check
     /// on a thread, `None` until it is done.
     pub fn availability(self) -> Option<bool> {
-        static STARTED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+        static STARTED: [AtomicBool; VideoCodec::ALL.len()] =
+            [const { AtomicBool::new(false) }; VideoCodec::ALL.len()];
         if let Some(&available) = AVAILABLE[self as usize].get() {
             return Some(available);
         }
@@ -174,7 +184,8 @@ impl VideoCodec {
     }
 }
 
-static AVAILABLE: [OnceLock<bool>; 4] = [const { OnceLock::new() }; 4];
+static AVAILABLE: [OnceLock<bool>; VideoCodec::ALL.len()] =
+    [const { OnceLock::new() }; VideoCodec::ALL.len()];
 
 /// Red in BT.709 limited range: Y, U and V all far from each other and from
 /// the neutral 128, so a swapped or missing chroma plane shows.
@@ -194,7 +205,7 @@ pub struct VideoSettings {
     pub codec: VideoCodec,
     /// One of `codec.presets()`.
     pub preset: String,
-    /// CRF for x264, CQ for NVENC: lower = higher quality.
+    /// CRF for x264 and x265, CQ for NVENC: lower = higher quality.
     pub quality: u8,
 }
 
@@ -684,6 +695,14 @@ fn open_video_encoder(
     let mut on_shared_device = false;
     match settings.codec {
         VideoCodec::X264 => opts.set("crf", &quality),
+        VideoCodec::X265 => {
+            opts.set("crf", &quality);
+            // x265 prints to stderr by itself, past FFmpeg's log level.
+            opts.set("x265-params", "log-level=error");
+            // The muxer's default, `hev1`, does not play in Apple's players.
+            // SAFETY: a context not opened yet.
+            unsafe { (*ctx.as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1") };
+        }
         VideoCodec::Nvenc => {
             // Without bit_rate at 0, NVENC ignores `cq` and stays on the
             // context's default bitrate.

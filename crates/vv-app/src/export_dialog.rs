@@ -309,7 +309,7 @@ impl ExportDialog {
                 }
 
                 ui.label(match video.codec {
-                    VideoCodec::X264 => t!("export.quality_crf"),
+                    VideoCodec::X264 | VideoCodec::X265 => t!("export.quality_crf"),
                     VideoCodec::Nvenc => t!("export.quality_cq"),
                     VideoCodec::Vulkan => t!("export.quality_qp"),
                     VideoCodec::VideoToolbox => t!("export.quality"),
@@ -599,6 +599,7 @@ pub fn default_output_path(
 fn video_codec_label(codec: VideoCodec) -> &'static str {
     match codec {
         VideoCodec::X264 => "H.264 – x264 (CPU)",
+        VideoCodec::X265 => "H.265 – x265 (CPU)",
         VideoCodec::Nvenc => "H.264 – NVENC (GPU NVIDIA)",
         VideoCodec::VideoToolbox => "H.264 – VideoToolbox (GPU)",
         VideoCodec::Vulkan => "H.264 – Vulkan (GPU)",

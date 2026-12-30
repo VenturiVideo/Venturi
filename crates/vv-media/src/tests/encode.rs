@@ -133,6 +133,30 @@ fn x264_passes_the_color_check() {
     assert!(VideoCodec::X264.is_available());
 }
 
+#[test]
+fn an_x265_track_is_tagged_as_apple_players_want_it() {
+    if !VideoCodec::X265.is_available() {
+        eprintln!("no x265 here: skipped");
+        return;
+    }
+    let dir = crate::test_support::TempDir::new("vv-media-encode-test");
+    let path = dir.join("x265.mp4");
+    let settings = VideoSettings::for_codec(VideoCodec::X265);
+    let fps = vv_core::Rational::new(25, 1);
+    let mut encoder = Encoder::new(&path, 64, 64, fps, &settings, None).unwrap();
+    encoder
+        .write_video_frame(&solid_i420(64, 64, [16, 128, 128]))
+        .unwrap();
+    encoder.finish().unwrap();
+
+    let input = format::input(&path).unwrap();
+    let parameters = input.stream(0).unwrap().parameters();
+    assert_eq!(parameters.id(), codec::Id::HEVC);
+    // SAFETY: `parameters` is valid as long as `input`.
+    let tag = unsafe { (*parameters.as_ptr()).codec_tag };
+    assert_eq!(&tag.to_le_bytes(), b"hvc1");
+}
+
 /// A picture written right after an upload does not reach the frame
 /// uploaded before it. Skipped where there is no Vulkan device.
 #[test]
