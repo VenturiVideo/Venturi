@@ -367,9 +367,14 @@ impl Encoder {
         let (video_encoder, nv12, on_shared_device) =
             open_video_encoder(video, width, height, fps, global_header, vulkan)?;
         let video_time_base = video_encoder.time_base();
+        let matroska = octx.format().name() == "matroska";
         let mut video_ost = octx.add_stream(video_encoder.codec())?;
         let video_stream_index = video_ost.index();
         video_ost.set_parameters(&video_encoder);
+        // Without DefaultDuration, short Matroska clips can be read at twice their rate.
+        if matroska {
+            video_ost.set_avg_frame_rate(ffmpeg::Rational::new(fps.num, fps.den));
+        }
 
         // --- audio: AAC (optional) ---
         let audio_state = match audio {
