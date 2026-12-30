@@ -63,6 +63,7 @@ fn timeline(tracks: Vec<Track>) -> Timeline {
 
 fn audio_track(clips: Vec<Clip>) -> Track {
     Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips,
         muted: false,
@@ -3008,4 +3009,190 @@ fn bench_resampled_audio() {
             eprintln!("resample {name} step={step}: {:?}", start.elapsed());
         }
     }
+}
+
+#[test]
+fn a_loudness_meter_reads_the_signal_where_it_is_and_leaves_it_alone() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 50)]);
+    let normalize = vv_core::AudioEffect::new(vv_core::AudioEffectKind::Normalize {
+        target_db: 0.0,
+        mode: NormalizeMode::SamplePeak,
+        set_level: SetLevel::Relative,
+        peak_ceiling_db: None,
+    });
+    let meter = vv_core::AudioEffect::new(vv_core::AudioEffectKind::LoudnessMeter(
+        vv_core::LoudnessMeter::DEFAULT,
+    ));
+    track.mix.effects = vec![normalize.clone()];
+    let plain = timeline(vec![track.clone()]);
+    track.mix.effects = vec![meter.clone(), normalize, meter];
+    let metered = timeline(vec![track]);
+    let mut source = |_: &Path, _| {
+        Some(SampleBlocks::contiguous(
+            Arc::new([0.5, -0.5].repeat(250)),
+            0,
+            1,
+        ))
+    };
+    let mut mix = |tl: &Timeline| {
+        let snap = MixSnapshot::from_timeline(&project, tl, RATE, 1, &mut source);
+        let mut out = vec![0.0; 500];
+        mix_range_metered(&snap, &mut MixState::new(&snap), 0, &mut out);
+        (snap, out)
+    };
+
+    let (_, expected) = mix(&plain);
+    let (snap, out) = mix(&metered);
+    assert_eq!(out, expected);
+    let peak = |index| {
+        let tap = snap.meters.loudness(MixerChannel::Track(0), index);
+        tap.unwrap().reading().true_peak
+    };
+    assert!((peak(2) - peak(0) - 6.02).abs() < 0.01);
+    assert!(snap.meters.loudness(MixerChannel::Track(0), 1).is_none());
+
+    let mut kept = |edited: &Timeline, index| {
+        let mut next = mix(edited).0;
+        next.meters = MixMeters::new(&next.tracks, &next.master, (RATE, 1));
+        next.keep_loudness_of(&snap);
+        let tap = next.meters.loudness(MixerChannel::Track(0), index);
+        tap.unwrap().reading().true_peak
+    };
+    assert_eq!(kept(&metered, 2), peak(2));
+    let mut moved = metered.clone();
+    let first = moved.tracks[0].mix.effects.remove(0);
+    moved.tracks[0].mix.effects.push(first);
+    assert_eq!(kept(&moved, 2), peak(2), "still after the normalization");
+    assert_eq!(kept(&moved, 1), f32::NEG_INFINITY, "none was there");
+    let mut without = metered.clone();
+    without.tracks[0].mix.effects[1].enabled = false;
+    assert_eq!(kept(&without, 0), peak(0));
+    assert_eq!(kept(&without, 2), f32::NEG_INFINITY, "another signal");
+    let mut other = metered.clone();
+    other.tracks[0].clips = vec![clip_at(a, 0, 0, 50)];
+    assert_eq!(kept(&other, 2), f32::NEG_INFINITY, "another track");
+}
+
+#[test]
+fn a_loudness_meter_goes_on_through_the_gap_after_a_clip() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 40)]);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    track.mix.effects = vec![vv_core::AudioEffect::new(meter)];
+    let tl = timeline(vec![track]);
+    // The loudness filters need a real rate.
+    let rate = 48_000;
+    let mut source = |_: &Path, _| {
+        let tone = [0.5, 0.5, -0.5, -0.5].repeat(rate as usize);
+        Some(SampleBlocks::contiguous(Arc::new(tone), 0, 1))
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, rate, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = vec![0.0; rate as usize / 10];
+    for block in 0..100 {
+        mix_range_metered(&snap, &mut state, block * out.len() as u64, &mut out);
+    }
+    assert!(state.skipped_blocks > 0);
+    let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
+    assert_eq!(tap.latest().1, 10 * rate as u64);
+    assert!(tap.reading().short_term < -60.0, "{:?}", tap.reading());
+}
+
+#[test]
+fn a_meter_on_or_off_leaves_the_keys_of_the_levels_alone() {
+    let key = |inserts: &[Insert]| chain_key(NormalizeMode::Loudness, (RATE, 1), inserts);
+    let plain = key(&[Insert::Mono]);
+    for on in [true, false] {
+        assert_eq!(key(&[Insert::Meter { on }, Insert::Mono]), plain);
+    }
+    assert_ne!(key(&[Insert::Off, Insert::Mono]), plain);
+}
+
+#[test]
+fn an_emptied_track_does_not_leave_its_loudness_to_the_next_one() {
+    let (project, a, _) = project();
+    let metered = |clips| {
+        let mut track = audio_track(clips);
+        let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+        track.mix.effects = vec![vv_core::AudioEffect::new(meter)];
+        track
+    };
+    let next = metered(vec![clip_at(a, 0, 0, 50)]);
+    let first = metered(vec![clip_at(a, 0, 0, 50)]);
+    let mut muted = first.clone();
+    muted.muted = true;
+    let mut disabled = first.clone();
+    disabled.clips[0].disabled = true;
+    for emptied in [metered(Vec::new()), muted, disabled] {
+        let steps = [
+            vec![first.clone(), next.clone()],
+            vec![emptied, next.clone()],
+            vec![next.clone()],
+        ];
+        let peaks = first_track_peaks(&project, steps);
+        assert!(peaks[0].is_finite());
+        assert_eq!(peaks[1..], [f32::NEG_INFINITY; 2]);
+    }
+}
+
+/// True peak on the meter of the first track: played in the first step,
+/// then carried from one step to the next.
+fn first_track_peaks(project: &Project, steps: [Vec<Track>; 3]) -> Vec<f32> {
+    let mut previous: Option<MixSnapshot> = None;
+    let mut peaks = Vec::new();
+    for tracks in steps {
+        let mut source =
+            |_: &Path, _| Some(SampleBlocks::contiguous(Arc::new(vec![0.5; 500]), 0, 1));
+        let tl = timeline(tracks);
+        let mut snap = MixSnapshot::from_timeline(project, &tl, RATE, 1, &mut source);
+        match &previous {
+            Some(previous) => snap.keep_loudness_of(previous),
+            None => mix_range_metered(&snap, &mut MixState::new(&snap), 0, &mut [0.0; 500]),
+        }
+        let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
+        peaks.push(tap.reading().true_peak);
+        previous = Some(snap);
+    }
+    peaks
+}
+
+#[test]
+fn a_master_meter_starts_over_when_a_track_reaches_it_differently() {
+    let (project, a, _) = project();
+    let mut tl = timeline(vec![audio_track(vec![clip_at(a, 0, 0, 50)])]);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    tl.master.effects = vec![vv_core::AudioEffect::new(meter)];
+    tl.tracks[0].mix.effects = tl.master.effects.clone();
+    let snapshot = |tl: &Timeline| {
+        let mut source =
+            |_: &Path, _| Some(SampleBlocks::contiguous(Arc::new(vec![0.5; 500]), 0, 1));
+        MixSnapshot::from_timeline(&project, tl, RATE, 1, &mut source)
+    };
+    let played = snapshot(&tl);
+    mix_range_metered(&played, &mut MixState::new(&played), 0, &mut [0.0; 500]);
+    let kept = |tl: &Timeline| {
+        let mut next = snapshot(tl);
+        next.keep_loudness_of(&played);
+        let tap = next.meters.loudness(MixerChannel::Master, 0).unwrap();
+        tap.reading().true_peak
+    };
+    assert!(kept(&tl).is_finite());
+    let mut quieter = tl.clone();
+    quieter.tracks[0].mix.gain_db = -6.0;
+    let mut muted = tl.clone();
+    muted.tracks[0].muted = true;
+    let mut disabled = tl.clone();
+    disabled.tracks[0].clips[0].disabled = true;
+    for edited in [quieter, muted, disabled] {
+        assert_eq!(kept(&edited), f32::NEG_INFINITY);
+    }
+    let mut unmetered = tl.clone();
+    unmetered.tracks[0].mix.effects[0].enabled = false;
+    assert!(kept(&unmetered).is_finite(), "sounds the same");
+    // Not decoded yet: nothing was edited.
+    let mut pending = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut |_: &Path, _| None);
+    pending.keep_loudness_of(&played);
+    let tap = pending.meters.loudness(MixerChannel::Master, 0).unwrap();
+    assert!(tap.reading().true_peak.is_finite());
 }

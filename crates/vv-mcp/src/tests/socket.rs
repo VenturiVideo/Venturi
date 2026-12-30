@@ -70,3 +70,32 @@ fn live_sockets_drop_the_leftovers_of_dead_editors() {
     assert!(!dir.join("mcp-20.sock").exists());
     assert!(dir.join("notes.txt").exists());
 }
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn failed_accept_waits_before_retrying() {
+    let (_tx, mut stop) = tokio::sync::oneshot::channel();
+    let mut results = [Err(std::io::Error::other("busy")), Ok(42)].into_iter();
+    let start = tokio::time::Instant::now();
+    let stream = accept_or_stop(async || results.next().unwrap(), &mut stop).await;
+    assert_eq!(stream, Some(42));
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(100));
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn stopping_interrupts_the_accept_backoff() {
+    let (tx, mut stop) = tokio::sync::oneshot::channel();
+    let start = tokio::time::Instant::now();
+    let mut tx = Some(tx);
+    let stream = accept_or_stop(
+        async || {
+            tx.take().unwrap().send(()).unwrap();
+            Err::<(), _>(std::io::Error::other("busy"))
+        },
+        &mut stop,
+    )
+    .await;
+    assert!(stream.is_none());
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+}

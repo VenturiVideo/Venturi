@@ -291,6 +291,7 @@ fn moving_an_audio_effect_reorders_the_chain_and_undoes() {
                 | crate::AudioEffectKind::Mono
                 | crate::AudioEffectKind::Equalizer(_)
                 | crate::AudioEffectKind::Limiter(_)
+                | crate::AudioEffectKind::LoudnessMeter(_)
                 | crate::AudioEffectKind::Vst3(_) => f32::NAN,
             })
             .collect()

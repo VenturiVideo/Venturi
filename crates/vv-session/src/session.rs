@@ -196,6 +196,7 @@ impl Session {
     /// Like `replace_project`, for a project `complete_legacy_media` already
     /// went through (it reads the media files: slow, better done first).
     pub fn install_project(&mut self, project: Project, file: Option<(PathBuf, ProjectLock)>) {
+        self.drop_project_jobs();
         self.project = project;
         self.history = History::default();
         // The new history counts from 0 again.
