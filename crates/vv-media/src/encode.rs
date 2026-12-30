@@ -267,6 +267,7 @@ impl Default for AudioSettings {
 }
 
 struct VideoState {
+    codec: VideoCodec,
     encoder: encoder::Video,
     stream_index: usize,
     /// Encoder time base (1/fps: one pts unit = one frame), different from
@@ -314,6 +315,46 @@ impl Drop for EncoderFrames {
     fn drop(&mut self) {
         // SAFETY: the reference taken by `Encoder::shared_frames`.
         unsafe { ffmpeg::ffi::av_buffer_unref(&mut self.0) };
+    }
+}
+
+impl VideoState {
+    /// The most frames x265 delays the DTS by, with any of its presets.
+    const X265_MAX_DELAY: i64 = 4;
+
+    fn drain(&mut self, octx: &mut format::context::Output) -> Result<(), crate::MediaError> {
+        self.drain_with(octx, |_| {})
+    }
+
+    fn finish(&mut self, octx: &mut format::context::Output) -> Result<(), crate::MediaError> {
+        self.encoder.send_eof()?;
+        let frames = self.next_pts;
+        if self.codec != VideoCodec::X265 || frames > Self::X265_MAX_DELAY {
+            return self.drain(octx);
+        }
+        // With no more frames than its delay, x265's DTS can be past the PTS
+        // or, before 4.4, uninitialized, and the muxer refuses it. Its
+        // lookahead is longer than that: every packet is still to come.
+        let mut dts = -frames;
+        self.drain_with(octx, |packet| {
+            packet.set_dts(Some(dts));
+            dts += 1;
+        })
+    }
+
+    fn drain_with(
+        &mut self,
+        octx: &mut format::context::Output,
+        adjust: impl FnMut(&mut ffmpeg::Packet),
+    ) -> Result<(), crate::MediaError> {
+        drain_packets_with(
+            octx,
+            &mut self.encoder,
+            self.stream_index,
+            self.time_base,
+            self.ost_time_base,
+            adjust,
+        )
     }
 }
 
@@ -478,6 +519,7 @@ impl Encoder {
             time_base: video_time_base,
             ost_time_base: video_ost_time_base,
             next_pts: 0,
+            codec: video.codec,
             nv12,
             on_shared_device,
             upload_time: std::time::Duration::ZERO,
@@ -554,14 +596,9 @@ impl Encoder {
         frame.set_kind(ffmpeg::picture::Type::None);
         video.encoder.send_frame(&frame)?;
         video.next_pts += 1;
-        drain_packets(
-            &mut self.octx,
-            &mut video.encoder,
-            video.stream_index,
-            video.time_base,
-            video.ost_time_base,
-        )
+        video.drain(&mut self.octx)
     }
+
     /// `samples`: interleaved f32 PCM, already at the sample rate/channels declared
     /// in `new`. Buffers internally at AAC frame boundaries
     /// (`frame_size`); no-op if the project has no audio.
@@ -586,15 +623,7 @@ impl Encoder {
     /// Flushes the encoders and `write_trailer`. The last audio block must be
     /// padded with silence: native AAC only accepts frames of `frame_size`.
     pub fn finish(mut self) -> Result<(), crate::MediaError> {
-        self.video.encoder.send_eof()?;
-        let video = &mut self.video;
-        drain_packets(
-            &mut self.octx,
-            &mut video.encoder,
-            video.stream_index,
-            video.time_base,
-            video.ost_time_base,
-        )?;
+        self.video.finish(&mut self.octx)?;
 
         if let Some(mut audio) = self.audio.take() {
             if !audio.pending.is_empty() {
@@ -698,7 +727,13 @@ fn open_video_encoder(
         VideoCodec::X265 => {
             opts.set("crf", &quality);
             // x265 prints to stderr by itself, past FFmpeg's log level.
-            opts.set("x265-params", "log-level=error");
+            let mut params = String::from("log-level=error");
+            // Its AVX2 cutree writes past a row of fewer than four 16-pixel
+            // blocks, and the heap corruption aborts the process.
+            if width <= 48 {
+                params.push_str(":cutree=0");
+            }
+            opts.set("x265-params", &params);
             // The muxer's default, `hev1`, does not play in Apple's players.
             // SAFETY: a context not opened yet.
             unsafe { (*ctx.as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1") };
@@ -868,8 +903,28 @@ pub(crate) fn drain_packets(
     time_base: ffmpeg::Rational,
     ost_time_base: ffmpeg::Rational,
 ) -> Result<(), crate::MediaError> {
+    drain_packets_with(
+        octx,
+        encoder,
+        stream_index,
+        time_base,
+        ost_time_base,
+        |_| {},
+    )
+}
+
+/// `drain_packets`, with `adjust` called on each packet, still in `time_base`.
+fn drain_packets_with(
+    octx: &mut format::context::Output,
+    encoder: &mut encoder::Encoder,
+    stream_index: usize,
+    time_base: ffmpeg::Rational,
+    ost_time_base: ffmpeg::Rational,
+    mut adjust: impl FnMut(&mut ffmpeg::Packet),
+) -> Result<(), crate::MediaError> {
     let mut packet = ffmpeg::Packet::empty();
     while encoder.receive_packet(&mut packet).is_ok() {
+        adjust(&mut packet);
         packet.set_stream(stream_index);
         packet.rescale_ts(time_base, ost_time_base);
         packet.write_interleaved(octx)?;
