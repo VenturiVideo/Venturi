@@ -243,6 +243,62 @@ mixer.effect_limiter:
   en: "Limiter"
   it: "Limiter"
 
+mixer.effect_loudness_meter:
+  en: "Loudness meter"
+  it: "Misuratore di loudness"
+
+mixer.loudness_momentary:
+  en: "Momentary max"
+  it: "Momentanea max"
+
+mixer.loudness_short_term:
+  en: "Short-term max"
+  it: "Breve termine max"
+
+mixer.loudness_integrated:
+  en: "Integrated"
+  it: "Integrata"
+
+mixer.loudness_true_peak:
+  en: "True peak"
+  it: "True peak"
+
+mixer.loudness_target:
+  en: "Target"
+  it: "Obiettivo"
+
+mixer.loudness_peak_limit:
+  en: "Peak limit"
+  it: "Limite dei picchi"
+
+mixer.loudness_reset:
+  en: "Reset"
+  it: "Azzera"
+
+mixer.loudness_analyze:
+  en: "Analyze all"
+  it: "Analizza tutto"
+
+mixer.loudness_outdated:
+  en: "The project changed since this analysis."
+  it: "Il progetto è cambiato dopo questa analisi."
+
+mixer.loudness_failed:
+  en: "Analysis failed: %{error}"
+  it: "Analisi non riuscita: %{error}"
+
+mixer.loudness_playing:
+  en: "Playback %{value}"
+  it: "In riproduzione %{value}"
+
+mixer.loudness_empty:
+  en: "Play, or press Analyze all, to draw the loudness of the timeline"
+  it: "Avvia la riproduzione o premi Analizza tutto per disegnare la loudness della timeline"
+
+mixer.loudness_hint:
+  en: "Measures the signal at this point of the chain, before the fader, without changing it. Compare the integrated loudness of the whole timeline with the target: drag its line to change it, click the graph to go there."
+  it: "Misura il segnale in questo punto della catena, prima del fader, senza modificarlo. Confronta con l'obiettivo la loudness integrata dell'intera timeline: trascina la linea per cambiarlo, clicca sul grafico per andare in quel punto."
+
 mixer.limiter_ceiling:
   en: "Ceiling"
   it: "Tetto"
