@@ -40,8 +40,8 @@ const SPECTRUM_TOP_DB: f32 = 0.0;
 const SPECTRUM_FLOOR_DB: f32 = -96.0;
 /// How fast a peak of the spectrum falls back, per repaint.
 const SPECTRUM_FALL_DB: f32 = 1.5;
-const GRID_COLOR: egui::Color32 = egui::Color32::from_gray(40);
-const LABEL_COLOR: egui::Color32 = egui::Color32::from_gray(110);
+pub(crate) const GRID_COLOR: egui::Color32 = egui::Color32::from_gray(40);
+pub(crate) const LABEL_COLOR: egui::Color32 = egui::Color32::from_gray(110);
 
 /// Frequency of point `i` of the curves.
 pub(crate) fn curve_freq(i: usize) -> f32 {
