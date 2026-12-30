@@ -183,6 +183,7 @@ fn custom_export_encodes_the_requested_dimensions_and_black_bars() {
     let dir = TempDir::new("vv-custom-export");
     let mut project = Project::default();
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 0, 2, red())],
         muted: false,
@@ -415,6 +416,7 @@ fn blue() -> Rgba {
 fn render_video_frame_returns_black_in_a_gap() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -434,6 +436,7 @@ fn render_video_frame_returns_black_in_a_gap() {
 fn render_video_frame_reads_solid_color_at_the_clips_source_frame() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -461,6 +464,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (2, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 10, red())],
             muted: false,
@@ -500,6 +504,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -558,6 +563,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -597,6 +603,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -634,6 +641,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -674,6 +682,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -684,6 +693,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![compound_clip],
             muted: false,
@@ -755,6 +765,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -765,6 +776,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![png_clip],
             muted: false,
@@ -801,6 +813,7 @@ fn render_video_frame_applies_the_transform_to_a_solid_color_clip() {
         ..Default::default()
     });
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip],
         muted: false,
@@ -844,6 +857,7 @@ fn render_video_frame_fails_loudly_when_the_clip_references_a_missing_media() {
     };
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![Clip::from_source_range(
             ClipId(1),
@@ -873,6 +887,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 30, red())],
             muted: false,
@@ -883,6 +898,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(2, 10, 10, blue())],
             muted: false,
@@ -916,6 +932,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 25, red())],
             muted: false,
@@ -926,6 +943,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![],
             muted: false,
@@ -994,6 +1012,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (1, 1),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![real_clip],
             muted: false,
@@ -1034,6 +1053,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips: vec![compound_clip],
         muted: false,
@@ -1117,6 +1137,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
         resolution: (64, 48),
         tracks: vec![
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![
                     solid_color_clip(10, 0, FLASH_FRAME, black()),
@@ -1130,6 +1151,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
                 armed: Default::default(),
             },
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Audio,
                 clips: vec![beep_clip],
                 muted: false,
@@ -1282,6 +1304,7 @@ fn mix_audio_track_plays_a_faster_clip_with_or_without_its_pitch() {
         );
         clip.pitch_correction = pitch_correction;
         let tl = timeline_with(vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![clip],
             muted: false,
@@ -1370,6 +1393,7 @@ fn mix_audio_track_of_a_range_is_the_same_part_of_the_whole_mix() {
         vv_core::Rational::new(3, 2),
     );
     let track = |clips| Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips,
         muted: false,

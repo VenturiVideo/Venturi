@@ -96,6 +96,7 @@ fn walk_and_fill_decodes_a_stretched_image_clip_past_its_only_real_frame() {
     // for a reason independent of this test (the lookahead, not the
     // image support).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 60)],
         muted: false,
@@ -287,6 +288,7 @@ fn timeline_with(tracks: Vec<Track>) -> Timeline {
 fn collect_media_segments_walks_across_a_straight_cut_between_two_media() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),
@@ -312,6 +314,7 @@ fn collect_media_segments_walks_across_a_straight_cut_between_two_media() {
 fn collect_media_segments_skips_gaps_and_solid_color_without_decoding() {
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 10),
@@ -345,6 +348,7 @@ fn collect_media_segments_covers_every_video_track_topmost_first() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(1, media_a, 0, 50)],
             muted: false,
@@ -355,6 +359,7 @@ fn collect_media_segments_covers_every_video_track_topmost_first() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(2, media_b, 0, 50)],
             muted: false,
@@ -385,6 +390,7 @@ fn collect_media_segments_is_empty_for_a_timeline_with_no_clips() {
 fn collect_media_segments_behind_walks_across_a_straight_cut_between_two_media() {
     let (media_a, media_b) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),
@@ -415,6 +421,7 @@ fn collect_media_segments_behind_walks_across_a_straight_cut_between_two_media()
 fn collect_media_segments_behind_skips_gaps_and_solid_color_without_decoding() {
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 10),
@@ -453,6 +460,7 @@ fn collect_media_segments_behind_stops_at_the_start_frame_bound() {
     // of the clip.
     let (media_a, _) = two_media_ids();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 200)],
         muted: false,
@@ -483,6 +491,7 @@ fn project_with_compound_clip() -> (Project, Timeline, MediaId, MediaId) {
         fps: Rational::new(25, 1),
         resolution: (320, 240),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![media_clip(100, real_media, 0, 40)],
             muted: false,
@@ -514,6 +523,7 @@ fn project_with_compound_clip() -> (Project, Timeline, MediaId, MediaId) {
         folder: None,
     });
     let root = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, compound_media, 0, 40)],
         muted: false,
@@ -592,6 +602,7 @@ fn collect_media_segments_stops_at_a_cyclic_compound_clip_instead_of_overflowing
     });
     // The timeline references itself through its own entry in the pool.
     project.timelines[timeline_id].tracks.push(Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_id, 0, 100)],
         muted: false,
@@ -802,6 +813,7 @@ fn render_ahead_buffers_across_a_straight_cut_between_two_different_media() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 50),  // [0,50)
@@ -919,6 +931,7 @@ fn render_ahead_keeps_both_sides_of_a_crossing_readable_through_the_whole_window
     let clip_b = media_clip_trimmed(2, media_b, 30, 5, 30); // timeline [30,60), source_in=5
 
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip_a, clip_b],
         muted: false,
@@ -1033,6 +1046,7 @@ fn render_ahead_does_not_loop_when_the_playhead_sits_still_just_before_a_cut() {
     // same file (a plain split, not a trim with a hole in between):
     // source [0,50) and then [50,150).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 50),
@@ -1514,6 +1528,7 @@ fn walk_and_fill_reports_caught_up_when_the_whole_window_fits_the_budget() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 75)],
         muted: false,
@@ -1579,6 +1594,7 @@ fn walk_and_fill_decodes_the_behind_window_on_a_fresh_area() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1670,6 +1686,7 @@ fn walk_and_fill_decodes_the_behind_window_nearest_frames_first_under_a_tight_bu
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1761,6 +1778,7 @@ fn walk_and_fill_does_not_reseek_an_already_complete_behind_window_when_idle() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1864,6 +1882,7 @@ fn walk_and_fill_buffers_only_a_minimal_margin_when_configured_to_zero_seconds()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -1952,6 +1971,7 @@ fn walk_and_fill_prioritizes_frames_near_the_playhead_when_the_budget_is_too_sma
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 75)],
         muted: false,
@@ -2027,6 +2047,7 @@ fn walk_and_fill_stops_early_and_reports_true_when_the_live_target_has_already_d
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -2116,6 +2137,7 @@ fn walk_and_fill_does_not_invalidate_one_segment_while_processing_another_segmen
     // point much further into the source [200,300) — exactly
     // like cutting away a middle part of the same file.
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 60),
@@ -2208,6 +2230,7 @@ fn walk_and_fill_does_not_let_one_segment_of_a_media_evict_another_via_capacity_
     });
     // Same cut as the previous test: [0,60) then [200,300).
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip_trimmed(1, media_a, 0, 0, 60),
@@ -2412,6 +2435,7 @@ fn walk_and_fill_buffers_more_of_a_media_once_fewer_distinct_media_share_the_bud
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![
             media_clip(1, media_a, 0, 40),   // [0,40)
@@ -2519,6 +2543,7 @@ fn render_ahead_catches_up_after_a_large_backward_seek() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 100)],
         muted: false,
@@ -2611,6 +2636,7 @@ fn render_ahead_catches_up_after_a_backward_seek_beyond_the_retention_window() {
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 150)],
         muted: false,
@@ -2714,6 +2740,7 @@ fn render_ahead_reacts_to_each_target_change_faster_than_the_old_poll_interval()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 50)],
         muted: false,
@@ -2792,6 +2819,7 @@ fn walk_and_fill_catches_up_after_a_backward_seek_above_the_historical_minimum()
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -2920,6 +2948,7 @@ fn walk_and_fill_does_not_redecode_the_already_buffered_tail_after_a_small_backw
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -3038,6 +3067,7 @@ fn walk_and_fill_does_not_loop_forever_after_reconnecting_early_from_a_backward_
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -3436,6 +3466,7 @@ fn walk_and_fill_keeps_the_buffer_front_at_the_playhead_even_without_a_real_rese
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media_a, 0, 500)],
         muted: false,
@@ -3679,6 +3710,7 @@ fn single_media_project(path: std::path::PathBuf) -> (Project, MediaId, Timeline
         folder: None,
     });
     let timeline_id = project.timelines.insert(timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, 50)],
         muted: false,
@@ -3857,6 +3889,7 @@ fn bench_black_frames_after_repositioning_during_playback() {
         folder: None,
     });
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
         muted: false,
@@ -3954,6 +3987,7 @@ fn bench_backward_scrub_with_proxy() {
     let mut project = Project::default();
     let media = project.media_pool.insert(item);
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
         muted: false,
@@ -4795,6 +4829,7 @@ fn video_media(project: &mut Project, width: u32, height: u32) -> MediaId {
 
 fn video_track(clips: Vec<Clip>) -> Track {
     Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips,
         muted: false,
@@ -5058,6 +5093,7 @@ fn bench_playback() {
         folder: None,
     });
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![media_clip(1, media, 0, meta.duration_frames)],
         muted: false,
