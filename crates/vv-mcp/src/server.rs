@@ -330,6 +330,16 @@ impl VenturiServer {
     }
 
     #[tool(
+        description = "Loudness of what a timeline exports (EBU R128 / ITU-R BS.1770), after its whole mixer: `integrated_lufs`, the one delivery targets such as -14 LUFS are about, `max_momentary_lufs` (400 ms), `max_short_term_lufs` (3 s) and `true_peak_dbtp`. A lossy encode can raise the true peak a little past what is read here. null where the range is silent or too short."
+    )]
+    async fn measure_loudness(
+        &self,
+        Parameters(args): Parameters<MeasureLoudnessArgs>,
+    ) -> ToolReturn {
+        self.call(ToolCall::MeasureLoudness(args)).await
+    }
+
+    #[tool(
         description = "Words spoken, as tuples named by `fields`: in an audio stream of a media (its frames), or on an audio track of a timeline (`timeline_id`, `track` default the first with media; its frames, after every cut, with the timeline's `revision`). `s` first frame, `e` frame after the last. By default `phrases` `[s, e, text]`, the words between two pauses of at least `pause` frames (default half a second) or, on a timeline, two clips: enough to spot repeated takes and cut between phrases. The text has no punctuation and no sentence capitals: a phrase ends at a pause or a cut, never at a sentence end, so judge where a sentence ends by its words. `detail` `words` gives `[s, e, w]` per word, `full` adds `c`, the confidence in percent (low on mumbled or cut-off words); ask them only for the ranges to cut inside. On a timeline also `repeats`, `[earlier, later, text]` (named by `repeat_fields`; `earlier` and `later` the `[s, e]` of each occurrence): words heard twice close together, case and punctuation ignored, \"[?]\" never — the same word back to back, two words within 3 s, three or more within 10 s. Candidates for a false start or a second take, not orders: some repetitions are wanted. \"[?]\" marks speech the engine did not transcribe, often a mumble or a false start: listen to nothing, just treat it as a fragment to cut, unless the sentence around it does not read whole without it. Verbatim: false starts, repeated takes and cut-off words are kept as heard, hesitations (eh, ehm) come out as e/ee; with the per-language models the spelling is phonetic, foreign and technical words come out garbled. Times are accurate to about 20 ms with the per-language models, about 0.1 s with Parakeet (its frames are 80 ms). Which engine transcribes is a setting of the user: Parakeet (multilingual, on the GPU, CPU as fallback, detects the language and ignores `language`) or the per-language models (`language`, ISO 639-1: en, es, fr, de, it, pt, nl, pl, ru, hu, el, default the one picked in Venturi's settings; a language not installed is downloaded first, 1.2 GB, once; about 5x real time on the CPU). Either way it runs only on what no earlier request transcribed: the cache is per media (plus language with the per-language models) and shared with the editor's Transcript panel, so what the panel shows, or anything asked before, answers at once, on the timeline too after cutting it. In the cleaning recipe of the server instructions, `transcribe` is steps 1 and 4, and `detail` `words` is how to choose the ranges to drop inside a phrase (repeated words, a restart)."
     )]
     async fn transcribe(

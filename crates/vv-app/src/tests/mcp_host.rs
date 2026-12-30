@@ -100,6 +100,23 @@ fn calls_are_answered_while_the_window_is_not_drawn() {
 }
 
 #[test]
+fn events_about_a_replaced_project_do_not_reach_the_ui() {
+    let (mut app, _handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let shared = app.mcp.as_ref().unwrap().shared.clone();
+    let epoch = app.seen_epoch;
+    let failed = |error: &str| SessionEvent::OtioFailed {
+        job: 1,
+        error: error.into(),
+    };
+    shared.ui().events_for_ui = vec![(epoch, failed("current")), (epoch + 1, failed("other"))];
+
+    app.mcp_checkout();
+
+    assert!(app.project_error.unwrap().contains("current"));
+}
+
+#[test]
 fn get_state_reports_what_the_user_saw_last() {
     let (mut app, handle, ctx) = attached();
     let (timeline, clip) = solid_clip(&mut app);
@@ -202,6 +219,35 @@ fn projects_the_agent_opens_and_saves_in_the_window_are_locked() {
     assert!(elsewhere.open(&free).is_err());
     assert!(call_hidden(&mut app, &handle, &ctx, open(&free)).is_ok());
     assert!(elsewhere.open(&free).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_open_does_not_replace_a_project_opened_meanwhile() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-mcp-slow-open");
+    let (saved, slow) = (dir.join("saved.vvproj"), dir.join("slow.vvproj"));
+    Session::default().save_to(&saved).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+    let (mut app, handle, ctx) = attached();
+    app.mcp_checkin(&ctx);
+    let mut reply = handle.submit(ToolCall::OpenProject(vv_mcp::OpenProjectArgs {
+        path: slow.display().to_string(),
+    }));
+    // Returns once the host is reading the pipe.
+    let mut pipe = std::fs::OpenOptions::new().write(true).open(&slow).unwrap();
+
+    app.mcp_checkout();
+    app.session.new_project();
+    let epoch = app.session.epoch();
+    app.mcp_checkin(&ctx);
+    std::io::Write::write_all(&mut pipe, &std::fs::read(&saved).unwrap()).unwrap();
+    drop(pipe);
+
+    let refused = wait(&mut reply, Duration::from_secs(30)).unwrap();
+    assert!(refused.unwrap_err().0.contains("another project"));
+    app.mcp_checkout();
+    assert_eq!(app.session.epoch(), epoch);
 }
 
 fn video_file(name: &str) -> (vv_media::test_support::TempDir, PathBuf) {

@@ -317,4 +317,7 @@ fn a_plugin_free_timeline_key_does_not_change() {
     tl.tracks[0].mix.effects.push(compressor());
     tl.master.effects.push(normalize());
     assert_eq!(key_of(&project, &tl), 5_678_666_963_351_267_222);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    tl.master.effects.push(vv_core::AudioEffect::new(meter));
+    assert_eq!(key_of(&project, &tl), 5_678_666_963_351_267_222);
 }
