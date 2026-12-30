@@ -2068,6 +2068,10 @@ fn check_reading_a_level_counts_as_use(name: &str, read_only: bool) {
         let mut permissions = std::fs::metadata(&path).unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions).unwrap();
+        if std::fs::File::options().write(true).open(&path).is_ok() {
+            eprintln!("skipped: privileges bypass the file mode");
+            return;
+        }
     }
 
     // A new session: only the file has it.
