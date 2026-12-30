@@ -521,7 +521,7 @@ impl ExportDialog {
                 egui::Color32::RED,
                 t!(
                     "export.error_dimensions",
-                    min = ExportSettings::MIN_DIMENSION
+                    min = self.settings.min_dimension()
                 ),
             );
         }

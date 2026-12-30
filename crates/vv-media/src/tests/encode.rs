@@ -143,9 +143,9 @@ fn an_x265_track_is_tagged_as_apple_players_want_it() {
     let path = dir.join("x265.mp4");
     let settings = VideoSettings::for_codec(VideoCodec::X265);
     let fps = vv_core::Rational::new(25, 1);
-    let mut encoder = Encoder::new(&path, 64, 64, fps, &settings, None).unwrap();
+    let mut encoder = Encoder::new(&path, 16, 16, fps, &settings, None).unwrap();
     encoder
-        .write_video_frame(&solid_i420(64, 64, [16, 128, 128]))
+        .write_video_frame(&solid_i420(16, 16, [16, 128, 128]))
         .unwrap();
     encoder.finish().unwrap();
 

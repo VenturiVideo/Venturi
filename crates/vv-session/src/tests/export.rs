@@ -65,6 +65,20 @@ fn custom_export_dimensions_override_percent_and_reject_invalid_sizes() {
 }
 
 #[test]
+fn x265_export_rejects_sizes_its_encoder_does_not_open() {
+    let mut settings = ExportSettings::new(PathBuf::new());
+    let mut valid = |codec, size| {
+        settings.video = vv_media::VideoSettings::for_codec(codec);
+        settings.custom_size = Some(size);
+        settings.valid_output_size((1920, 1080))
+    };
+    assert!(valid(vv_media::VideoCodec::X264, (14, 14)));
+    assert!(!valid(vv_media::VideoCodec::X265, (14, 16)));
+    assert!(!valid(vv_media::VideoCodec::X265, (16, 14)));
+    assert!(valid(vv_media::VideoCodec::X265, (16, 16)));
+}
+
+#[test]
 fn custom_export_rejects_oversized_intermediates_before_opening_output() {
     let dir = TempDir::new("vv-export-gpu-limit");
     let mut timeline = timeline_with(vec![Track {
