@@ -56,6 +56,12 @@ if [ "$ARCH" = "x86_64" ]; then
     scripts/fetch-onnxruntime.sh "$TARGET_DIR/lib/venturi"
     cp -r "$TARGET_DIR/lib/venturi" "$APPDIR/usr/lib/"
 fi
+# FFmpeg links the Debian AV1 decoder. Bundle the runtime SONAME and licence.
+dav1d="$(pkg-config --variable=libdir dav1d)/libdav1d.so"
+dav1d_soname="$(patchelf --print-soname "$dav1d")"
+install -m755 "$dav1d" "$APPDIR/usr/lib/$dav1d_soname"
+install -Dm644 /usr/share/doc/libdav1d-dev/copyright "$APPDIR/usr/share/doc/dav1d/copyright"
+
 cp packaging/appimage/venturi.desktop "$APPDIR/"
 mkdir -p "$APPDIR/usr/share/applications"
 cp packaging/appimage/venturi.desktop "$APPDIR/usr/share/applications/"
@@ -103,6 +109,11 @@ for so in $(patchelf --print-needed "$APPDIR/usr/bin/vv-app" "$APPDIR"/usr/lib/l
             fi ;;
     esac
 done
+
+if ! patchelf --print-needed "$APPDIR"/usr/lib/libavcodec.so.* | grep -Fx "$dav1d_soname" >/dev/null; then
+    echo "libavcodec is missing the dav1d decoder dependency" >&2
+    exit 1
+fi
 
 # The GPU drivers belong to the system: FFmpeg must load them with dlopen,
 # or the AppImage would not start where they are missing.

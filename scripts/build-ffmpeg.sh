@@ -32,7 +32,8 @@ else
     JOBS="$(nproc)"
     # No VA-API: libva would be linked, not loaded with dlopen like CUDA and
     # Vulkan, and the AppImage would not start on a system without it.
-    HW_FLAGS=(--enable-ffnvcodec --enable-nvenc --enable-cuda --enable-nvdec --enable-vulkan)
+    HW_FLAGS=(--enable-ffnvcodec --enable-nvenc --enable-cuda --enable-nvdec --enable-vulkan --enable-libdav1d)
+    WANT+=" dav1d-$(pkg-config --modversion dav1d)"
 fi
 
 STAMP="$PREFIX/.build-stamp"
