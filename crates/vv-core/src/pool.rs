@@ -348,10 +348,16 @@ impl<'a> UsageWalk<'a> {
                 for &(from, to) in seen {
                     let shown = clip.timeline_start.max(from)..clip.timeline_end().min(to);
                     ranges.extend(subtract_ranges(shown, &held).into_iter().map(|part| {
-                        (
-                            clip.picture_frame_at(part.start),
-                            clip.picture_frame_at(part.end - 1) + 1,
-                        )
+                        match track.kind {
+                            TrackKind::Audio => {
+                                let heard = clip.audio_frames_over(part);
+                                (heard.start, heard.end)
+                            }
+                            TrackKind::Video => (
+                                clip.picture_frame_at(part.start),
+                                clip.picture_frame_at(part.end - 1) + 1,
+                            ),
+                        }
                     }));
                 }
                 if ranges.is_empty() {

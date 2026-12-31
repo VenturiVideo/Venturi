@@ -614,7 +614,8 @@ fn crossings_that_show_nothing_past_the_trims_add_no_range() {
 
     let (mut project, media) = project_with_crossing(TransitionKind::Push, 200);
     first_track(&mut project).kind = TrackKind::Audio;
-    trimmed(&project, media);
+    assert_eq!(shown_ranges(&project, media[0]), vec![(20, 60)]);
+    assert_eq!(shown_ranges(&project, media[1]), vec![(100, 140)]);
 
     let (mut project, [left, _]) = project_with_crossing(TransitionKind::Push, 200);
     first_track(&mut project).clips[0].freeze = Some(30);
@@ -1065,5 +1066,60 @@ fn a_frozen_audio_clip_is_silent_but_a_frozen_picture_is_used() {
     assert_eq!(
         used_source_ranges(&n.project, n.inner, n.media),
         vec![(210, 211)]
+    );
+}
+
+#[test]
+fn a_sped_up_audio_compound_uses_the_media_heard_between_its_last_pictures() {
+    let mut n = nested();
+    let sound = n.project.media_pool.insert(media_item("/b.wav"));
+    let mut last = media_clip(sound, 0, 1, 201);
+    last.timeline_start = 19;
+    n.project.timelines[n.inner].tracks[1].clips = vec![last.clone()];
+    n.project.timelines[n.inner].tracks[0].clips = vec![last];
+    let fast = |id| {
+        Clip::new(
+            ClipId(id),
+            ClipSource::Media(n.inner_item),
+            0,
+            0,
+            10,
+            Rational::one(),
+            Rational::new(2, 1),
+        )
+    };
+    let (picture, audio) = (fast(202), fast(203));
+    place(&mut n.project, n.outer, TrackKind::Video, vec![picture]);
+    assert!(!media_uses(&n.project, n.outer).contains_key(&sound));
+
+    place(&mut n.project, n.outer, TrackKind::Audio, vec![audio]);
+    let uses = media_uses(&n.project, n.outer);
+    assert_eq!(uses[&sound], MediaUses { audio: 1, video: 0 });
+    let ranges = used_source_ranges_by_media(&n.project, n.outer);
+    assert_eq!(ranges[&sound], vec![(0, 1)]);
+    assert_eq!(ranges[&n.inner_item], vec![(0, 20)]);
+}
+
+#[test]
+fn audio_usage_covers_the_source_frames_heard_in_part_only() {
+    let mut n = nested();
+    let clip = |speed, source_offset, len| {
+        Clip::new(
+            ClipId(201),
+            ClipSource::Media(n.media),
+            source_offset,
+            7,
+            len,
+            Rational::one(),
+            speed,
+        )
+    };
+    let slow = clip(Rational::new(1, 2), 3, 5);
+    let fast = clip(Rational::new(3, 2), 41, 4);
+    place(&mut n.project, n.outer, TrackKind::Audio, vec![slow]);
+    place(&mut n.project, n.outer, TrackKind::Audio, vec![fast]);
+    assert_eq!(
+        used_source_ranges(&n.project, n.outer, n.media),
+        vec![(1, 4), (61, 68)]
     );
 }

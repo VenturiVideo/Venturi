@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::hash::Hasher;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -190,6 +191,17 @@ impl Rational {
         let a = (2 * scaled as i128 + 1) * den;
         let b = 2 * num;
         (-((-a).div_euclid(b)) - 1) as FrameIdx // ceil(a/b) - 1
+    }
+
+    /// The source frames the time span `scaled` overlaps, even in part.
+    pub fn unscale_span(self, scaled: Range<FrameIdx>) -> Range<FrameIdx> {
+        if self.is_one() || self.num <= 0 || self.den <= 0 {
+            return scaled;
+        }
+        let (num, den) = (self.num as i128, self.den as i128);
+        let start = (scaled.start as i128 * den).div_euclid(num);
+        let end = -(-(scaled.end as i128) * den).div_euclid(num);
+        start as FrameIdx..end as FrameIdx
     }
 }
 
@@ -2191,6 +2203,14 @@ impl Clip {
     pub fn source_frame_at(&self, timeline_frame: FrameIdx) -> FrameIdx {
         self.rate
             .unscale_round(timeline_frame - self.timeline_start + self.source_offset)
+    }
+
+    /// Source frames heard over `timeline_frames`: the audio plays through
+    /// them, without the rounding to whole pictures of `source_frame_at`.
+    pub fn audio_frames_over(&self, timeline_frames: Range<FrameIdx>) -> Range<FrameIdx> {
+        let offset = self.source_offset - self.timeline_start;
+        self.rate
+            .unscale_span(timeline_frames.start + offset..timeline_frames.end + offset)
     }
 
     /// Inverse of `source_frame_at`, even outside the trim (needed by the trim
