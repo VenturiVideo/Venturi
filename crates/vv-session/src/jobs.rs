@@ -56,6 +56,10 @@ pub enum SessionEvent {
         imported: Vec<MediaId>,
         errors: Vec<String>,
     },
+    /// The project was replaced before the import ended.
+    ImportCancelled {
+        job: JobId,
+    },
     /// Some imported media share a file name with pool media: the host
     /// decides with `finish_otio_import`.
     OtioNeedsDecision {
@@ -69,7 +73,8 @@ pub enum SessionEvent {
         job: JobId,
         error: String,
     },
-    /// The host dropped an import waiting for a decision.
+    /// The host dropped an import waiting for a decision, or the project was
+    /// replaced.
     OtioCancelled {
         job: JobId,
     },
@@ -88,6 +93,7 @@ impl SessionEvent {
     /// of an import can match unrelated entities of the new one.
     pub fn after_project_replaced(self) -> Self {
         match self {
+            Self::ImportFinished { job, .. } => Self::ImportCancelled { job },
             Self::OtioImported { job, .. } => Self::OtioCancelled { job },
             event => event,
         }
@@ -146,6 +152,7 @@ struct RunningOtio {
     name: String,
     probed: Arc<AtomicUsize>,
     total: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
     handle: std::thread::JoinHandle<Result<OtioImport, String>>,
 }
 
@@ -183,38 +190,6 @@ pub fn file_label(path: &Path) -> String {
 }
 
 impl Session {
-    /// Imports go on into the new project; what they and the other jobs hold
-    /// of the old one is dropped, its ids can match unrelated entities.
-    pub(crate) fn detach_jobs_from_replaced_project(&mut self) {
-        if let Some(import) = &mut self.jobs.import {
-            import.imported.clear();
-            import.folders.clear();
-        }
-        for (_, files) in &mut self.jobs.queued_imports {
-            for (_, folder) in files {
-                *folder = None;
-            }
-        }
-        self.jobs.import_step = None;
-        self.cancel_relink();
-        // Not left to `poll_relink`: it may have finished already.
-        if let Some((job, _)) = self.jobs.relink.take() {
-            self.jobs.events.push(SessionEvent::RelinkFinished {
-                job,
-                end: RelinkEnd::Cancelled,
-            });
-        }
-        self.jobs.events = std::mem::take(&mut self.jobs.events)
-            .into_iter()
-            .map(SessionEvent::after_project_replaced)
-            .collect();
-        // Still asked without matches: the import can be declined.
-        if let Some((job, mut merge)) = self.jobs.otio_merge.take() {
-            merge.matches = self.media_with_same_name(&merge.imported.project);
-            self.jobs.otio_merge = Some((job, merge));
-        }
-    }
-
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = waker;
     }
@@ -429,6 +404,35 @@ impl Session {
         self.start_next_import();
     }
 
+    /// The project is being replaced: what is still running for it must not
+    /// end up in the next one. An export goes on, on its own copy.
+    pub(crate) fn drop_project_jobs(&mut self) {
+        self.cancel_relink();
+        let jobs = &mut self.jobs;
+        if let Some(running) = &jobs.otio {
+            running.cancel.store(true, Ordering::Relaxed);
+        }
+        jobs.import_step = None;
+        jobs.events = std::mem::take(&mut jobs.events)
+            .into_iter()
+            .map(SessionEvent::after_project_replaced)
+            .collect();
+        let imports = (jobs.import.take().map(|running| running.job).into_iter())
+            .chain(jobs.queued_imports.drain(..).map(|(job, _)| job))
+            .map(|job| SessionEvent::ImportCancelled { job });
+        let otio = (jobs.otio.take().map(|running| running.job).into_iter())
+            .chain(jobs.otio_merge.take().map(|(job, _)| job))
+            .map(|job| SessionEvent::OtioCancelled { job });
+        let relink = jobs
+            .relink
+            .take()
+            .map(|(job, _)| SessionEvent::RelinkFinished {
+                job,
+                end: RelinkEnd::Cancelled,
+            });
+        jobs.events.extend(imports.chain(otio).chain(relink));
+    }
+
     /// Adds the timelines of an `.otio` file, named after it. `None` while
     /// another OTIO import is running or waiting for a decision.
     pub fn import_otio(&mut self, path: &Path) -> Option<JobId> {
@@ -441,12 +445,13 @@ impl Session {
             .map_or_else(|| "OTIO".into(), |s| s.to_string_lossy().into_owned());
         let probed = Arc::new(AtomicUsize::new(0));
         let total = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
         let path = path.to_path_buf();
         let waker = self.waker.clone();
         let handle = std::thread::spawn({
-            let (probed, total) = (probed.clone(), total.clone());
+            let (probed, total, cancel) = (probed.clone(), total.clone(), cancel.clone());
             move || {
-                let result = read_otio(&path, &probed, &total);
+                let result = read_otio(&path, &probed, &total, &cancel);
                 waker.wake();
                 result
             }
@@ -456,6 +461,7 @@ impl Session {
             name,
             probed,
             total,
+            cancel,
             handle,
         });
         Some(job)
@@ -469,28 +475,30 @@ impl Session {
         Some((running.probed.load(Ordering::Relaxed).min(total), total))
     }
 
-    /// Name of the import waiting for `finish_otio_import`, and how many of
+    /// The import waiting for `finish_otio_import`, its name, and how many of
     /// its media match pool media by file name.
-    pub fn otio_awaiting_decision(&self) -> Option<(&str, usize)> {
-        let (_, merge) = self.jobs.otio_merge.as_ref()?;
-        Some((&merge.name, merge.matches.len()))
+    pub fn otio_awaiting_decision(&self) -> Option<(JobId, &str, usize)> {
+        let (job, merge) = self.jobs.otio_merge.as_ref()?;
+        Some((*job, &merge.name, merge.matches.len()))
     }
 
-    /// Completes the import waiting for a decision: `Some(true)` reuses the
+    /// Completes import `job` if it is the one waiting for a decision (a
+    /// late answer may be about a replaced project): `Some(true)` reuses the
     /// pool media with the same file name, `Some(false)` imports them all,
-    /// `None` drops the import. The outcome comes from the next `tick`.
-    pub fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        let Some((job, merge)) = self.jobs.otio_merge.take() else {
-            return;
-        };
-        let event = match reuse_existing {
-            Some(reuse) => SessionEvent::OtioImported {
-                job,
-                result: self.merge_otio(merge, reuse),
-            },
+    /// `None` drops the import. Returns what was merged; the next `tick`
+    /// reports the outcome too, unless the project is replaced first.
+    pub fn finish_otio_import(
+        &mut self,
+        job: JobId,
+        reuse_existing: Option<bool>,
+    ) -> Option<OtioMerged> {
+        let (_, merge) = (self.jobs.otio_merge).take_if(|(waiting, _)| *waiting == job)?;
+        let merged = reuse_existing.map(|reuse| self.merge_otio(merge, reuse));
+        self.jobs.events.push(match merged.clone() {
+            Some(result) => SessionEvent::OtioImported { job, result },
             None => SessionEvent::OtioCancelled { job },
-        };
-        self.jobs.events.push(event);
+        });
+        merged
     }
 
     fn poll_otio(&mut self) {
@@ -795,7 +803,13 @@ impl Session {
     }
 }
 
-fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<OtioImport, String> {
+/// Once `cancel` is set it probes nothing more; the result is dropped anyway.
+fn read_otio(
+    path: &Path,
+    probed: &AtomicUsize,
+    total: &AtomicUsize,
+    cancel: &AtomicBool,
+) -> Result<OtioImport, String> {
     let value: serde_json::Value = std::fs::read_to_string(path)
         .map_err(vv_core::OtioError::from)
         .and_then(|text| Ok(serde_json::from_str(&text)?))
@@ -803,6 +817,9 @@ fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<O
     total.store(vv_core::media_url_count(&value), Ordering::Relaxed);
     let measure = |title: &vv_core::TitleParams| vv_render::text::title_metrics(title);
     let mut probe = |media_path: &Path| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
         let result = vv_media::probe_media(media_path)
             .map_err(|e| e.to_string())
             .map(|meta| (meta, vv_media::content_fingerprint(media_path).unwrap_or(0)));
@@ -813,3 +830,7 @@ fn read_otio(path: &Path, probed: &AtomicUsize, total: &AtomicUsize) -> Result<O
     vv_core::project_from_otio(&value, base_dir, &mut probe, Some(&measure))
         .map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+#[path = "tests/jobs.rs"]
+mod tests;

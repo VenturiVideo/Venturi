@@ -19,3 +19,7 @@ voiceover.no_input:
 voiceover.save_failed:
   en: "The recording could not be saved: %{error}"
   it: "Non è stato possibile salvare la registrazione: %{error}"
+
+voiceover.kept_as_file:
+  en: "The timeline or track being recorded was removed. The recording was kept in %{path}"
+  it: "La timeline o la traccia su cui si stava registrando è stata rimossa. La registrazione è stata conservata in %{path}"

@@ -4,6 +4,13 @@
 use super::*;
 use std::sync::Arc;
 
+fn persistence_error_text(e: &vv_core::PersistenceError) -> String {
+    match e {
+        vv_core::PersistenceError::AlreadyOpen => t!("project.already_open").into_owned(),
+        e => e.to_string(),
+    }
+}
+
 /// Linux dialog filters are case-sensitive globs, so `mp4` becomes `[mM][pP]4`
 /// to show `.MP4` (GoPro). macOS and Windows are already case-insensitive and
 /// do not take globs here.
@@ -128,7 +135,7 @@ impl VenturiApp {
             E::ImportStarted { job } if !self.is_agent_job(job) => self.import_warnings.clear(),
             E::ImportStarted { .. } => {}
             E::MediaAdded { job, media_id } => {
-                // An agent's undo can remove the media while the event is queued.
+                // An agent may have undone the import meanwhile.
                 let Some(item) = self.session.project.media_pool.get(media_id) else {
                     return;
                 };
@@ -160,7 +167,7 @@ impl VenturiApp {
                     self.media_pool_state.select_only(imported);
                 }
             }
-            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } => {}
+            E::OtioNeedsDecision { .. } | E::OtioCancelled { .. } | E::ImportCancelled { .. } => {}
             E::OtioImported { job, result } => {
                 let by_agent = self.is_agent_job(job);
                 self.apply_otio_merged(result, by_agent)
@@ -483,13 +490,16 @@ impl VenturiApp {
 
     pub(crate) fn save_project_to(&mut self, path: &Path) {
         self.store_view();
-        self.copy_library_media_into_project(path);
         match self.session.save_to(path) {
             Ok(()) => {
                 self.project_error = None;
+                self.copy_library_media_into_project(path);
                 self.remember_recent_project(path.to_path_buf());
             }
-            Err(e) => self.project_error = Some(t!("project.save_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.save_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 
@@ -650,8 +660,12 @@ impl VenturiApp {
 
     /// Completes the import waiting for the reuse-media dialog (`None`:
     /// cancelled).
-    pub(crate) fn finish_otio_import(&mut self, reuse_existing: Option<bool>) {
-        self.session.finish_otio_import(reuse_existing);
+    pub(crate) fn finish_otio_import(
+        &mut self,
+        job: vv_session::JobId,
+        reuse_existing: Option<bool>,
+    ) {
+        self.session.finish_otio_import(job, reuse_existing);
         self.process_session_events();
     }
 
@@ -667,10 +681,11 @@ impl VenturiApp {
             return;
         }
         self.import_warnings = result.warnings.iter().map(otio_warning_text).collect();
+        // An agent may have undone the import meanwhile.
         if let Some(&timeline_id) = result
             .timelines
-            .iter()
-            .find(|&&id| self.session.project.timelines.contains_key(id))
+            .first()
+            .filter(|&&id| self.session.project.timelines.contains_key(id))
         {
             self.open_timeline(timeline_id);
             self.spawn_render_ahead_if_needed(timeline_id);
@@ -678,19 +693,14 @@ impl VenturiApp {
     }
 
     pub(crate) fn show_otio_merge_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some((name, matches)) = self.session.otio_awaiting_decision() else {
+        let Some((job, name, matches)) = self.session.otio_awaiting_decision() else {
             return;
         };
         let name = name.to_owned();
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::new("otio_merge")).show(ui.ctx(), |ui| {
-            // None are left once the project is replaced meanwhile.
-            if matches > 0 {
-                ui.heading(t!("project.otio_media_exist"));
-                ui.label(t!("project.otio_media_exist_detail", count = matches));
-            } else {
-                ui.heading(t!("project.otio_import_confirm"));
-            }
+            ui.heading(t!("project.otio_media_exist"));
+            ui.label(t!("project.otio_media_exist_detail", count = matches));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
@@ -699,7 +709,7 @@ impl VenturiApp {
                 {
                     choice = Some(Some(false));
                 }
-                if matches > 0 && ui.button(t!("project.otio_use_existing")).clicked() {
+                if ui.button(t!("project.otio_use_existing")).clicked() {
                     choice = Some(Some(true));
                 }
                 if ui.button(t!("common.cancel")).clicked() {
@@ -711,7 +721,7 @@ impl VenturiApp {
             choice = Some(None);
         }
         if let Some(choice) = choice {
-            self.finish_otio_import(choice);
+            self.finish_otio_import(job, choice);
         }
     }
 
@@ -763,7 +773,10 @@ impl VenturiApp {
                 self.remember_recent_project(path);
                 self.reset_for_replaced_project();
             }
-            Err(e) => self.project_error = Some(t!("project.open_failed", error = e).into_owned()),
+            Err(e) => {
+                self.project_error =
+                    Some(t!("project.open_failed", error = persistence_error_text(&e)).into_owned())
+            }
         }
     }
 

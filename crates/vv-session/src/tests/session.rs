@@ -93,39 +93,6 @@ fn insert_whole(session: &mut Session, timeline: TimelineId, media: MediaId, sta
     .unwrap();
 }
 
-#[cfg(unix)]
-#[test]
-fn an_import_does_not_report_the_media_it_added_to_a_replaced_project() {
-    let dir = test_dir("import-replaced");
-    let a = clip_file(&dir, "a.mp4");
-    // Probing a pipe waits for a writer: the import is still running after `a`.
-    let pipe = dir.join("pipe.mp4");
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-    assert!(made.unwrap().success());
-    let mut session = Session::default();
-    session.import_media(vec![a, pipe.clone()]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while session.project.media_pool.is_empty() {
-        assert!(std::time::Instant::now() < deadline, "`a` never imported");
-        session.tick();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(session.is_importing());
-
-    session.new_project();
-    drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
-
-    let events = run_jobs(&mut session);
-    let Some(SessionEvent::ImportFinished {
-        imported, errors, ..
-    }) = events.last()
-    else {
-        panic!("{events:?}");
-    };
-    assert!(imported.is_empty());
-    assert_eq!(errors.len(), 1);
-}
-
 #[test]
 fn import_adds_the_media_in_order_and_reports_the_failures() {
     let dir = test_dir("import");
@@ -261,6 +228,7 @@ fn saving_and_opening_follow_the_unsaved_state() {
     session.save_to(&path).unwrap();
     assert!(!session.has_unsaved_changes());
     assert_eq!(session.path(), Some(path.as_path()));
+    drop(session);
 
     let mut reopened = Session::default();
     reopened.open(&path).unwrap();
@@ -459,7 +427,7 @@ fn otio_import_asks_before_reusing_media_with_the_same_name() {
     assert!(result.folder.is_some());
 
     let pool_len = source.project.media_pool.len();
-    source.import_otio(&otio).unwrap();
+    let job = source.import_otio(&otio).unwrap();
     assert!(
         source.import_otio(&otio).is_none(),
         "one OTIO import at a time"
@@ -469,8 +437,8 @@ fn otio_import_asks_before_reusing_media_with_the_same_name() {
         events.as_slice(),
         [SessionEvent::OtioNeedsDecision { .. }]
     ));
-    assert_eq!(source.otio_awaiting_decision(), Some(("edit", 1)));
-    source.finish_otio_import(Some(true));
+    assert_eq!(source.otio_awaiting_decision(), Some((job, "edit", 1)));
+    source.finish_otio_import(job, Some(true));
     let Some(SessionEvent::OtioImported { result, .. }) = source.tick().pop() else {
         panic!("the import ends at the next tick");
     };
@@ -650,174 +618,73 @@ fn a_dropped_folder_is_imported_into_matching_pool_folders() {
     assert!(session.project.folders.is_empty(), "undone with the import");
 }
 
-fn import_one(session: &mut Session, path: PathBuf) -> MediaId {
-    session.import_media(vec![path]);
-    run_jobs(session);
-    session.project.media_pool.keys().next().unwrap()
+#[test]
+fn an_import_does_not_land_in_the_next_project() {
+    let dir = test_dir("import-replaced");
+    let (a, b) = (clip_file(&dir, "a.mp4"), clip_file(&dir, "b.mp4"));
+    let mut session = Session::default();
+    let running = session.import_media(vec![a]);
+    let queued = session.import_media(vec![b]);
+
+    session.new_project();
+
+    assert!(!session.is_importing());
+    let cancelled: Vec<_> = run_jobs(&mut session)
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::ImportCancelled { job } => Some(job),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancelled, [running, queued]);
+    assert!(session.project.media_pool.is_empty());
+    assert!(!session.has_unsaved_changes());
 }
 
-fn relink_across_a_replacement(wait_for_outcome: bool) {
-    let dir = test_dir("relink-replaced");
+#[test]
+fn a_late_otio_decision_does_not_complete_the_next_projects_import() {
+    let dir = test_dir("otio-late-decision");
+    let a = clip_file(&dir, "a.mp4");
     let mut session = Session::default();
-    let media = import_one(&mut session, clip_file(&dir, "a.mp4"));
-    let moved = clip_file(&dir, "moved.mp4");
-    let mut other = Session::default();
-    let unrelated = import_one(&mut other, clip_file(&dir, "unrelated.mp4"));
-    assert_eq!(media, unrelated, "the ids must collide");
+    session.import_media(vec![a.clone()]);
+    run_jobs(&mut session);
+    let media = session.media_with_path(&a).unwrap();
+    let timeline = add_timeline(&mut session);
+    insert_whole(&mut session, timeline, media, 0);
+    let otio = dir.join("edit.otio");
+    vv_core::export_otio(&session.project, timeline, &otio, None).unwrap();
+    let old = session.import_otio(&otio).unwrap();
+    run_jobs(&mut session);
 
-    let (outcome_ready, ready) = std::sync::mpsc::channel();
-    session.set_waker(Waker::new(move || {
-        let _ = outcome_ready.send(());
-    }));
-    session
-        .relink(RelinkRequest::Chosen(vec![(media, moved, None)]))
-        .unwrap();
-    if wait_for_outcome {
-        ready
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .unwrap();
-    }
-    session.install_project(other.project, None);
+    session.replace_project(session.project.clone(), None);
+    let new = session.import_otio(&otio).unwrap();
+    run_jobs(&mut session);
+    session.finish_otio_import(old, Some(true));
+
+    assert!(session.tick().is_empty());
+    assert_eq!(session.otio_awaiting_decision(), Some((new, "edit", 1)));
+}
+
+#[test]
+fn a_relink_does_not_touch_the_next_project() {
+    let dir = test_dir("relink-replaced");
+    let (a, b) = (clip_file(&dir, "a.mp4"), clip_file(&dir, "b.mp4"));
+    let mut session = Session::default();
+    session.import_media(vec![a.clone()]);
+    run_jobs(&mut session);
+    let media = session.media_with_path(&a).unwrap();
+    session.relink(RelinkRequest::Chosen(vec![(media, b, None)]));
+
+    // The same ids mean other media in another project.
+    session.replace_project(session.project.clone(), None);
+
     let events = run_jobs(&mut session);
-
-    let path = &session.project.media_pool[unrelated].path;
-    assert_eq!(path, &dir.join("unrelated.mp4"));
-    assert!(!session.has_unsaved_changes());
     assert!(matches!(
-        events.as_slice(),
+        events[..],
         [SessionEvent::RelinkFinished {
             end: RelinkEnd::Cancelled,
             ..
         }]
     ));
-}
-
-#[test]
-fn a_running_relink_does_not_touch_a_replacement_project() {
-    relink_across_a_replacement(false);
-}
-
-#[test]
-fn a_relink_done_but_not_applied_does_not_touch_a_replacement_project() {
-    relink_across_a_replacement(true);
-}
-
-#[test]
-fn imports_going_on_in_a_replacement_project_do_not_use_its_folders() {
-    let dir = test_dir("folders-replaced");
-    let trees = ["Running", "Queued"].map(|name| {
-        let folder = dir.join(name);
-        std::fs::create_dir(&folder).unwrap();
-        clip_file(&folder, &format!("{name}.mp4"));
-        crate::MediaTree::scan(&[folder])
-    });
-    let mut replacement = Project::default();
-    let mut add = AddEntities::new(CommandLabel::ImportMedia);
-    for name in ["Unrelated 1", "Unrelated 2"] {
-        let name = name.into();
-        add.folder(
-            &mut replacement,
-            vv_core::MediaFolder { name, parent: None },
-        );
-    }
-    History::default().do_command(&mut replacement, Box::new(add));
-
-    let mut session = Session::default();
-    for tree in trees {
-        session.import_media_tree(tree, None);
-    }
-    let folders = |project: &Project| project.folders.keys().collect::<Vec<_>>();
-    assert_eq!(folders(&session.project), folders(&replacement));
-    session.install_project(replacement, None);
-    run_jobs(&mut session);
-
-    let pool = &session.project.media_pool;
-    assert_eq!(pool.len(), 2);
-    assert!(pool.values().all(|item| item.folder.is_none()));
-}
-
-/// A session asking whether to reuse its `a.mp4` for an `.otio`.
-fn awaiting_otio_decision(dir: &Path) -> Session {
-    let mut session = Session::default();
-    let media = import_one(&mut session, clip_file(dir, "a.mp4"));
-    let timeline = add_timeline(&mut session);
-    insert_whole(&mut session, timeline, media, 0);
-    let otio = dir.join("edit.otio");
-    vv_core::export_otio(&session.project, timeline, &otio, None).unwrap();
-    session.import_otio(&otio).unwrap();
-    run_jobs(&mut session);
-    assert_eq!(session.otio_awaiting_decision(), Some(("edit", 1)));
-    session
-}
-
-#[test]
-fn an_otio_import_does_not_reuse_unrelated_media_of_a_replacement_project() {
-    let dir = test_dir("otio-replaced");
-    let mut session = awaiting_otio_decision(&dir);
-    let mut other = Session::default();
-    import_one(&mut other, clip_file(&dir, "unrelated.mp4"));
-
-    session.install_project(other.project, None);
-    assert!(!session.has_unsaved_changes(), "nothing imported unasked");
-    assert_eq!(session.otio_awaiting_decision(), Some(("edit", 0)));
-    session.finish_otio_import(Some(true));
-    session.tick();
-
-    let a = dir.join("a.mp4");
-    assert!(
-        session.media_with_path(&a).is_some(),
-        "imported, not reused"
-    );
-    assert!(session.otio_awaiting_decision().is_none());
-}
-
-#[test]
-fn an_otio_import_asks_again_about_the_media_of_a_replacement_project() {
-    let dir = test_dir("otio-replaced-match");
-    let mut session = awaiting_otio_decision(&dir);
-    let mut other = Session::default();
-    import_one(&mut other, clip_file(&dir, "unrelated.mp4"));
-    other.import_media(vec![dir.join("a.mp4")]);
-    run_jobs(&mut other);
-    let reused = other.media_with_path(&dir.join("a.mp4")).unwrap();
-
-    session.install_project(other.project, None);
-    assert_eq!(session.otio_awaiting_decision(), Some(("edit", 1)));
-    session.finish_otio_import(Some(true));
-    let Some(SessionEvent::OtioImported { result, .. }) = session.tick().pop() else {
-        panic!("the import ends at the next tick");
-    };
-
-    let clip = &session.project.timelines[result.timelines[0]].tracks[0].clips[0];
-    assert!(matches!(clip.source, vv_core::ClipSource::Media(id) if id == reused));
-}
-
-#[test]
-fn an_otio_import_can_still_be_declined_in_a_replacement_project() {
-    let dir = test_dir("otio-replaced-cancel");
-    let mut session = awaiting_otio_decision(&dir);
-
-    session.new_project();
-    session.finish_otio_import(None);
-
-    assert!(matches!(
-        session.tick().as_slice(),
-        [SessionEvent::OtioCancelled { .. }]
-    ));
-    assert!(!session.has_unsaved_changes());
-    assert!(session.project.timelines.is_empty());
-}
-
-#[test]
-fn an_otio_import_into_a_replaced_project_is_not_reported_as_done() {
-    let dir = test_dir("otio-replaced-done");
-    let mut session = awaiting_otio_decision(&dir);
-
-    session.finish_otio_import(Some(false));
-    session.new_project();
-
-    assert!(matches!(
-        session.tick().as_slice(),
-        [SessionEvent::OtioCancelled { .. }]
-    ));
+    assert_eq!(session.project.media_pool[media].path, a);
 }

@@ -32,7 +32,7 @@ pub use otio::{
     MeasureTitle, OtioError, OtioImport, OtioWarning, TitleMetrics, export_otio, import_otio,
     media_url_count, project_from_otio,
 };
-pub use persistence::{PersistenceError, load_project, save_project};
+pub use persistence::{PersistenceError, load_project, resolve_links, save_project};
 pub use pool::{
     AddEntities, DeleteFolder, MoveFolder, RenameFolder, RenameTimeline, SetMediaFolder,
 };
