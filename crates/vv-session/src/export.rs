@@ -389,6 +389,7 @@ pub fn open_zero_copy(adapter_name: Option<&str>) -> Option<ZeroCopyDevice> {
         device_extensions: handles.device_extensions,
         features: handles.features.as_ptr(),
         graphics_family: handles.graphics_family,
+        compute_family: handles.compute_family,
         decode_family: handles.decode_family,
         encode_family: handles.encode_family,
         decode_video_caps: handles.decode_video_caps,

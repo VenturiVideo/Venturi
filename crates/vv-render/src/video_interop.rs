@@ -48,9 +48,12 @@ pub struct VulkanHandles {
     pub instance_extensions: Vec<&'static CStr>,
     pub device_extensions: Vec<&'static CStr>,
     pub features: Box<FeatureChain>,
-    /// wgpu's, with its single queue: FFmpeg's graphics, compute and
-    /// transfer work goes there too, under `lock_queue`.
+    /// wgpu's, with its single queue.
     pub graphics_family: u32,
+    /// For FFmpeg's compute and transfers, which it submits even just to
+    /// allocate a frame: eframe submits and presents on wgpu's queue without
+    /// `lock_queue`. `graphics_family` where the GPU has no other.
+    pub compute_family: u32,
     pub decode_family: u32,
     pub encode_family: Option<u32>,
     /// `VkVideoCodecOperationFlagsKHR` of the decode and encode families.
@@ -165,6 +168,25 @@ impl QueueLocks {
     }
 }
 
+fn separate_compute_family(families: &[vk::QueueFamilyProperties], graphics_family: u32) -> u32 {
+    let others = || {
+        (0..families.len() as u32).filter(|&i| {
+            i != graphics_family
+                && families[i as usize]
+                    .queue_flags
+                    .contains(vk::QueueFlags::COMPUTE)
+        })
+    };
+    others()
+        .find(|&i| {
+            !families[i as usize]
+                .queue_flags
+                .contains(vk::QueueFlags::GRAPHICS)
+        })
+        .or_else(|| others().next())
+        .unwrap_or(graphics_family)
+}
+
 /// Opens the adapter whose name contains `adapter_name` (else the default
 /// one) with Vulkan video decode. `None`, saying why on stderr, where it
 /// has none.
@@ -220,6 +242,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     let encode_video_caps = caps_of(encode_family);
     // wgpu always creates its queue on family 0.
     let graphics_family = 0;
+    let compute_family = separate_compute_family(&families, graphics_family);
 
     // FFmpeg uses the extension's image flags when the extension is there,
     // which are invalid without the feature.
@@ -235,7 +258,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         .filter(|e| supports(e))
         .filter(|&e| maintenance1 || e != ash::khr::video_maintenance1::NAME)
         .collect();
-    let extra_families: Vec<u32> = [Some(decode_family), encode_family]
+    let extra_families: Vec<u32> = [Some(compute_family), Some(decode_family), encode_family]
         .into_iter()
         .flatten()
         .collect();
@@ -323,6 +346,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
             device_extensions: enabled,
             features: FeatureChain::new(maintenance1),
             graphics_family,
+            compute_family,
             decode_family,
             encode_family,
             decode_video_caps,
@@ -1159,3 +1183,7 @@ impl Nv12Writer {
         unreachable!("no FrameImporter on macOS")
     }
 }
+
+#[cfg(test)]
+#[path = "tests/video_interop.rs"]
+mod tests;
