@@ -316,7 +316,6 @@ fn block(path: &Path) {
     std::fs::create_dir(path).unwrap();
 }
 
-/// Assets "0", "1", ... in no folder.
 fn library_with_assets(root: &Path, count: usize) -> Library {
     let (project, id) = project_with_file(&root.join("clip.mp4"), 1);
     for i in 0..count {
@@ -430,6 +429,25 @@ fn a_folder_stays_on_disk_when_its_content_cannot_move_out() {
     let library = reopen(library);
     assert!(library.folder(&folder).is_some());
     assert_eq!(library.assets[0].folder, None, "the other one moved");
+}
+
+#[test]
+fn a_shortcut_stays_with_its_preset_when_the_new_one_cannot_be_saved() {
+    let root = temp_root("shortcut_error");
+    let mut library = Library::open(root.to_path_buf());
+    let key = Shortcut::plain(egui::Key::Num1);
+    library.add_preset(preset("First", Some(key)));
+    let second = library.add_preset(preset("Second", None));
+    assert!(library.finish_writes().is_empty());
+    block(&preset_path(&root, &second));
+
+    library.update_preset(&second, |p| p.shortcut = Some(key));
+
+    let errors = library.finish_writes();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let library = reopen(library);
+    assert_eq!(library.presets.len(), 1);
+    assert_eq!(library.presets[0].1.shortcut, Some(key));
 }
 
 #[test]

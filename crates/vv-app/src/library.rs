@@ -129,7 +129,6 @@ struct PendingAsset {
 
 type Outcome = Result<(), String>;
 
-/// The new content of a JSON file.
 struct JsonFile {
     path: PathBuf,
     text: Result<String, String>,
@@ -176,7 +175,6 @@ impl Change {
     }
 }
 
-/// A change, and who waits for its outcome.
 type Queued = (Change, Option<mpsc::Sender<Outcome>>);
 
 /// The library's folder. Its JSON files change on one thread, in the order
@@ -630,10 +628,15 @@ impl Library {
                 }
             }
         }
-        for i in dirty {
-            let (id, preset) = &self.presets[i];
-            self.save(|root| vec![JsonFile::new(preset_path(root, id), preset)]);
-        }
+        // One change: if this preset cannot be written, the shortcut stays on
+        // disk with the one that had it.
+        self.save(|root| {
+            let file = |&i: &usize| {
+                let (id, preset) = &self.presets[i];
+                JsonFile::new(preset_path(root, id), preset)
+            };
+            dirty.iter().map(file).collect()
+        });
         self.presets
             .sort_by_cached_key(|(_, p)| p.name.to_lowercase());
     }
