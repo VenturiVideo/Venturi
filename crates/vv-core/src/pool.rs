@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -242,12 +243,70 @@ struct MediaUsage {
 
 type TimelineUsage = HashMap<MediaId, MediaUsage>;
 
+/// The part of a timeline that is on screen or heard.
+#[derive(PartialEq, Eq)]
+struct Seen {
+    /// Without the gaps between the frames a sped-up compound clip skips:
+    /// they would show as holes in the usage bars.
+    spans: Vec<(FrameIdx, FrameIdx)>,
+    /// The frames really shown, sorted and merged.
+    frames: Vec<(FrameIdx, FrameIdx)>,
+}
+
+impl Hash for Seen {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.spans.hash(state);
+        // Too many to hash them all on every repaint.
+        self.frames.len().hash(state);
+    }
+}
+
+impl Seen {
+    fn new(spans: Vec<(FrameIdx, FrameIdx)>, frames: Vec<(FrameIdx, FrameIdx)>) -> Self {
+        Self {
+            spans: merge_ranges(spans),
+            frames: merge_ranges(frames),
+        }
+    }
+
+    fn frames_in(&self, part: Range<FrameIdx>) -> impl Iterator<Item = Range<FrameIdx>> {
+        let first = self.frames.partition_point(|&(_, end)| end <= part.start);
+        self.frames[first..]
+            .iter()
+            .take_while(move |&&(start, _)| start < part.end)
+            .map(move |&(start, end)| start.max(part.start)..end.min(part.end))
+    }
+
+    fn shows(&self, part: Range<FrameIdx>) -> bool {
+        self.frames_in(part).next().is_some()
+    }
+
+    /// The source frames `clip` shows over `part`, mapped by `source_at`.
+    fn pictures(
+        &self,
+        clip: &Clip,
+        part: Range<FrameIdx>,
+        source_at: impl Fn(FrameIdx) -> FrameIdx,
+    ) -> Vec<(FrameIdx, FrameIdx)> {
+        let skips = clip.freeze.is_none() && clip.rate().num < clip.rate().den;
+        let mut pictures = Vec::new();
+        for shown in self.frames_in(part) {
+            if skips {
+                pictures.extend(shown.map(&source_at).map(|source| (source, source + 1)));
+            } else {
+                pictures.push((source_at(shown.start), source_at(shown.end - 1) + 1));
+            }
+        }
+        pictures
+    }
+}
+
 /// What the usage of a timeline depends on.
 #[derive(PartialEq, Eq, Hash)]
 struct UsageKey {
     timeline: TimelineId,
     kind: TrackKind,
-    seen: Vec<(FrameIdx, FrameIdx)>,
+    seen: Rc<Seen>,
     depth: usize,
     /// The timelines being walked that it leads back to, where a cycle is cut.
     cuts: Vec<TimelineId>,
@@ -272,26 +331,23 @@ impl<'a> UsageWalk<'a> {
             cache: HashMap::new(),
             groups: cycle_groups(project, timeline),
         };
-        walk.timeline(timeline, None, &[(FrameIdx::MIN, FrameIdx::MAX)])
+        let all = vec![(FrameIdx::MIN, FrameIdx::MAX)];
+        walk.timeline(timeline, None, &Seen::new(all.clone(), all))
     }
 
-    fn nested(
-        &mut self,
-        timeline: TimelineId,
-        kind: TrackKind,
-        seen: &[(FrameIdx, FrameIdx)],
-    ) -> Rc<TimelineUsage> {
+    fn nested(&mut self, timeline: TimelineId, kind: TrackKind, seen: Seen) -> Rc<TimelineUsage> {
+        let seen = Rc::new(seen);
         let key = UsageKey {
             timeline,
             kind,
-            seen: seen.to_vec(),
+            seen: seen.clone(),
             depth: self.path.len(),
             cuts: self.cuts(timeline),
         };
         if let Some(usage) = self.cache.get(&key) {
             return usage.clone();
         }
-        let usage = Rc::new(self.timeline(timeline, Some(kind), seen));
+        let usage = Rc::new(self.timeline(timeline, Some(kind), &seen));
         self.cache.insert(key, usage.clone());
         usage
     }
@@ -310,13 +366,13 @@ impl<'a> UsageWalk<'a> {
         cuts
     }
 
-    /// The media `timeline` shows within its frames `seen`, on the tracks of
+    /// The media `timeline` shows where it is `seen`, on the tracks of
     /// `kind` (`None`: all).
     fn timeline(
         &mut self,
         timeline: TimelineId,
         kind: Option<TrackKind>,
-        seen: &[(FrameIdx, FrameIdx)],
+        seen: &Seen,
     ) -> TimelineUsage {
         let mut total = TimelineUsage::new();
         if self.path.contains(&timeline) || self.path.len() > MAX_COMPOUND_DEPTH as usize {
@@ -343,30 +399,45 @@ impl<'a> UsageWalk<'a> {
                 let ClipSource::Media(media) = clip.source else {
                     continue;
                 };
-                let CrossingUsage { mut ranges, held } =
-                    crossed.remove(&clip.id).unwrap_or_default();
-                for &(from, to) in seen {
+                let nested = project.media_pool.get(media).and_then(|m| m.compound);
+                let CrossingUsage {
+                    mut ranges,
+                    mut pictures,
+                    held,
+                } = crossed.remove(&clip.id).unwrap_or_default();
+                for &(from, to) in &seen.spans {
                     let shown = clip.timeline_start.max(from)..clip.timeline_end().min(to);
-                    ranges.extend(subtract_ranges(shown, &held).into_iter().map(|part| {
-                        match track.kind {
-                            TrackKind::Audio => {
-                                let heard = clip.audio_frames_over(part);
-                                (heard.start, heard.end)
-                            }
-                            TrackKind::Video => (
-                                clip.picture_frame_at(part.start),
-                                clip.picture_frame_at(part.end - 1) + 1,
-                            ),
+                    for part in subtract_ranges(shown, &held) {
+                        if !seen.shows(part.clone()) {
+                            continue;
                         }
-                    }));
+                        if track.kind == TrackKind::Audio {
+                            let heard = clip.audio_frames_over(part);
+                            ranges.push((heard.start, heard.end));
+                            continue;
+                        }
+                        ranges.push((
+                            clip.picture_frame_at(part.start),
+                            clip.picture_frame_at(part.end - 1) + 1,
+                        ));
+                        if nested.is_some() {
+                            pictures
+                                .extend(seen.pictures(clip, part, |at| clip.picture_frame_at(at)));
+                        }
+                    }
                 }
                 if ranges.is_empty() {
                     continue;
                 }
-                if let Some(nested) = project.media_pool.get(media).and_then(|m| m.compound) {
-                    ranges = merge_ranges(ranges);
+                if let Some(nested) = nested {
+                    // The audio skips nothing, whatever its speed.
+                    let frames = match track.kind {
+                        TrackKind::Audio => ranges.clone(),
+                        TrackKind::Video => pictures,
+                    };
+                    let inside = Seen::new(ranges.clone(), frames);
                     // A compound clip plays only the nested tracks of its own kind.
-                    for (&media, inner) in self.nested(nested, track.kind, &ranges).iter() {
+                    for (&media, inner) in self.nested(nested, track.kind, inside).iter() {
                         let usage = total.entry(media).or_default();
                         usage.ranges.extend(&inner.ranges);
                         usage.uses.add(inner.uses);
@@ -443,17 +514,15 @@ fn nested_timelines(project: &Project, timeline: TimelineId) -> HashSet<Timeline
 struct CrossingUsage {
     /// Source frames shown past the trim, or held by a Smooth Cut.
     ranges: Vec<(FrameIdx, FrameIdx)>,
+    /// Those of `ranges` really shown, see [`Seen`].
+    pictures: Vec<(FrameIdx, FrameIdx)>,
     /// Timeline frames where a Smooth Cut holds a frame instead of playing.
     held: Vec<Range<FrameIdx>>,
 }
 
-/// What the crossing transitions of `track` show of their clips, within its
-/// frames `seen`, held on the edges of the media.
-fn crossing_usage(
-    project: &Project,
-    track: &Track,
-    seen: &[(FrameIdx, FrameIdx)],
-) -> HashMap<ClipId, CrossingUsage> {
+/// What the crossing transitions of `track` show of their clips, where it is
+/// `seen`, held on the edges of the media.
+fn crossing_usage(project: &Project, track: &Track, seen: &Seen) -> HashMap<ClipId, CrossingUsage> {
     let mut usage: HashMap<ClipId, CrossingUsage> = HashMap::new();
     let mut windows = Vec::new();
     // The audio mix ignores the crossings.
@@ -481,9 +550,7 @@ fn crossing_usage(
         }
         if crossing.transition.kind == TransitionKind::SmoothCut {
             let held = subtract_ranges(start..end, &windows[..hidden]);
-            let shown = held
-                .iter()
-                .any(|h| seen.iter().any(|&(from, to)| h.start < to && from < h.end));
+            let shown = held.iter().any(|h| seen.shows(h.clone()));
             for (clip, frame) in [(left, window.start), (right, window.end - 1)] {
                 let clip_usage = usage.entry(clip.id).or_default();
                 clip_usage.held.extend(held.iter().cloned());
@@ -491,6 +558,7 @@ fn crossing_usage(
                     let last = media_duration(project, clip).max(1) - 1;
                     let source = clip.picture_frame_at(frame).clamp(0, last);
                     clip_usage.ranges.push((source, source + 1));
+                    clip_usage.pictures.push((source, source + 1));
                 }
             }
             continue;
@@ -502,20 +570,22 @@ fn crossing_usage(
             }
             let source_at = |frame| clip.picture_frame_at(frame).clamp(0, duration - 1);
             for part in subtract_ranges(borrowed, &windows[..hidden]) {
-                for &(from, to) in seen {
+                for &(from, to) in &seen.spans {
                     let (start, end) = (part.start.max(from), part.end.min(to));
-                    if start >= end {
+                    if start >= end || !seen.shows(start..end) {
                         continue;
                     }
                     // At the cut, one frame inside the trim: at speeds over 1x a
                     // gap would show there.
                     let first = (start - FrameIdx::from(start == cut)).max(from);
                     let last = (end - FrameIdx::from(end != cut)).min(to - 1);
-                    usage
-                        .entry(clip.id)
-                        .or_default()
+                    let clip_usage = usage.entry(clip.id).or_default();
+                    clip_usage
                         .ranges
                         .push((source_at(first), source_at(last) + 1));
+                    clip_usage
+                        .pictures
+                        .extend(seen.pictures(clip, start..end, source_at));
                 }
             }
         }
