@@ -32,6 +32,19 @@ pub struct LinkGroupId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ClipId(pub u64);
 
+/// Follows a track while its index shifts. Not saved: a loaded track gets
+/// a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackId(u64);
+
+impl TrackId {
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        Self(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// Unique within its timeline, see `Timeline::alloc_marker_id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MarkerId(pub u64);
@@ -57,6 +70,14 @@ impl Marker {
 
     pub fn end(&self) -> FrameIdx {
         self.start + self.duration
+    }
+
+    /// Moved by `delta`, stopping at frame 0.
+    pub fn shifted(&self, delta: FrameIdx) -> Self {
+        Self {
+            start: (self.start + delta).max(0),
+            ..self.clone()
+        }
     }
 }
 
@@ -2545,10 +2566,12 @@ pub enum AudioEffectKind {
     Equalizer(Equalizer),
     Vst3(Vst3Effect),
     Limiter(Limiter),
+    /// Measures what reaches it and lets it through untouched.
+    LoudnessMeter(LoudnessMeter),
 }
 
 impl AudioEffectKind {
-    pub const ALL: [AudioEffectKind; 5] = [
+    pub const ALL: [AudioEffectKind; 6] = [
         AudioEffectKind::Normalize {
             target_db: NORMALIZE_TARGET_DEFAULT,
             mode: NormalizeMode::SamplePeak,
@@ -2559,6 +2582,7 @@ impl AudioEffectKind {
         AudioEffectKind::Equalizer(Equalizer::DEFAULT),
         AudioEffectKind::Limiter(Limiter::DEFAULT),
         AudioEffectKind::Mono,
+        AudioEffectKind::LoudnessMeter(LoudnessMeter::DEFAULT),
     ];
 }
 
@@ -2647,6 +2671,22 @@ impl Limiter {
     };
     pub const CEILING_RANGE_DB: (f32, f32) = (-12.0, 0.0);
     pub const RELEASE_RANGE_MS: (f32, f32) = (10.0, 1000.0);
+}
+
+/// What the readings of a loudness meter are compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessMeter {
+    pub target_lufs: f32,
+    pub peak_limit_db: f32,
+}
+
+impl LoudnessMeter {
+    pub const DEFAULT: Self = Self {
+        target_lufs: -14.0,
+        peak_limit_db: -1.0,
+    };
+    /// Around the target, still on it.
+    pub const TOLERANCE_LU: f32 = 1.0;
 }
 
 /// Three bands split at `crossovers_hz`, each with its own compressor.
@@ -2767,6 +2807,8 @@ pub enum SetLevel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(skip, default = "TrackId::fresh")]
+    pub id: TrackId,
     pub kind: TrackKind,
     /// Always sorted by `timeline_start`, never overlapping.
     pub clips: Vec<Clip>,
@@ -2804,6 +2846,7 @@ pub struct Track {
 impl Track {
     pub fn new(kind: TrackKind) -> Self {
         Self {
+            id: TrackId::fresh(),
             kind,
             clips: Vec::new(),
             muted: false,

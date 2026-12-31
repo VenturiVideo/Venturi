@@ -52,6 +52,10 @@ project.open_failed:
   en: "Could not open the project: %{error}"
   it: "Apertura fallita: %{error}"
 
+project.already_open:
+  en: "it is already open in another Venturi window or in use by an AI agent"
+  it: "è già aperto in un'altra finestra di Venturi o in uso da un agente AI"
+
 project.otio_importing:
   en: "Importing OTIO timeline…"
   it: "Importazione timeline OTIO…"

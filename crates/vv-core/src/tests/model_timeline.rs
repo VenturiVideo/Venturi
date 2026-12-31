@@ -23,6 +23,7 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
         resolution: (1920, 1080),
         tracks: vec![
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(0, 30, 1)],
                 muted: false,
@@ -33,6 +34,7 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
                 armed: Default::default(),
             },
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(10, 10, 2)],
                 muted: false,
@@ -69,6 +71,7 @@ fn active_video_clip_at_prefers_the_topmost_video_track_where_it_has_a_clip() {
 #[test]
 fn active_video_clip_at_skips_what_is_not_composited() {
     let track = |clip: Clip, muted: bool| Track {
+        id: crate::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip],
         muted,
@@ -108,6 +111,7 @@ fn active_video_clips_at_returns_every_covering_track_bottom_to_top() {
         resolution: (1920, 1080),
         tracks: vec![
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(0, 30, 1)],
                 muted: false,
@@ -118,6 +122,7 @@ fn active_video_clips_at_returns_every_covering_track_bottom_to_top() {
                 armed: Default::default(),
             },
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(10, 10, 2)],
                 muted: false,
@@ -158,6 +163,7 @@ fn active_video_clip_at_ignores_audio_tracks() {
         resolution: (1920, 1080),
         tracks: vec![
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(0, 10, 1)],
                 muted: false,
@@ -168,6 +174,7 @@ fn active_video_clip_at_ignores_audio_tracks() {
                 armed: Default::default(),
             },
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Audio,
                 clips: vec![clip_at(0, 10, 2)],
                 muted: false,
@@ -227,6 +234,7 @@ fn total_frames_is_the_furthest_clip_end_across_tracks() {
         resolution: (1920, 1080),
         tracks: vec![
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![clip_at(0, 10, 1)],
                 muted: false,
@@ -237,6 +245,7 @@ fn total_frames_is_the_furthest_clip_end_across_tracks() {
                 armed: Default::default(),
             },
             Track {
+                id: crate::TrackId::fresh(),
                 kind: TrackKind::Audio,
                 clips: vec![clip_at(15, 10, 2)], // ends at 25, later than the video one
                 muted: false,
@@ -386,6 +395,7 @@ fn refresh_clip_rates_conforms_a_clip_loaded_without_a_rate() {
         fps: Rational::new(60, 1),
         resolution: (1920, 1080),
         tracks: vec![Track {
+            id: crate::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![clip, media_clip_at(Rational::one(), 0, 10, 2000)],
             muted: false,
