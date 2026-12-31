@@ -206,6 +206,7 @@ impl TimelineAudio {
         if !buffers_arrived && !content_changed {
             return;
         }
+        let same_timeline = matches!(self.synced, Some((synced, _)) if synced == timeline_id);
         self.synced = Some((timeline_id, generation));
         self.synced_media = None;
         if self.mixer.is_none() {
@@ -219,6 +220,9 @@ impl TimelineAudio {
         let mut mix =
             MixSnapshot::from_timeline(project, timeline, rate, channels, &mut self.buffers);
         mix.meters.keep_spectra_of(&self.mix.meters);
+        if same_timeline {
+            mix.keep_loudness_of(&self.mix);
+        }
         self.mix = Arc::new(mix);
         self.buffers.sweep_unused();
         self.buffers.send_jobs(project);

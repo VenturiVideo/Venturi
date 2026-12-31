@@ -1,27 +1,30 @@
-use super::{FrameImporter, GpuYuvFrame, POOLED_PLANES};
+use super::*;
+
+fn compute_family_of(flags: &[vk::QueueFlags]) -> u32 {
+    let families: Vec<_> = flags
+        .iter()
+        .map(|&f| vk::QueueFamilyProperties::default().queue_flags(f))
+        .collect();
+    separate_compute_family(&families, 0)
+}
+
+const UNIVERSAL: vk::QueueFlags =
+    vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw());
 
 #[test]
-#[ignore = "requires a Vulkan video device"]
-fn a_full_import_pool_reuses_planes_after_a_size_change() {
-    let device = super::open(None).unwrap();
-    let importer = FrameImporter::new(&device);
-    let frame = |width| GpuYuvFrame {
-        planes: Some(importer.planes(width, 64)),
-        pool: importer.pool.clone(),
-        matrix: vv_core::ColorMatrix::Bt709,
-        full_range: false,
-    };
-    let batch: Vec<_> = (0..POOLED_PLANES).map(|_| frame(128)).collect();
-    drop(batch);
-    assert_eq!(importer.pool.lock().unwrap().len(), POOLED_PLANES);
+fn a_compute_only_family_is_preferred() {
+    let families = [UNIVERSAL, UNIVERSAL, vk::QueueFlags::COMPUTE];
+    assert_eq!(compute_family_of(&families), 2);
+}
 
-    let smaller = frame(64);
-    let y = smaller.y().clone();
-    let uv = smaller.uv().clone();
-    drop(smaller);
-    assert_eq!(importer.pool.lock().unwrap().len(), POOLED_PLANES);
+#[test]
+fn another_graphics_family_still_keeps_compute_off_the_ui_queue() {
+    let families = [UNIVERSAL, vk::QueueFlags::TRANSFER, UNIVERSAL];
+    assert_eq!(compute_family_of(&families), 2);
+}
 
-    let next = frame(64);
-    assert_eq!(next.y(), &y);
-    assert_eq!(next.uv(), &uv);
+#[test]
+fn the_graphics_family_is_the_last_resort() {
+    let families = [UNIVERSAL, vk::QueueFlags::TRANSFER];
+    assert_eq!(compute_family_of(&families), 0);
 }

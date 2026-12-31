@@ -183,6 +183,7 @@ fn custom_export_encodes_the_requested_dimensions_and_black_bars() {
     let dir = TempDir::new("vv-custom-export");
     let mut project = Project::default();
     let mut timeline = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 0, 2, red())],
         muted: false,
@@ -297,6 +298,7 @@ fn blue() -> Rgba {
 fn render_video_frame_returns_black_in_a_gap() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -316,6 +318,7 @@ fn render_video_frame_returns_black_in_a_gap() {
 fn render_video_frame_reads_solid_color_at_the_clips_source_frame() {
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![solid_color_clip(1, 10, 5, red())],
         muted: false,
@@ -343,6 +346,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (2, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 10, red())],
             muted: false,
@@ -382,6 +386,7 @@ fn render_video_frame_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -440,6 +445,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -479,6 +485,7 @@ fn the_decoders_of_nested_clips_stay_open_between_frames() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![compound_clip],
         muted: false,
@@ -516,6 +523,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
         fps: vv_core::Rational::new(25, 1),
         resolution: (4, 2),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![nested_clip],
             muted: false,
@@ -556,6 +564,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -566,6 +575,7 @@ fn render_video_frame_lets_the_track_below_show_through_the_compound_clips_empty
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![compound_clip],
             muted: false,
@@ -637,6 +647,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
     );
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(3, 0, 10, blue())],
             muted: false,
@@ -647,6 +658,7 @@ fn render_video_frame_lets_the_track_below_show_through_a_transparent_png() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![png_clip],
             muted: false,
@@ -683,6 +695,7 @@ fn render_video_frame_applies_the_transform_to_a_solid_color_clip() {
         ..Default::default()
     });
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![clip],
         muted: false,
@@ -726,6 +739,7 @@ fn render_video_frame_fails_loudly_when_the_clip_references_a_missing_media() {
     };
     let project = Project::default();
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Video,
         clips: vec![Clip::from_source_range(
             ClipId(1),
@@ -755,6 +769,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 30, red())],
             muted: false,
@@ -765,6 +780,7 @@ fn render_video_frame_prefers_the_topmost_video_track() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(2, 10, 10, blue())],
             muted: false,
@@ -798,6 +814,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
     let project = Project::default();
     let tl = timeline_with(vec![
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Video,
             clips: vec![solid_color_clip(1, 0, 25, red())],
             muted: false,
@@ -808,6 +825,7 @@ fn mix_audio_track_is_silence_when_no_audio_track_has_clips() {
             armed: Default::default(),
         },
         Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![],
             muted: false,
@@ -876,6 +894,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         fps: vv_core::Rational::new(25, 1),
         resolution: (1, 1),
         tracks: vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![real_clip],
             muted: false,
@@ -916,6 +935,7 @@ fn mix_audio_track_recurses_into_a_compound_clips_nested_timeline() {
         vv_core::Rational::one(),
     );
     let tl = timeline_with(vec![Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips: vec![compound_clip],
         muted: false,
@@ -999,6 +1019,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
         resolution: (64, 48),
         tracks: vec![
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Video,
                 clips: vec![
                     solid_color_clip(10, 0, FLASH_FRAME, black()),
@@ -1012,6 +1033,7 @@ fn export_keeps_video_and_audio_frame_accurate_at_a_fractional_ntsc_fps() {
                 armed: Default::default(),
             },
             Track {
+                id: vv_core::TrackId::fresh(),
                 kind: TrackKind::Audio,
                 clips: vec![beep_clip],
                 muted: false,
@@ -1164,6 +1186,7 @@ fn mix_audio_track_plays_a_faster_clip_with_or_without_its_pitch() {
         );
         clip.pitch_correction = pitch_correction;
         let tl = timeline_with(vec![Track {
+            id: vv_core::TrackId::fresh(),
             kind: TrackKind::Audio,
             clips: vec![clip],
             muted: false,
@@ -1252,6 +1275,7 @@ fn mix_audio_track_of_a_range_is_the_same_part_of_the_whole_mix() {
         vv_core::Rational::new(3, 2),
     );
     let track = |clips| Track {
+        id: vv_core::TrackId::fresh(),
         kind: TrackKind::Audio,
         clips,
         muted: false,
@@ -1731,6 +1755,59 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     }
 }
 
+#[test]
+#[ignore = "requires a Vulkan video device"]
+fn a_full_import_pool_reuses_planes_after_a_size_change() {
+    let dir = TempDir::new("vv-import-pool");
+    let shared = open_zero_copy(None).unwrap();
+    let decode = |size| {
+        let path = dir.join(format!("{size}.mp4"));
+        vv_media::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=size={size}"),
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+            ],
+            &path,
+        );
+        let mut decoder = vv_media::Decoder::open_with(
+            &path,
+            std::slice::from_ref(&shared.decoder),
+            vv_media::HwPriority::Normal,
+        )
+        .unwrap();
+        decoder.set_keep_on_gpu(true);
+        let (_, vv_media::DecodedFrame::Gpu(frame)) = decoder.next_any_frame().unwrap().unwrap()
+        else {
+            panic!("expected a Vulkan frame");
+        };
+        frame
+    };
+    let large = decode("320x192");
+    let small = decode("160x96");
+    let batch: Vec<_> = (0..8)
+        .map(|_| import(&shared.importer, &large).unwrap())
+        .collect();
+    drop(batch);
+
+    let first = import(&shared.importer, &small).unwrap();
+    let y = first.y().clone();
+    let uv = first.uv().clone();
+    drop(first);
+    let next = import(&shared.importer, &small).unwrap();
+    shared
+        .device
+        .poll(vv_render::wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert_eq!(next.y(), &y);
+    assert_eq!(next.uv(), &uv);
+}
+
 /// A shared decoder of another device already in the list is dropped: its
 /// frames are not this importer's to copy.
 #[test]
@@ -1745,6 +1822,45 @@ fn zero_copy_setup_drops_another_devices_shared_decoder() {
     assert_eq!(hw.len(), 1);
     assert!(matches!(hw[0], vv_media::HwDevice::VulkanShared(_)));
     assert_ne!(hw[0], foreign);
+}
+
+/// eframe uses wgpu's queue without its lock, so decoding must never need it.
+/// Skipped where the GPU has no other queue for compute or for video decode.
+#[test]
+fn preview_decode_stays_off_the_ui_queue() {
+    let separate = vv_render::video_interop::open(None).is_some_and(|v| {
+        ![v.handles.compute_family, v.handles.decode_family].contains(&v.handles.graphics_family)
+    });
+    if !separate {
+        eprintln!("no zero-copy decode off the UI's queue here: skipped");
+        return;
+    }
+    let Some(shared) = open_zero_copy(None) else {
+        eprintln!("zero-copy decode unavailable here: skipped");
+        return;
+    };
+    let clip = bench_clips().remove(0);
+    let device = shared.decoder.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // wgpu's queue is always the first of family 0.
+    shared.importer.queue_locks.lock(0, 0);
+    let decoding = std::thread::spawn(move || {
+        let mut decoder =
+            vv_media::Decoder::open_with(&clip, &[device], vv_media::HwPriority::Normal).unwrap();
+        decoder.set_keep_on_gpu(true);
+        let on_gpu = (0..10).all(|_| {
+            matches!(
+                decoder.next_any_frame(),
+                Ok(Some((_, vv_media::DecodedFrame::Gpu(_))))
+            )
+        });
+        let _ = tx.send(on_gpu);
+    });
+    let decoded = rx.recv_timeout(std::time::Duration::from_secs(10));
+    shared.importer.queue_locks.unlock(0, 0);
+    // Before the join, which would hang on a stalled decoder.
+    assert_eq!(decoded, Ok(true));
+    decoding.join().unwrap();
 }
 
 /// The whole export, its threads included, writes the same video with

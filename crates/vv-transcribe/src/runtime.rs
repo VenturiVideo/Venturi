@@ -34,7 +34,11 @@ fn build_environment() -> Result<Environment, String> {
 /// A session builder, on the GPU backend the crate was built with if `gpu`.
 pub(crate) fn builder(gpu: bool) -> Result<SessionBuilder, String> {
     let env = environment()?;
-    let builder = Session::builder(env).map_err(|e| e.to_string())?;
+    // Every session has a thread per core: spinning between the decoder's
+    // tiny steps, they would keep the whole CPU busy for nothing.
+    let builder = Session::builder(env)
+        .and_then(|b| Ok(b.with_intra_op_spinning(false)?))
+        .map_err(|e| e.to_string())?;
     if !gpu {
         return Ok(builder);
     }
