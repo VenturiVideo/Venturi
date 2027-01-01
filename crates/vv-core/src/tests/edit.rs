@@ -874,7 +874,7 @@ fn cutting_an_unlinked_right_half_spares_the_former_partner() {
     let before = snapshot(&project, tl);
 
     // The first range splits the video but only trims the audio.
-    let ranges = [(0, 10, 20), (0, 50, 60), (1, 200, 210)];
+    let ranges = [(0, 10, 20), (1, 10, 20), (0, 50, 60)];
     let mut commands = Vec::new();
     crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
     history.do_command(
@@ -913,6 +913,29 @@ fn a_linked_clip_away_from_the_range_is_not_touched() {
 
     assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
     assert_eq!(spans(&project, tl, 1), [(200, 300, 0)]);
+}
+
+#[test]
+fn a_range_does_not_cut_a_linked_clip_on_another_track() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 0, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let mut commands = Vec::new();
+    let ranges = [(0, 10, 20), (1, 50, 60)];
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(spans(&project, tl, 1), [(0, 50, 0), (60, 100, 60)]);
 }
 
 #[test]

@@ -3052,8 +3052,9 @@ fn resolve_overlap(
 
 /// Appends the commands freeing the stretches in `ranges` (track, start, end):
 /// the clips underneath are shortened, split or removed, never left
-/// overlapping. If a cut splits several members of the same group across the
-/// tracks involved, their right halves get relinked.
+/// overlapping. Each track is cut only by its own ranges: the members of a
+/// group cut by the same stretch on several tracks get their right halves
+/// relinked.
 pub fn make_room_for_ranges(
     project: &mut Project,
     timeline_id: TimelineId,
@@ -3095,7 +3096,9 @@ pub fn make_room_for_ranges(
         {
             let (cut, untouched): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| {
                 (p.track_index, p.id) == (track_index, hit.id)
-                    || (hit.group.is_some() && p.group == hit.group)
+                    || (hit.group.is_some()
+                        && p.group == hit.group
+                        && ranges.contains(&(p.track_index, new_start, new_end)))
             });
             pieces = untouched;
             let mut rights: Vec<Piece> = Vec::new();
