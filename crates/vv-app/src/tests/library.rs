@@ -54,6 +54,12 @@ fn asset(id: &str, name: &str, payload: ClipboardPayload) -> Asset {
     }
 }
 
+fn store_asset(root: &Path, asset: Asset) -> Result<Asset, String> {
+    let asset = copy_files(root, asset)?;
+    asset.file(root).write()?;
+    Ok(asset)
+}
+
 #[test]
 fn an_asset_copies_its_file_and_survives_a_reopen() {
     let root = temp_root("asset");
@@ -429,6 +435,61 @@ fn a_folder_stays_on_disk_when_its_content_cannot_move_out() {
     let library = reopen(library);
     assert!(library.folder(&folder).is_some());
     assert_eq!(library.assets[0].folder, None, "the other one moved");
+}
+
+#[test]
+fn an_asset_copied_into_a_folder_removed_meanwhile_moves_up() {
+    let root = temp_root("pending_folder");
+    let (project, id) = project_with_file(&root.join("clip.mp4"), 1);
+    let mut library = Library::open(root.to_path_buf());
+    let outer = library.add_folder("Outer".into(), None);
+    let inner = library.add_folder("Inner".into(), Some(outer.clone()));
+    let mut copied = copy_files(&root, asset("a", "A", payload(&project, id))).unwrap();
+    copied.folder = Some(inner.clone());
+    let (tx, done) = mpsc::channel();
+    library.pending.push(PendingAsset {
+        name: copied.name.clone(),
+        folder: copied.folder.clone(),
+        done,
+    });
+    tx.send(Ok(Some(copied))).unwrap();
+
+    library.remove_folder(&inner);
+
+    assert!(library.finish_writes().is_empty());
+    let library = reopen(library);
+    assert!(library.folder(&inner).is_none());
+    assert_eq!(library.assets[0].folder, Some(outer));
+}
+
+#[test]
+fn a_copied_asset_is_saved_after_its_folder() {
+    let root = temp_root("asset_order");
+    let (project, id) = project_with_file(&root.join("clip.mp4"), 1);
+    let mut library = Library::open(root.to_path_buf());
+    let (tx, queued) = mpsc::channel();
+    library.disk.as_mut().unwrap().worker = Worker::spawn(move |changes| {
+        for (change, _) in changes {
+            tx.send(change).unwrap();
+        }
+    });
+
+    let folder = library.add_folder("Folder".into(), None);
+    library.add_asset("A".into(), Some(folder), payload(&project, id));
+    wait_for_pending(&mut library);
+
+    let asset = asset_path(&root, &library.assets[0].id);
+    assert!(!asset.exists(), "written outside the queue");
+    drop(library);
+    let written: Vec<PathBuf> = queued
+        .iter()
+        .flat_map(|change| match change {
+            Change::Write(files) => files,
+            Change::Remove(_) => unreachable!(),
+        })
+        .map(|file| file.path)
+        .collect();
+    assert_eq!(written, [root.join("folders.json"), asset]);
 }
 
 #[test]

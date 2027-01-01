@@ -123,6 +123,8 @@ impl AttributePreset {
 /// An asset whose files are still being copied.
 struct PendingAsset {
     name: String,
+    /// Where it will go: its folder can be removed meanwhile.
+    folder: Option<String>,
     /// `Ok(None)`: the file was already there, nothing added.
     done: mpsc::Receiver<Result<Option<Asset>, String>>,
 }
@@ -291,17 +293,17 @@ impl Library {
         let asset = Asset {
             id: new_id(),
             name: name.clone(),
-            folder,
+            folder: folder.clone(),
             payload,
         };
         std::thread::spawn(move || {
             let result = match root {
-                Some(root) => store_asset(&root, asset),
+                Some(root) => copy_files(&root, asset),
                 None => Ok(asset),
             };
             let _ = tx.send(result.map(Some));
         });
-        self.pending.push(PendingAsset { name, done });
+        self.pending.push(PendingAsset { name, folder, done });
     }
 
     /// Each media file of `tree` becomes an asset in `parent`, its folders
@@ -341,11 +343,12 @@ impl Library {
         let mut jobs = Vec::with_capacity(tree.files.len());
         for (path, inside) in tree.files {
             let (tx, done) = mpsc::channel();
+            let folder = inside.map(|i| ids[i].clone()).or_else(|| parent.clone());
             self.pending.push(PendingAsset {
                 name: vv_session::file_label(&path),
+                folder: folder.clone(),
                 done,
             });
-            let folder = inside.map(|i| ids[i].clone()).or_else(|| parent.clone());
             jobs.push((path, folder, tx));
         }
         let root = self.root().map(Path::to_owned);
@@ -360,7 +363,7 @@ impl Library {
                         return Ok(None);
                     }
                     match &root {
-                        Some(root) => store_asset(root, asset).map(Some),
+                        Some(root) => copy_files(root, asset).map(Some),
                         None => Ok(Some(asset)),
                     }
                 });
@@ -372,7 +375,8 @@ impl Library {
 
     /// Whether changes are still on their way to the disk.
     pub fn is_saving(&self) -> bool {
-        self.disk.as_ref().is_some_and(|d| d.unwritten.get() > 0)
+        // A finished copy is saved by the next `poll`.
+        !self.pending.is_empty() || self.disk.as_ref().is_some_and(|d| d.unwritten.get() > 0)
     }
 
     /// Collects the finished copies and writes; returns the errors.
@@ -390,7 +394,12 @@ impl Library {
                 Ok(result) => {
                     let pending = self.pending.remove(i);
                     match result {
-                        Ok(Some(asset)) => self.insert_asset(asset),
+                        Ok(Some(mut asset)) => {
+                            asset.folder = pending.folder;
+                            // Queued behind the folder it refers to.
+                            self.save_asset(&asset);
+                            self.insert_asset(asset);
+                        }
                         Ok(None) => {}
                         Err(e) => errors.push(format!("{}: {e}", pending.name)),
                     }
@@ -404,13 +413,16 @@ impl Library {
         errors
     }
 
-    /// Waits for the queued writes; returns their errors.
+    /// Collects the finished copies and waits for the queued writes; returns
+    /// the errors.
     pub fn finish_writes(&mut self) -> Vec<String> {
-        self.disk.as_ref().map_or_else(Vec::new, |disk| {
+        let mut errors = self.poll();
+        if let Some(disk) = &self.disk {
             let unwritten = disk.unwritten.take();
             let outcomes = disk.written.iter().take(unwritten);
-            outcomes.filter_map(Result::err).collect()
-        })
+            errors.extend(outcomes.filter_map(Result::err));
+        }
+        errors
     }
 
     fn insert_asset(&mut self, asset: Asset) {
@@ -538,6 +550,11 @@ impl Library {
                 folder.parent = removed.parent.clone();
             }
         }
+        for pending in &mut self.pending {
+            if pending.folder.as_deref() == Some(id) {
+                pending.folder = removed.parent.clone();
+            }
+        }
         let contained: Vec<String> = self
             .assets
             .iter()
@@ -650,8 +667,6 @@ impl Library {
     }
 }
 
-/// Copies each file into `media/`. A missing file fails the whole asset:
-/// stored, it would only come back offline.
 /// An asset of the media file at `path`, not copied yet.
 fn file_asset(
     path: &Path,
@@ -676,7 +691,9 @@ fn file_asset(
     })
 }
 
-fn store_asset(root: &Path, mut asset: Asset) -> Result<Asset, String> {
+/// Copies each file into `media/`. A missing file fails the whole asset:
+/// stored, it would only come back offline.
+fn copy_files(root: &Path, mut asset: Asset) -> Result<Asset, String> {
     let media_dir = root.join("media");
     for item in asset.payload.files_mut() {
         if !item.path.is_file() {
@@ -686,7 +703,6 @@ fn store_asset(root: &Path, mut asset: Asset) -> Result<Asset, String> {
             item.path = copy_to_media(&media_dir, &item.path, item.content_hash)?;
         }
     }
-    asset.file(root).write()?;
     Ok(asset)
 }
 

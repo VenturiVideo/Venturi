@@ -378,10 +378,6 @@ impl VenturiApp {
                 ui.label(t!("library.copying", name = name));
             });
         }
-        if self.library.pending().next().is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(200));
-        }
         let pool = &mut self.library_ui.pool;
         let checked = &mut self.library_ui.offline;
         checked.retain(|id, _| self.library.assets.iter().any(|a| a.id == *id));
