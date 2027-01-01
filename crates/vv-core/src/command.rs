@@ -3052,9 +3052,9 @@ fn resolve_overlap(
 
 /// Appends the commands freeing the stretches in `ranges` (track, start, end):
 /// the clips underneath are shortened, split or removed, never left
-/// overlapping. Each track is cut only by its own ranges: the members of a
-/// group cut by the same stretch on several tracks get their right halves
-/// relinked.
+/// overlapping. Each track is cut only by its own ranges. When a cut splits a
+/// linked clip, its right half is linked with the right halves of the members
+/// cut by the same stretch and with the members lying right of the cut.
 pub fn make_room_for_ranges(
     project: &mut Project,
     timeline_id: TimelineId,
@@ -3065,15 +3065,18 @@ pub fn make_room_for_ranges(
     let range_tracks: BTreeSet<usize> = ranges.iter().map(|(t, _, _)| *t).collect();
     // The commands are not applied yet: a later range must cut what the
     // earlier ones leave, with its links, not the clip as it is in the project.
+    // Linked clips of the other tracks are never cut, but can follow a right half.
     let mut pieces: Vec<Piece> = Vec::new();
-    for &track_index in &range_tracks {
-        let Some(track) = project.timelines[timeline_id].tracks.get(track_index) else {
+    for (track_index, track) in project.timelines[timeline_id].tracks.iter().enumerate() {
+        let range_track = range_tracks.contains(&track_index);
+        if !range_track && track.locked {
             continue;
-        };
+        }
         pieces.extend(
             track
                 .clips
                 .iter()
+                .filter(|c| range_track || c.linked_group.is_some())
                 .filter(|c| !exclude.contains(&(track_index, c.id)))
                 .map(|c| Piece {
                     track_index,
@@ -3107,6 +3110,13 @@ pub fn make_room_for_ranges(
                     resolve_overlap(project, timeline_id, piece, (new_start, new_end), commands);
                 pieces.extend(kept);
                 rights.extend(right);
+            }
+            if !rights.is_empty() && hit.group.is_some() {
+                let (follow, stay): (Vec<Piece>, Vec<Piece>) = pieces
+                    .into_iter()
+                    .partition(|p| p.group == hit.group && p.start >= new_start);
+                pieces = stay;
+                rights.extend(follow);
             }
             if rights.len() >= 2 {
                 let group = PieceGroup::Planned(rights[0].id);

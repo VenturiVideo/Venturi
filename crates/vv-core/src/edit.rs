@@ -139,6 +139,17 @@ fn split_where(
                 .push((*track_index, new_ids[clip_id]));
         }
     }
+    let timeline = &project.timelines[timeline_id];
+    for (&group, right_halves) in &mut right_halves_by_group {
+        right_halves.extend(timeline.clips_in_group(group).into_iter().filter(
+            |&(track_index, id)| {
+                !timeline.tracks[track_index].locked
+                    && timeline
+                        .clip(track_index, id)
+                        .is_some_and(|c| c.timeline_start >= frame)
+            },
+        ));
+    }
     for right_halves in right_halves_by_group.into_values() {
         if right_halves.len() >= 2 {
             commands.push(Box::new(LinkClips::new(timeline_id, right_halves)));
