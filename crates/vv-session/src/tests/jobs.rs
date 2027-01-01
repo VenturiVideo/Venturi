@@ -38,3 +38,16 @@ fn a_cancelled_otio_import_probes_nothing() {
     assert_eq!(probes(false), 1);
     assert_eq!(probes(true), 0);
 }
+
+#[test]
+fn a_finished_import_is_reported_as_cancelled_once_its_project_is_replaced() {
+    let finished = SessionEvent::ImportFinished {
+        job: 7,
+        imported: Vec::new(),
+        errors: Vec::new(),
+    };
+    assert!(matches!(
+        finished.after_project_replaced(),
+        SessionEvent::ImportCancelled { job: 7 }
+    ));
+}
