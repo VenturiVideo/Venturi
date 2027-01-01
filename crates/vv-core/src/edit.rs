@@ -146,19 +146,32 @@ fn split_where(
         }
     }
     let timeline = &project.timelines[timeline_id];
-    if members_follow {
-        for (&group, right_halves) in &mut right_halves_by_group {
-            right_halves.extend(timeline.clips_in_group(group).into_iter().filter(
-                |&(track_index, id)| {
-                    !timeline.tracks[track_index].locked
-                        && timeline
-                            .clip(track_index, id)
-                            .is_some_and(|c| c.timeline_start >= frame)
-                },
-            ));
+    let starts_after = |track_index: usize, id: ClipId| {
+        timeline
+            .clip(track_index, id)
+            .is_some_and(|c| c.timeline_start >= frame)
+    };
+    let straddles = |track_index: usize, id: ClipId| {
+        !new_ids.contains_key(&id)
+            && timeline
+                .clip(track_index, id)
+                .is_some_and(|c| c.timeline_start < frame && c.timeline_end() > frame)
+    };
+    for (group, mut right_halves) in right_halves_by_group {
+        let members = timeline.clips_in_group(group);
+        if members.iter().any(|&(t, id)| straddles(t, id)) {
+            commands.push(Box::new(LinkClips::joining(
+                timeline_id,
+                right_halves,
+                group,
+            )));
+            continue;
         }
-    }
-    for right_halves in right_halves_by_group.into_values() {
+        if members_follow {
+            right_halves.extend(members.into_iter().filter(|&(track_index, id)| {
+                !timeline.tracks[track_index].locked && starts_after(track_index, id)
+            }));
+        }
         if right_halves.len() >= 2 {
             commands.push(Box::new(LinkClips::new(timeline_id, right_halves)));
         }

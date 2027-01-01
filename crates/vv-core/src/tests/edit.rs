@@ -154,7 +154,22 @@ fn lifting_a_range_keeps_a_partner_starting_inside_it_linked() {
     delete_ranges(&mut project, &mut history, tl, &[(10, 20)], &mode);
 
     assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
-    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+    let timeline = &project.timelines[tl];
+    let right = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(0, v), [(0, right), (1, a)]);
+}
+
+#[test]
+fn split_clips_keeps_the_right_half_with_a_member_straddling_the_cut() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let [v, a] = linked_av(&mut project, &mut history, tl);
+
+    let only = BTreeSet::from([(0, v)]);
+    let split = split_clips(&mut project, &mut history, tl, 50, Some(&only));
+
+    let linked = project.timelines[tl].linked_members(1, a);
+    assert_eq!(linked, [(0, v), (0, split[0].1)]);
 }
 
 #[test]
@@ -957,6 +972,59 @@ fn the_left_piece_of_a_partner_split_by_its_own_range_stays_left() {
 }
 
 #[test]
+fn a_partner_straddling_a_cut_keeps_every_piece_linked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let [v, _] = linked_av(&mut project, &mut history, tl);
+
+    let ranges = [(0, 10, 20), (1, 50, 60)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    let timeline = &project.timelines[tl];
+    let others: Vec<ClipRef> = (timeline.tracks.iter().enumerate())
+        .flat_map(|(t, track)| track.clips.iter().map(move |c| (t, c.id)))
+        .filter(|&(_, id)| id != v)
+        .collect();
+    assert_eq!(others.len(), 3);
+    assert_eq!(timeline.linked_members(0, v), others);
+}
+
+#[test]
+fn members_follow_the_right_half_from_the_actual_cut_in_any_range_order() {
+    for ranges in [[(0, 10, 30), (1, 25, 35)], [(1, 25, 35), (0, 10, 30)]] {
+        let (mut project, tl) =
+            project_with_tracks(&[TrackKind::Video, TrackKind::Audio, TrackKind::Audio]);
+        let mut history = History::default();
+        let v = put(&mut project, &mut history, tl, 0, 20, 80);
+        let a = put(&mut project, &mut history, tl, 1, 0, 100);
+        let b = put(&mut project, &mut history, tl, 2, 15, 5);
+        history.do_command(
+            &mut project,
+            Box::new(LinkClips::new(tl, vec![(0, v), (1, a), (2, b)])),
+        );
+
+        let mut commands = Vec::new();
+        crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+        history.do_command(
+            &mut project,
+            Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+        );
+
+        assert_eq!(spans(&project, tl, 0), [(30, 100, 10)]);
+        assert_eq!(spans(&project, tl, 1), [(0, 25, 0), (35, 100, 35)]);
+        let timeline = &project.timelines[tl];
+        let right_a = timeline.tracks[1].clips[1].id;
+        assert_eq!(timeline.linked_members(1, a), [(2, b)]);
+        assert_eq!(timeline.linked_members(0, v), [(1, right_a)]);
+    }
+}
+
+#[test]
 fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
@@ -982,9 +1050,10 @@ fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
         [(0, 10, 0), (20, 50, 20), (60, 100, 60)]
     );
     assert_eq!(spans(&project, tl, 1), [(20, 100, 5)]);
+    // The audio straddles the second cut: it stays linked to both sides.
     let timeline = &project.timelines[tl];
-    let middle = timeline.tracks[0].clips[1].id;
-    assert_eq!(timeline.linked_members(1, a), [(0, middle)]);
+    let [middle, last] = [1, 2].map(|i| timeline.tracks[0].clips[i].id);
+    assert_eq!(timeline.linked_members(1, a), [(0, middle), (0, last)]);
     assert!(timeline.linked_members(0, v).is_empty());
     history.undo(&mut project);
     assert_eq!(snapshot(&project, tl), before);
