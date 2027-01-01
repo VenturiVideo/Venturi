@@ -88,6 +88,18 @@ pub enum SessionEvent {
     },
 }
 
+impl SessionEvent {
+    /// What to report once the project it happened in is replaced: the ids
+    /// of an import can match unrelated entities of the new one.
+    pub fn after_project_replaced(self) -> Self {
+        match self {
+            Self::ImportFinished { job, .. } => Self::ImportCancelled { job },
+            Self::OtioImported { job, .. } => Self::OtioCancelled { job },
+            event => event,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OtioMerged {
     /// The first one is the natural one to open.
@@ -401,17 +413,10 @@ impl Session {
             running.cancel.store(true, Ordering::Relaxed);
         }
         jobs.import_step = None;
-        for event in &mut jobs.events {
-            match *event {
-                SessionEvent::ImportFinished { job, .. } => {
-                    *event = SessionEvent::ImportCancelled { job }
-                }
-                SessionEvent::OtioImported { job, .. } => {
-                    *event = SessionEvent::OtioCancelled { job }
-                }
-                _ => {}
-            }
-        }
+        jobs.events = std::mem::take(&mut jobs.events)
+            .into_iter()
+            .map(SessionEvent::after_project_replaced)
+            .collect();
         let imports = (jobs.import.take().map(|running| running.job).into_iter())
             .chain(jobs.queued_imports.drain(..).map(|(job, _)| job))
             .map(|job| SessionEvent::ImportCancelled { job });
