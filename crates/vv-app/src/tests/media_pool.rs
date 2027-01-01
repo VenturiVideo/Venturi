@@ -327,6 +327,21 @@ fn offline_media_are_rechecked_when_their_path_changes() {
 }
 
 #[test]
+fn a_removed_folder_is_no_longer_the_file_drop_target() {
+    let folder = folder_ids(1)[0];
+    let mut state = MediaPoolState {
+        file_drop_folder: Some(folder),
+        ..Default::default()
+    };
+
+    state.forget(|_| true, |_| true);
+    assert_eq!(state.file_drop_folder, Some(folder));
+
+    state.forget_removed(&vv_core::Project::default());
+    assert_eq!(state.file_drop_folder, None);
+}
+
+#[test]
 fn a_folder_cannot_move_into_itself_or_its_descendants() {
     let folders = [
         ("a".to_string(), "A", None),
