@@ -3053,8 +3053,9 @@ fn resolve_overlap(
 /// Appends the commands freeing the stretches in `ranges` (track, start, end):
 /// the clips underneath are shortened, split or removed, never left
 /// overlapping. Each track is cut only by its own ranges. When a cut splits a
-/// linked clip, its right half is linked with the right halves of the members
-/// cut by the same stretch and with the members lying right of the cut.
+/// linked clip, the members under an overlapping range of their own track are
+/// cut with it: all the right halves are linked together, and with the members
+/// lying right of the cut.
 pub fn make_room_for_ranges(
     project: &mut Project,
     timeline_id: TimelineId,
@@ -3097,17 +3098,36 @@ pub fn make_room_for_ranges(
             .copied()
             .find(|p| p.track_index == track_index && p.overlaps(new_start, new_end))
         {
-            let (cut, untouched): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| {
-                (p.track_index, p.id) == (track_index, hit.id)
-                    || (hit.group.is_some()
-                        && p.group == hit.group
-                        && ranges.contains(&(p.track_index, new_start, new_end)))
-            });
+            let cut_by = |p: &Piece| {
+                if (p.track_index, p.id) == (track_index, hit.id) {
+                    return Some((new_start, new_end));
+                }
+                if hit.group.is_none() || p.group != hit.group {
+                    return None;
+                }
+                ranges
+                    .iter()
+                    .find(|&&(t, s, e)| {
+                        t == p.track_index
+                            && s < e
+                            && s < new_end
+                            && e > new_start
+                            && p.overlaps(s, e)
+                    })
+                    .map(|&(_, s, e)| (s, e))
+            };
+            let mut cut = Vec::new();
+            let mut untouched = Vec::new();
+            for piece in pieces {
+                match cut_by(&piece) {
+                    Some(range) => cut.push((piece, range)),
+                    None => untouched.push(piece),
+                }
+            }
             pieces = untouched;
             let mut rights: Vec<Piece> = Vec::new();
-            for piece in cut {
-                let (kept, right) =
-                    resolve_overlap(project, timeline_id, piece, (new_start, new_end), commands);
+            for (piece, range) in cut {
+                let (kept, right) = resolve_overlap(project, timeline_id, piece, range, commands);
                 pieces.extend(kept);
                 rights.extend(right);
             }

@@ -884,6 +884,32 @@ fn every_cut_of_a_linked_pair_relinks_its_right_halves() {
 }
 
 #[test]
+fn overlapping_ranges_of_different_lengths_keep_the_right_halves_linked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    linked_av(&mut project, &mut history, tl);
+
+    let ranges = [(0, 10, 20), (1, 10, 25)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(spans(&project, tl, 1), [(0, 10, 0), (25, 100, 25)]);
+    let timeline = &project.timelines[tl];
+    for (v, a) in timeline.tracks[0]
+        .clips
+        .iter()
+        .zip(&timeline.tracks[1].clips)
+    {
+        assert_eq!(timeline.linked_members(0, v.id), [(1, a.id)]);
+    }
+}
+
+#[test]
 fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
