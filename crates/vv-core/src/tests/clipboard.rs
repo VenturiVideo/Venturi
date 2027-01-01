@@ -241,3 +241,54 @@ fn the_files_of_a_payload_include_those_inside_compound_clips() {
         .collect();
     assert_eq!(paths, vec![std::path::PathBuf::from("/library/inner.mp4")]);
 }
+
+#[test]
+fn a_pasted_video_reuses_only_a_media_with_its_rotation_policy() {
+    let policies = [None, Some(crate::Turn::None), Some(crate::Turn::SwapsSides)];
+    for pasted_turn in policies {
+        for there_turn in policies {
+            // By path, then by content after a move.
+            for there_path in ["/footage/a.mov", "/moved/a.mov"] {
+                let mut source = Project::default();
+                let mut item = file("/footage/a.mov", 10);
+                item.meta.file.turn = pasted_turn;
+                let mut there = file(there_path, 10);
+                there.meta.file.turn = there_turn;
+                assert_eq!(
+                    there.picture_hash() == item.picture_hash(),
+                    there.meta.is_turned() == item.meta.is_turned()
+                );
+                let id = source.media_pool.insert(item);
+                let clip = media_clip(&mut source, id, 0);
+                let payload = ClipboardPayload::new(ORIGIN, &source, &[], &[entry(clip)]);
+
+                let mut dest = Project::default();
+                let there = dest.media_pool.insert(there);
+                let pasted = paste(payload, &mut dest);
+
+                assert_eq!(
+                    source_of(&pasted.clips[0]) == there,
+                    pasted_turn == there_turn,
+                    "{pasted_turn:?} onto {there_turn:?} at {there_path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn audio_only_media_is_reused_whatever_its_rotation_policy() {
+    let mut source = Project::default();
+    let mut item = file("/audio/a.wav", 10);
+    item.meta.has_video = false;
+    let id = source.media_pool.insert(item.clone());
+    let clip = media_clip(&mut source, id, 0);
+    let payload = ClipboardPayload::new(ORIGIN, &source, &[], &[entry(clip)]);
+
+    let mut dest = Project::default();
+    item.meta.file.turn = Some(crate::Turn::None);
+    let there = dest.media_pool.insert(item);
+    let pasted = paste(payload, &mut dest);
+
+    assert_eq!(source_of(&pasted.clips[0]), there);
+}

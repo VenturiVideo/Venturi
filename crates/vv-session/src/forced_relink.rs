@@ -251,7 +251,11 @@ fn matches_one(
                         return false;
                     }
                     let ratio = |m: &MediaMeta| f64::from(m.width) / f64::from(m.height);
-                    (ratio(reference_meta) - ratio(meta)).abs() <= ratio(reference_meta) * 0.01
+                    let mut candidate_ratio = ratio(meta);
+                    if reference_meta.file.turn.is_none() {
+                        candidate_ratio = ratio(&meta.clone().as_stored());
+                    }
+                    (ratio(reference_meta) - candidate_ratio).abs() <= ratio(reference_meta) * 0.01
                 }
                 Criterion::Title => same_text(&reference_meta.file.title, &meta.file.title),
                 Criterion::Artist => same_text(&reference_meta.file.artist, &meta.file.artist),

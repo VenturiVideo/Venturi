@@ -1,5 +1,6 @@
 //! Reading the metadata of a media.
 
+use crate::orientation::Orientation;
 use ffmpeg_next as ffmpeg;
 use std::path::Path;
 use std::sync::Once;
@@ -167,7 +168,8 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
             let decoder = ffmpeg::codec::context::Context::from_parameters(video.parameters())?
                 .decoder()
                 .video()?;
-            Some((fps, decoder.width(), decoder.height()))
+            let orientation = Orientation::from_stream(&video);
+            Some((fps, decoder.width(), decoder.height(), orientation))
         }
         None => None,
     };
@@ -191,7 +193,8 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
         .streams()
         .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Audio)
         .count() as u16;
-    let (fps, width, height) = video.unwrap_or((AUDIO_ONLY_FPS, 0, 0));
+    let (fps, coded_width, coded_height, orientation) =
+        video.unwrap_or((AUDIO_ONLY_FPS, 0, 0, Orientation::default()));
     let duration_secs = input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
     let nominal_duration_frames = (duration_secs * fps.as_f64()).round() as i64;
     // The container often declares more frames than the decoder actually
@@ -204,6 +207,7 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
     } else {
         nominal_duration_frames
     };
+    let (width, height) = orientation.dimensions(coded_width, coded_height);
     Ok(MediaMeta {
         duration_frames,
         fps,
@@ -214,7 +218,10 @@ pub fn probe(path: &Path) -> Result<MediaMeta, crate::MediaError> {
         sample_rate,
         channels,
         audio_streams,
-        file: file_info(path, &input),
+        file: MediaFileInfo {
+            turn: Some(orientation.turn()),
+            ..file_info(path, &input)
+        },
     })
 }
 
@@ -368,13 +375,8 @@ pub fn probe_media(path: &Path) -> Result<MediaMeta, crate::MediaError> {
 pub fn probe_image(path: &Path) -> Result<MediaMeta, crate::MediaError> {
     ensure_init();
     let input = ffmpeg::format::input(&path)?;
-    let video = input
-        .streams()
-        .best(ffmpeg::media::Type::Video)
-        .ok_or_else(|| crate::MediaError::NoStream(path.display().to_string()))?;
-    let decoder = ffmpeg::codec::context::Context::from_parameters(video.parameters())?
-        .decoder()
-        .video()?;
+    // The EXIF orientation is known only once the image is decoded.
+    let decoder = crate::Decoder::open_image(path)?;
     Ok(MediaMeta {
         duration_frames: vv_core::IMAGE_DURATION_FRAMES,
         fps: IMAGE_FPS,
@@ -385,7 +387,10 @@ pub fn probe_image(path: &Path) -> Result<MediaMeta, crate::MediaError> {
         sample_rate: 0,
         channels: 0,
         audio_streams: 0,
-        file: file_info(path, &input),
+        file: MediaFileInfo {
+            turn: Some(decoder.turn()),
+            ..file_info(path, &input)
+        },
     })
 }
 
@@ -409,6 +414,8 @@ fn file_info(path: &Path, input: &ffmpeg::format::context::Input) -> MediaFileIn
         audio_codec: audio.as_ref().map(codec_name),
         title: tag(&["title"]),
         artist: tag(&["artist", "author", "album_artist"]),
+        // Not for `probe_file_info`: an older project must not turn.
+        turn: None,
     }
 }
 

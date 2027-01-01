@@ -12,8 +12,8 @@ pub const THUMBNAIL_WIDTH: u32 = 96;
 
 struct Job {
     path: PathBuf,
-    content_hash: u64,
-    duration_secs: f64,
+    picture_hash: u64,
+    meta: vv_core::MediaMeta,
 }
 
 pub struct ThumbnailWorker {
@@ -27,16 +27,15 @@ impl ThumbnailWorker {
         let (result_tx, rx) = mpsc::channel();
         let worker = Worker::spawn(move |job_rx: mpsc::Receiver<Job>| {
             while let Ok(job) = job_rx.recv() {
-                let thumb =
-                    vv_media::generate_thumbnail(&job.path, job.duration_secs, THUMBNAIL_WIDTH)
-                        .inspect_err(|e| {
-                            eprintln!(
-                                "[thumbnail_worker] thumbnail failed for {}: {e}",
-                                job.path.display()
-                            )
-                        })
-                        .ok();
-                if result_tx.send((job.content_hash, thumb)).is_err() {
+                let thumb = vv_media::generate_thumbnail(&job.path, &job.meta, THUMBNAIL_WIDTH)
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "[thumbnail_worker] thumbnail failed for {}: {e}",
+                            job.path.display()
+                        )
+                    })
+                    .ok();
+                if result_tx.send((job.picture_hash, thumb)).is_err() {
                     return;
                 }
             }
@@ -48,11 +47,11 @@ impl ThumbnailWorker {
         }
     }
 
-    pub fn enqueue(&mut self, path: PathBuf, content_hash: u64, duration_secs: f64) {
+    pub fn enqueue(&mut self, item: &vv_core::MediaItem) {
         if self.worker.send(Job {
-            path,
-            content_hash,
-            duration_secs,
+            path: item.path.clone(),
+            picture_hash: item.picture_hash(),
+            meta: item.meta.clone(),
         }) {
             self.pending += 1;
         }

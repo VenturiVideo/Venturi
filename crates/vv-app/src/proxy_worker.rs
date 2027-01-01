@@ -12,8 +12,8 @@ use crate::worker::Worker;
 
 struct Job {
     path: PathBuf,
-    content_hash: u64,
-    duration_frames: u64,
+    picture_hash: u64,
+    meta: vv_core::MediaMeta,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,8 +34,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_state(&self, content_hash: u64, state: ProxyState) {
-        self.states.lock().unwrap().insert(content_hash, state);
+    fn set_state(&self, picture_hash: u64, state: ProxyState) {
+        self.states.lock().unwrap().insert(picture_hash, state);
     }
 
     /// Blocks while paused; `false` if the worker must terminate.
@@ -74,16 +74,17 @@ impl ProxyWorker {
                 if !shared.wait_while_paused() {
                     return;
                 }
-                if vv_media::proxy::proxy_exists(job.content_hash, quality) {
-                    shared.set_state(job.content_hash, ProxyState::Ready);
+                if vv_media::proxy::proxy_exists(job.picture_hash, quality) {
+                    shared.set_state(job.picture_hash, ProxyState::Ready);
                     continue;
                 }
-                shared.set_state(job.content_hash, ProxyState::Generating(0.0));
-                let total = job.duration_frames.max(1) as f32;
+                shared.set_state(job.picture_hash, ProxyState::Generating(0.0));
+                let total = job.meta.duration_frames.max(1) as f32;
                 let mut last_reported = 0.0f32;
                 let result = vv_media::proxy::generate_proxy(
                     &job.path,
-                    job.content_hash,
+                    &job.meta,
+                    job.picture_hash,
                     quality,
                     &crate::hw_decode::devices(),
                     |frames| {
@@ -91,20 +92,20 @@ impl ProxyWorker {
                         // Updating the lock on every frame is pointless: the UI reads at ~60Hz.
                         if fraction - last_reported >= 0.005 {
                             last_reported = fraction;
-                            shared.set_state(job.content_hash, ProxyState::Generating(fraction));
+                            shared.set_state(job.picture_hash, ProxyState::Generating(fraction));
                         }
                         shared.wait_while_paused()
                     },
                 );
                 match result {
-                    Ok(_) => shared.set_state(job.content_hash, ProxyState::Ready),
+                    Ok(_) => shared.set_state(job.picture_hash, ProxyState::Ready),
                     Err(vv_media::MediaError::Cancelled) => return,
                     Err(e) => {
                         eprintln!(
                             "[proxy_worker] generation failed for {}: {e}",
                             job.path.display()
                         );
-                        shared.set_state(job.content_hash, ProxyState::Failed);
+                        shared.set_state(job.picture_hash, ProxyState::Failed);
                     }
                 }
             }
@@ -116,32 +117,33 @@ impl ProxyWorker {
         }
     }
 
-    /// Queues `path` (keyed by `content_hash`) for proxy generation —
+    /// Queues `item` (keyed by its `picture_hash`) for proxy generation —
     /// non-blocking, returns immediately. A media already queued in this
     /// session is not queued again.
-    pub fn enqueue(&self, path: PathBuf, content_hash: u64, duration_frames: u64) {
+    pub fn enqueue(&self, item: &vv_core::MediaItem) {
+        let picture_hash = item.picture_hash();
         {
             let mut states = self.shared.states.lock().unwrap();
             if matches!(
-                states.get(&content_hash),
+                states.get(&picture_hash),
                 Some(ProxyState::Queued | ProxyState::Generating(_) | ProxyState::Ready)
             ) {
                 return;
             }
-            let state = if vv_media::proxy::proxy_exists(content_hash, self.quality) {
+            let state = if vv_media::proxy::proxy_exists(picture_hash, self.quality) {
                 ProxyState::Ready
             } else {
                 ProxyState::Queued
             };
-            states.insert(content_hash, state);
+            states.insert(picture_hash, state);
             if state == ProxyState::Ready {
                 return;
             }
         }
         self.worker.send(Job {
-            path,
-            content_hash,
-            duration_frames,
+            path: item.path.clone(),
+            picture_hash,
+            meta: item.meta.clone(),
         });
     }
 
@@ -149,12 +151,12 @@ impl ProxyWorker {
         self.quality
     }
 
-    pub fn state(&self, content_hash: u64) -> Option<ProxyState> {
+    pub fn state(&self, picture_hash: u64) -> Option<ProxyState> {
         self.shared
             .states
             .lock()
             .unwrap()
-            .get(&content_hash)
+            .get(&picture_hash)
             .copied()
     }
 

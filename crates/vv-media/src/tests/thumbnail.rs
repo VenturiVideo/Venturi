@@ -18,7 +18,7 @@ fn generate_thumbnail_scales_down_preserving_aspect_ratio() {
         &path,
     );
 
-    let thumb = generate_thumbnail(&path, 2.0, 96).unwrap();
+    let thumb = generate_thumbnail(&path, &crate::probe(&path).unwrap(), 96).unwrap();
     assert_eq!((thumb.width, thumb.height), (96, 54));
     assert_eq!(thumb.rgba.len(), 96 * 54 * 4);
     let center = &thumb.rgba[(27 * 96 + 48) * 4..][..3];
@@ -47,8 +47,8 @@ fn generate_thumbnail_works_on_a_still_image_despite_the_sentinel_duration() {
         &path,
     );
 
-    let sentinel_secs = vv_core::IMAGE_DURATION_FRAMES as f64 / crate::probe::IMAGE_FPS.as_f64();
-    let thumb = generate_thumbnail(&path, sentinel_secs, 96).unwrap();
+    let meta = crate::probe_image(&path).unwrap();
+    let thumb = generate_thumbnail(&path, &meta, 96).unwrap();
     assert_eq!((thumb.width, thumb.height), (96, 54));
     let center = &thumb.rgba[(27 * 96 + 48) * 4..][..3];
     assert!(
@@ -91,8 +91,8 @@ fn generate_thumbnail_reads_a_jpeg_without_seeking_past_its_only_frame() {
         ],
         &path,
     );
-    let sentinel = vv_core::IMAGE_DURATION_FRAMES as f64 / crate::probe::IMAGE_FPS.as_f64();
-    let thumb = generate_thumbnail(&path, sentinel, 96).unwrap();
+    let meta = crate::probe_image(&path).unwrap();
+    let thumb = generate_thumbnail(&path, &meta, 96).unwrap();
     assert_eq!((thumb.width, thumb.height), (96, 72));
     assert_eq!(thumb.rgba.len(), 96 * 72 * 4);
     let pixels = thumb.rgba.as_chunks::<4>().0;

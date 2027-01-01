@@ -152,6 +152,13 @@ impl ClipboardPayload {
             clips,
             ..
         } = self;
+        // A media of an older project keeps the picture as stored even once
+        // relinked to a turned file (`MediaFileInfo::turn`): reusing one with
+        // another policy would change how a later relink shows it.
+        let same_picture = |m: &MediaItem, item: &MediaItem| {
+            m.compound.is_none()
+                && (!item.meta.has_video || m.meta.file.turn == item.meta.file.turn)
+        };
         let mut reuse: HashMap<MediaId, MediaId> = fragment
             .media_pool
             .iter()
@@ -160,11 +167,11 @@ impl ClipboardPayload {
                 let existing = project
                     .media_pool
                     .iter()
-                    .filter(|(_, m)| m.compound.is_none())
+                    .filter(|(_, m)| same_picture(m, item))
                     .find(|(_, m)| m.path == item.path)
                     .or_else(|| {
                         project.media_pool.iter().find(|(_, m)| {
-                            m.compound.is_none()
+                            same_picture(m, item)
                                 && item.content_hash != 0
                                 && m.content_hash == item.content_hash
                         })
