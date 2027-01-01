@@ -5482,6 +5482,11 @@ fn main() -> eframe::Result<()> {
             // Opened immediately: opening the audio stream blocks for hundreds of ms.
             app.timeline_audio = Some(TimelineAudio::new());
             if let Some(render_state) = cc.wgpu_render_state.clone() {
+                let ctx = cc.egui_ctx.clone();
+                // The next frame finds the surface out of date and configures it again.
+                vv_render::surface::tolerate_configure_races(&render_state.device, move || {
+                    ctx.request_repaint()
+                });
                 app.compositor = vv_render::Compositor::new(
                     &render_state.adapter,
                     std::sync::Arc::new(render_state.device.clone()),
