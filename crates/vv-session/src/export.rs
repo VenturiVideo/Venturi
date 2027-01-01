@@ -378,6 +378,7 @@ pub fn open_zero_copy(adapter_name: Option<&str>) -> Option<ZeroCopyDevice> {
         device,
         queue,
         handles,
+        ..
     } = video;
     let external = vv_media::ExternalVulkanDevice {
         get_instance_proc_addr: handles.get_instance_proc_addr,
@@ -395,11 +396,11 @@ pub fn open_zero_copy(adapter_name: Option<&str>) -> Option<ZeroCopyDevice> {
         encode_video_caps: handles.encode_video_caps,
         lock_queue: {
             let locks = importer.queue_locks.clone();
-            Box::new(move |family, index| locks.lock(family, index))
+            Box::new(move |family, _| locks.lock(family))
         },
         unlock_queue: {
             let locks = importer.queue_locks.clone();
-            Box::new(move |family, index| locks.unlock(family, index))
+            Box::new(move |family, _| locks.unlock(family))
         },
         // FFmpeg's context can outlive the compositor (`ExportProgress::decoders`).
         keepalive: Box::new((handles.features, device.clone(), queue.clone())),

@@ -1789,8 +1789,8 @@ fn preview_decode_stays_off_the_ui_queue() {
     let clip = bench_clips().remove(0);
     let device = shared.decoder.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    // wgpu's queue is always the first of family 0.
-    shared.importer.queue_locks.lock(0, 0);
+    // wgpu's queue is always of family 0.
+    shared.importer.queue_locks.lock(0);
     let decoding = std::thread::spawn(move || {
         let mut decoder =
             vv_media::Decoder::open_with(&clip, &[device], vv_media::HwPriority::Normal).unwrap();
@@ -1804,7 +1804,7 @@ fn preview_decode_stays_off_the_ui_queue() {
         let _ = tx.send(on_gpu);
     });
     let decoded = rx.recv_timeout(std::time::Duration::from_secs(10));
-    shared.importer.queue_locks.unlock(0, 0);
+    shared.importer.queue_locks.unlock(0);
     // Before the join, which would hang on a stalled decoder.
     assert_eq!(decoded, Ok(true));
     decoding.join().unwrap();

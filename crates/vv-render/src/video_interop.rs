@@ -9,6 +9,7 @@
 
 use ash::vk;
 use ash::vk::Handle;
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_os = "macos"))]
@@ -37,6 +38,8 @@ pub struct VideoDevice {
     /// Other submitters need `import_now`.
     pub queue: wgpu::Queue,
     pub handles: VulkanHandles,
+    /// Also held by the device's `vkDeviceWaitIdle`.
+    pub queue_locks: Arc<QueueLocks>,
 }
 
 /// Raw Vulkan values of `VideoDevice`, for `vv_media::wrap_vulkan_device`.
@@ -136,35 +139,136 @@ impl QueueLock {
 /// never for long.
 pub(crate) static WGPU_QUEUE: QueueLock = QueueLock::new();
 
-/// The lock of each queue of a `VideoDevice`: wgpu's is `WGPU_QUEUE`.
+/// The lock of each queue of a `VideoDevice`, one per family: wgpu's is
+/// `WGPU_QUEUE`.
 pub struct QueueLocks {
     wgpu_family: u32,
-    others: Mutex<std::collections::HashMap<(u32, u32), Arc<QueueLock>>>,
+    others: BTreeMap<u32, QueueLock>,
 }
 
 impl QueueLocks {
-    fn get(&self, family: u32, index: u32) -> Arc<QueueLock> {
-        let mut others = self.others.lock().unwrap();
-        others
-            .entry((family, index))
-            .or_insert_with(|| Arc::new(QueueLock::new()))
-            .clone()
-    }
-
-    pub fn lock(&self, family: u32, index: u32) {
-        if (family, index) == (self.wgpu_family, 0) {
-            WGPU_QUEUE.lock();
-        } else {
-            self.get(family, index).lock();
+    fn new(wgpu_family: u32, families: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            wgpu_family,
+            others: families
+                .into_iter()
+                .filter(|&f| f != wgpu_family)
+                .map(|f| (f, QueueLock::new()))
+                .collect(),
         }
     }
 
-    pub fn unlock(&self, family: u32, index: u32) {
-        if (family, index) == (self.wgpu_family, 0) {
-            WGPU_QUEUE.unlock();
+    fn get(&self, family: u32) -> &QueueLock {
+        if family == self.wgpu_family {
+            &WGPU_QUEUE
         } else {
-            self.get(family, index).unlock();
+            &self.others[&family]
         }
+    }
+
+    pub fn lock(&self, family: u32) {
+        self.get(family).lock();
+    }
+
+    pub fn unlock(&self, family: u32) {
+        self.get(family).unlock();
+    }
+
+    /// Keeps every queue of the device idle, even one never used yet, for
+    /// what waits on the whole device (`vkDeviceWaitIdle`).
+    pub fn lock_all(&self) -> AllQueues<'_> {
+        WGPU_QUEUE.lock();
+        self.others.values().for_each(QueueLock::lock);
+        AllQueues(self)
+    }
+}
+
+/// Every queue of a device, locked until dropped.
+pub struct AllQueues<'a>(&'a QueueLocks);
+
+impl Drop for AllQueues<'_> {
+    fn drop(&mut self) {
+        self.0.others.values().for_each(QueueLock::unlock);
+        WGPU_QUEUE.unlock();
+    }
+}
+
+/// wgpu waits for the whole device before it reconfigures or drops a
+/// window's surface. Vulkan forbids any submit meanwhile, and FFmpeg's hung
+/// NVIDIA's driver (#247): wgpu's `vkDeviceWaitIdle` holds every queue.
+struct WaitIdleHook {
+    device: vk::Device,
+    wait_idle: vk::PFN_vkDeviceWaitIdle,
+    queues: std::sync::Weak<QueueLocks>,
+}
+
+static WAIT_IDLE_HOOKS: Mutex<Vec<WaitIdleHook>> = Mutex::new(Vec::new());
+
+fn hook_wait_idle(
+    device: vk::Device,
+    wait_idle: vk::PFN_vkDeviceWaitIdle,
+    queues: &Arc<QueueLocks>,
+) {
+    let mut hooks = WAIT_IDLE_HOOKS.lock().unwrap();
+    hooks.retain(|h| h.queues.strong_count() > 0);
+    hooks.push(WaitIdleHook {
+        device,
+        wait_idle,
+        queues: Arc::downgrade(queues),
+    });
+}
+
+unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result {
+    let (wait_idle, queues) = {
+        let hooks = WAIT_IDLE_HOOKS.lock().unwrap();
+        // The latest: a destroyed device's handle can be reused.
+        let hook = hooks
+            .iter()
+            .rev()
+            .find(|h| h.device == device)
+            .expect("only devices of `open` load this");
+        (hook.wait_idle, hook.queues.upgrade())
+    };
+    let _idle = queues.as_deref().map(QueueLocks::lock_all);
+    // SAFETY: the driver's function, for the device it was loaded for.
+    unsafe { wait_idle(device) }
+}
+
+/// `device`'s functions, with `vkDeviceWaitIdle` holding `queues`.
+///
+/// # Safety
+/// `device` must be a live device of `instance`.
+#[cfg(not(target_os = "macos"))]
+unsafe fn load_device(
+    instance: &ash::Instance,
+    device: vk::Device,
+    queues: &Arc<QueueLocks>,
+) -> ash::Device {
+    let get_device_proc_addr = instance.fp_v1_0().get_device_proc_addr;
+    let load = |name: &CStr| {
+        // SAFETY: a live device of this instance.
+        unsafe { get_device_proc_addr(device, name.as_ptr()) }
+            .map_or(std::ptr::null(), |f| f as *const c_void)
+    };
+    let wait_idle = load(c"vkDeviceWaitIdle");
+    assert!(!wait_idle.is_null(), "a core function");
+    // SAFETY: the driver's `vkDeviceWaitIdle`.
+    let wait_idle =
+        unsafe { std::mem::transmute::<*const c_void, vk::PFN_vkDeviceWaitIdle>(wait_idle) };
+    hook_wait_idle(device, wait_idle, queues);
+    let hooked = device_wait_idle as vk::PFN_vkDeviceWaitIdle as *const c_void;
+    // SAFETY: every other pointer is the driver's, by its name.
+    unsafe {
+        ash::Device::load_with(
+            |name| {
+                if name == c"vkDeviceWaitIdle" {
+                    hooked
+                } else {
+                    load(name)
+                }
+            },
+            device,
+        )
     }
 }
 
@@ -263,47 +367,61 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         .flatten()
         .collect();
 
+    // What `open_with_callback` does, but for `load_device`.
+    let features = adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12;
+    let mut enabled = hal_adapter.required_device_extensions(features);
+    for ext in extra {
+        if !enabled.contains(&ext) {
+            enabled.push(ext);
+        }
+    }
+    let mut device_features = hal_adapter.physical_device_features(&enabled, features);
+    let mut queue_infos = vec![
+        vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(graphics_family)
+            .queue_priorities(&PRIORITY),
+    ];
+    for &family in &extra_families {
+        if queue_infos.iter().all(|q| q.queue_family_index != family) {
+            queue_infos.push(
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&PRIORITY),
+            );
+        }
+    }
+    let extension_names: Vec<_> = enabled.iter().map(|e| e.as_ptr()).collect();
     let mut sync2 = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
     let mut maintenance1_feature =
         vk::PhysicalDeviceVideoMaintenance1FeaturesKHR::default().video_maintenance1(true);
-    let mut enabled: Vec<&'static CStr> = Vec::new();
-    let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback> = Box::new(|args| {
-        for ext in &extra {
-            if !args.extensions.contains(ext) {
-                args.extensions.push(ext);
-            }
-        }
-        for &family in &extra_families {
-            if args
-                .queue_create_infos
-                .iter()
-                .all(|q| q.queue_family_index != family)
-            {
-                args.queue_create_infos.push(
-                    vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(family)
-                        .queue_priorities(&PRIORITY),
-                );
-            }
-        }
-        let mut next = args.create_info.p_next as *mut c_void;
-        if maintenance1 {
-            maintenance1_feature.p_next = next;
-            next = &mut maintenance1_feature as *mut _ as *mut c_void;
-        }
-        sync2.p_next = next;
-        args.create_info.p_next = &sync2 as *const _ as *const c_void;
-        enabled = args.extensions.clone();
-    });
+    let mut info = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queue_infos)
+        .enabled_extension_names(&extension_names)
+        .push_next(&mut sync2);
+    if maintenance1 {
+        info = info.push_next(&mut maintenance1_feature);
+    }
+    let info = device_features.add_to_device_create(info);
+    // SAFETY: only extensions, queues and features the adapter reported.
+    let Ok(created) = (unsafe { raw_instance.create_device(physical, &info, None) }) else {
+        return unavailable("device creation failed");
+    };
+    let queue_locks = Arc::new(QueueLocks::new(graphics_family, extra_families));
+    // SAFETY: just created on this instance.
+    let raw_device = unsafe { load_device(raw_instance, created.handle(), &queue_locks) };
     let limits = crate::device_limits(&adapter);
-    // SAFETY: the callback only adds extensions, queues and features the
-    // adapter reported.
+    // SAFETY: created with wgpu's own extensions and features for `features`,
+    // and its queue on `graphics_family`; wgpu destroys it.
     let open = unsafe {
-        hal_adapter.open_with_callback(
-            adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
+        hal_adapter.device_from_raw(
+            raw_device,
+            None,
+            &enabled,
+            features,
             &limits,
             &wgpu::MemoryHints::Performance,
-            Some(callback),
+            graphics_family,
+            0,
         )
     };
     let get_instance_proc_addr =
@@ -337,6 +455,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         adapter,
         device,
         queue,
+        queue_locks,
         handles: VulkanHandles {
             get_instance_proc_addr,
             instance: instance_handle,
@@ -561,10 +680,7 @@ impl FrameImporter {
         let hal_device = unsafe { video.device.as_hal::<Vulkan>() }.unwrap();
         let family = hal_device.queue_family_index();
         Self {
-            queue_locks: Arc::new(QueueLocks {
-                wgpu_family: family,
-                others: Default::default(),
-            }),
+            queue_locks: video.queue_locks.clone(),
             decode_exclusion: None,
             device: video.device.clone(),
             queue: video.queue.clone(),
