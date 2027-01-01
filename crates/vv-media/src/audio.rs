@@ -39,7 +39,8 @@ pub fn decode_audio_track(
 /// frames after a seek to output the same samples as a decode from the start.
 const SEEK_PREROLL_SECS: f64 = 0.5;
 
-/// Read from the start to find where each stream's frames are.
+/// Packets of a stream read from the start to find where its frames are: the
+/// ones of other streams do not count, it may start long after them.
 const MAX_ORIGIN_PACKETS: usize = 2000;
 
 /// Frames decoded from the start of each stream before a seek.
@@ -468,6 +469,21 @@ fn slot_of(decoders: &[Option<(usize, StreamDecoder)>], stream_index: usize) -> 
         .position(|d| d.as_ref().is_some_and(|(i, _)| *i == stream_index))
 }
 
+/// What the demuxer does with the packets of the streams not in `decoders`:
+/// discarding them skips over the video in an mp4 instead of reading it.
+fn discard_others(
+    ictx: &mut ffmpeg::format::context::Input,
+    decoders: &[Option<(usize, StreamDecoder)>],
+    discard: ffmpeg::ffi::AVDiscard,
+) {
+    for mut stream in ictx.streams_mut() {
+        if slot_of(decoders, stream.index()).is_none() {
+            // SAFETY: a field of a stream `ictx` owns, borrowed mutably here.
+            unsafe { (*stream.as_mut_ptr()).discard = discard };
+        }
+    }
+}
+
 /// Seeks to `secs` after the first frame, with fresh decoders that place
 /// their frames by timestamp, anchored on the first frames from the start.
 fn seek(
@@ -478,8 +494,10 @@ fn seek(
 ) -> Result<(), crate::MediaError> {
     // (timestamp, samples) of the first frames of every stream.
     let mut firsts: Vec<Vec<(Option<i64>, u64)>> = decoders.iter().map(|_| Vec::new()).collect();
+    let mut packets = vec![0; decoders.len()];
+    discard_others(ictx, decoders, ffmpeg::ffi::AVDiscard::AVDISCARD_ALL);
     let mut decoded = ffmpeg::frame::Audio::empty();
-    for _ in 0..MAX_ORIGIN_PACKETS {
+    loop {
         let mut packet = ffmpeg::Packet::empty();
         if packet.read(ictx).is_err() {
             break;
@@ -490,6 +508,7 @@ fn seek(
         let (Some((_, stream)), frames) = (&mut decoders[slot], &mut firsts[slot]) else {
             continue;
         };
+        packets[slot] += 1;
         if frames.len() < ORIGIN_FRAMES && stream.decoder.send_packet(&packet).is_ok() {
             while stream.decoder.receive_frame(&mut decoded).is_ok() {
                 frames.push((
@@ -500,12 +519,15 @@ fn seek(
         }
         if decoders
             .iter()
-            .zip(&firsts)
-            .all(|(d, frames)| d.is_none() || frames.len() >= ORIGIN_FRAMES)
+            .zip(firsts.iter().zip(&packets))
+            .all(|(d, (frames, &read))| {
+                d.is_none() || frames.len() >= ORIGIN_FRAMES || read >= MAX_ORIGIN_PACKETS
+            })
         {
             break;
         }
     }
+    discard_others(ictx, decoders, ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT);
     let mut first_secs = f64::INFINITY;
     for (entry, frames) in decoders.iter_mut().zip(&firsts) {
         let Some((index, old)) = entry else {
