@@ -83,9 +83,14 @@ pub fn split_clips(
     frame: FrameIdx,
     only: Option<&BTreeSet<ClipRef>>,
 ) -> Vec<(ClipRef, ClipId)> {
-    split_where(project, history, timeline_id, frame, |track_index, clip| {
-        only.is_none_or(|only| only.contains(&(track_index, clip.id)))
-    })
+    split_where(
+        project,
+        history,
+        timeline_id,
+        frame,
+        true,
+        |track_index, clip| only.is_none_or(|only| only.contains(&(track_index, clip.id))),
+    )
 }
 
 fn split_where(
@@ -93,6 +98,7 @@ fn split_where(
     history: &mut History,
     timeline_id: TimelineId,
     frame: FrameIdx,
+    members_follow: bool,
     keep: impl Fn(usize, &Clip) -> bool,
 ) -> Vec<(ClipRef, ClipId)> {
     let targets: Vec<(usize, ClipId, Option<LinkGroupId>)> = project.timelines[timeline_id]
@@ -140,15 +146,17 @@ fn split_where(
         }
     }
     let timeline = &project.timelines[timeline_id];
-    for (&group, right_halves) in &mut right_halves_by_group {
-        right_halves.extend(timeline.clips_in_group(group).into_iter().filter(
-            |&(track_index, id)| {
-                !timeline.tracks[track_index].locked
-                    && timeline
-                        .clip(track_index, id)
-                        .is_some_and(|c| c.timeline_start >= frame)
-            },
-        ));
+    if members_follow {
+        for (&group, right_halves) in &mut right_halves_by_group {
+            right_halves.extend(timeline.clips_in_group(group).into_iter().filter(
+                |&(track_index, id)| {
+                    !timeline.tracks[track_index].locked
+                        && timeline
+                            .clip(track_index, id)
+                            .is_some_and(|c| c.timeline_start >= frame)
+                },
+            ));
+        }
     }
     for right_halves in right_halves_by_group.into_values() {
         if right_halves.len() >= 2 {
@@ -299,9 +307,16 @@ pub fn delete_ranges(
     // Last to first, so rippling one range does not move the earlier ones.
     for &(start, end) in merged.iter().rev() {
         for edge in [end, start] {
-            split_where(project, history, timeline_id, edge, |track_index, _| {
-                on_track(track_index)
-            });
+            // The right half of the split at `start` is deleted: nothing follows it.
+            let members_follow = edge == end;
+            split_where(
+                project,
+                history,
+                timeline_id,
+                edge,
+                members_follow,
+                |track_index, _| on_track(track_index),
+            );
         }
         let tl = &project.timelines[timeline_id];
         let inside: Vec<ClipRef> = tl

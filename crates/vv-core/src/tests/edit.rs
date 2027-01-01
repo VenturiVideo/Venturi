@@ -138,6 +138,26 @@ fn split_clips_moves_the_members_right_of_the_cut_to_the_right_half() {
 }
 
 #[test]
+fn lifting_a_range_keeps_a_partner_starting_inside_it_linked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 15, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let mode = RangeDelete::Lift {
+        tracks: Some(vec![0]),
+    };
+    delete_ranges(&mut project, &mut history, tl, &[(10, 20)], &mode);
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+}
+
+#[test]
 fn split_clips_restricted_to_only_leaves_the_others_whole() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
@@ -907,6 +927,33 @@ fn overlapping_ranges_of_different_lengths_keep_the_right_halves_linked() {
     {
         assert_eq!(timeline.linked_members(0, v.id), [(1, a.id)]);
     }
+}
+
+#[test]
+fn the_left_piece_of_a_partner_split_by_its_own_range_stays_left() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 20, 80);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let ranges = [(0, 10, 30), (1, 25, 35)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (30, 100, 30)]);
+    assert_eq!(spans(&project, tl, 1), [(20, 25, 0), (35, 100, 15)]);
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(0, v), [(1, a)]);
+    let [right_v, right_a] = [0, 1].map(|t| timeline.tracks[t].clips[1].id);
+    assert_eq!(timeline.linked_members(0, right_v), [(1, right_a)]);
 }
 
 #[test]

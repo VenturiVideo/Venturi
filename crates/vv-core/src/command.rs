@@ -3124,20 +3124,32 @@ pub fn make_room_for_ranges(
                     None => untouched.push(piece),
                 }
             }
-            pieces = untouched;
             let mut rights: Vec<Piece> = Vec::new();
+            let mut lefts: Vec<Piece> = Vec::new();
+            let mut trimmed_from_start: Vec<Piece> = Vec::new();
             for (piece, range) in cut {
                 let (kept, right) = resolve_overlap(project, timeline_id, piece, range, commands);
-                pieces.extend(kept);
+                match kept {
+                    Some(kept) if right.is_none() && kept.start >= range.1 => {
+                        trimmed_from_start.push(kept)
+                    }
+                    kept => lefts.extend(kept),
+                }
                 rights.extend(right);
             }
-            if !rights.is_empty() && hit.group.is_some() {
-                let (follow, stay): (Vec<Piece>, Vec<Piece>) = pieces
-                    .into_iter()
-                    .partition(|p| p.group == hit.group && p.start >= new_start);
+            if rights.is_empty() {
+                pieces = untouched;
+                pieces.extend(trimmed_from_start);
+            } else {
+                let (follow, stay): (Vec<Piece>, Vec<Piece>) =
+                    untouched.into_iter().partition(|p| {
+                        hit.group.is_some() && p.group == hit.group && p.start >= new_start
+                    });
                 pieces = stay;
                 rights.extend(follow);
+                rights.extend(trimmed_from_start);
             }
+            pieces.extend(lefts);
             if rights.len() >= 2 {
                 let group = PieceGroup::Planned(rights[0].id);
                 for right in &mut rights {
