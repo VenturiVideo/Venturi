@@ -3080,6 +3080,18 @@ pub fn make_room_for_ranges(
     commands: &mut Vec<Box<dyn Command>>,
 ) {
     let range_tracks: BTreeSet<usize> = ranges.iter().map(|(t, _, _)| *t).collect();
+    // Touching ranges act as one: a later range could remove the right half
+    // an earlier one moved members to.
+    let ranges: Vec<(usize, FrameIdx, FrameIdx)> = range_tracks
+        .iter()
+        .flat_map(|&track| {
+            let on_track = ranges.iter().filter(|&&(t, s, e)| t == track && s < e);
+            crate::edit::merge_ranges(on_track.map(|&(_, s, e)| (s, e)))
+                .into_iter()
+                .map(move |(s, e)| (track, s, e))
+        })
+        .collect();
+    let ranges = ranges.as_slice();
     // The commands are not applied yet: a later range must cut what the
     // earlier ones leave, with its links, not the clip as it is in the project.
     // Linked clips of the other tracks are never cut, but can keep the right

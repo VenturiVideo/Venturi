@@ -1025,6 +1025,29 @@ fn members_follow_the_right_half_from_the_actual_cut_in_any_range_order() {
 }
 
 #[test]
+fn touching_ranges_do_not_strand_a_member_on_a_removed_right_half() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 60, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let ranges = [(0, 40, 50), (0, 50, 100)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 40, 0)]);
+    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+}
+
+#[test]
 fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
