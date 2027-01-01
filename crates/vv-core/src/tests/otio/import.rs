@@ -1339,4 +1339,12 @@ fn file_urls_become_windows_paths_with_the_drive_or_the_server() {
         Path::new(r"\\localhost\media\a.mp4")
     );
     assert_eq!(path("file:///media/a.mp4"), Path::new("/media/a.mp4"));
+    assert_eq!(
+        path("file://%3F/C:/clips/a.mp4."),
+        Path::new(r"\\?\C:\clips\a.mp4.")
+    );
+    assert_eq!(
+        path("file://%3F/UNC/nas/my%20media%20/a.mp4"),
+        Path::new(r"\\?\UNC\nas\my media \a.mp4")
+    );
 }

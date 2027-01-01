@@ -49,8 +49,9 @@ struct UiSide {
     mid_gesture: bool,
     modal_open: bool,
     state: vv_mcp::GuiState,
-    /// Events the host ticked, for the UI's next frame.
-    events_for_ui: Vec<SessionEvent>,
+    /// Events the host ticked, for the UI's next frame, with the epoch of the
+    /// project they are about.
+    events_for_ui: Vec<(u64, SessionEvent)>,
     /// Events the UI ticked, for the calls waiting on them.
     events_for_host: Vec<SessionEvent>,
     open_timeline: Option<TimelineId>,
@@ -214,7 +215,11 @@ fn host_loop(shared: &Shared, inbox: &vv_mcp::McpInbox, ctx: &egui::Context) {
                 for event in &ticked {
                     pending.resolve(session, event);
                 }
-                shared.ui().events_for_ui.extend(ticked);
+                let epoch = session.epoch();
+                shared
+                    .ui()
+                    .events_for_ui
+                    .extend(ticked.into_iter().map(|event| (epoch, event)));
             }
         }
         let mid_gesture = shared.ui().mid_gesture;
@@ -378,14 +383,14 @@ fn open_project(shared: &Shared, request: McpRequest) {
         return;
     };
     let path = PathBuf::from(&args.path);
-    let lock = {
+    let (lock, epoch) = {
         let Some(slot) = shared.take_slot() else {
             return;
         };
         if slot.session.has_unsaved_changes() {
             return reply(request, Err(unsaved_changes()));
         }
-        slot.session.lock_project(&path)
+        (slot.session.lock_project(&path), slot.session.epoch())
     };
     let loaded = lock.and_then(|lock| {
         let mut project = vv_core::load_project(&path)?;
@@ -396,7 +401,11 @@ fn open_project(shared: &Shared, request: McpRequest) {
         Err(e) => Err(ToolError(format!("cannot open {}: {e}", args.path))),
         Ok((project, lock)) => match shared.take_slot() {
             None => return,
-            // The user may have edited meanwhile.
+            // The user may have opened a project or edited meanwhile.
+            Some(slot) if slot.session.epoch() != epoch => Err(ToolError(
+                "another project was opened in Venturi meanwhile: ask the user before replacing it"
+                    .into(),
+            )),
             Some(slot) if slot.session.has_unsaved_changes() => Err(unsaved_changes()),
             Some(mut slot) => {
                 slot.session.install_project(project, Some((path, lock)));
@@ -465,8 +474,12 @@ impl VenturiApp {
                 ui.open_timeline.take(),
             )
         };
-        for event in events {
-            self.handle_session_event(event);
+        for (epoch, event) in events {
+            // An export outlives its project, and holds back the proxies.
+            if epoch == self.session.epoch() || matches!(event, SessionEvent::ExportFinished { .. })
+            {
+                self.handle_session_event(event);
+            }
         }
         if let Some(id) =
             open_timeline.filter(|&id| self.session.project.timelines.contains_key(id))

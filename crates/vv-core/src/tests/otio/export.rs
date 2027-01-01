@@ -509,4 +509,12 @@ fn windows_paths_become_file_urls_with_the_drive_or_the_server() {
         )),
         "file://%3F/Volume%7B1f73a3c9-0000-0000-0000-000000000000%7D/a.mp4"
     );
+    assert_eq!(
+        file_url(Path::new(r"\\?\C:\clips\a.mp4.")),
+        "file://%3F/C:/clips/a.mp4."
+    );
+    assert_eq!(
+        file_url(Path::new(r"\\?\UNC\nas\my media \a.mp4")),
+        "file://%3F/UNC/nas/my%20media%20/a.mp4"
+    );
 }
