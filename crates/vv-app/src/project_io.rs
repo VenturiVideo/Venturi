@@ -151,13 +151,14 @@ impl VenturiApp {
             }
             E::ImportFinished {
                 job,
-                imported,
+                mut imported,
                 errors,
             } => {
                 // Everything was already in the pool: nothing started.
                 if (imported.is_empty() && errors.is_empty()) || self.is_agent_job(job) {
                     return;
                 }
+                imported.retain(|&id| self.session.project.media_pool.contains_key(id));
                 self.import_warnings = errors;
                 if let Some(&last) = imported.last() {
                     self.preview_media(last);
