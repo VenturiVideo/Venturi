@@ -23,6 +23,7 @@ mod library;
 mod library_copy;
 mod library_ui;
 mod limiter_panel;
+mod loudness_panel;
 mod mask_overlay;
 mod mask_panel;
 mod mcp_host;
@@ -2620,19 +2621,22 @@ impl VenturiApp {
             self.disk_caches.error = Some(disk_caches::adopt_error_text(name, dir, &e));
             return;
         }
-        match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
+        let previous = match dir.filter(|d| *d != vv_media::disk_cache::default_dir(name)) {
             Some(dir) => self.settings.cache_dirs.insert(name.to_owned(), dir),
             None => self.settings.cache_dirs.remove(name),
         };
         // This cache alone: reapplying all could move another under its workers.
         vv_media::disk_cache::set_dir(name, self.settings.cache_dirs.get(name).cloned());
         self.disk_caches.error = None;
-        if vv_media::disk_cache::dir(name) == old {
-            return;
+        let moved = vv_media::disk_cache::dir(name) != old;
+        if moved {
+            self.disk_caches.invalidate();
+            self.after_disk_cache_change(&[name]);
         }
-        self.disk_caches.invalidate();
-        self.after_disk_cache_change(&[name]);
-        self.persist_settings();
+        // A rejected override may already be using the default at runtime.
+        if moved || previous.as_ref() != self.settings.cache_dirs.get(name) {
+            self.persist_settings();
+        }
     }
 
     fn clear_disk_caches(&mut self, ctx: &egui::Context, names: Vec<&'static str>) {
@@ -3236,7 +3240,7 @@ impl VenturiApp {
     /// Drops the UI's references to timelines, media and folders gone from
     /// the project, e.g. by undoing the import or the timeline that
     /// created them.
-    fn forget_removed_entities(&mut self) {
+    pub(crate) fn forget_removed_entities(&mut self) {
         if self.browsing.is_some() && self.browsing_item().is_none() {
             self.stop_browsing();
         }
@@ -3276,6 +3280,14 @@ impl VenturiApp {
                     self.timeline_id = None;
                     self.timeline_state = timeline_ui::TimelineState::default();
                     self.active_clip = None;
+                    // While browsing, the audio and the frame are the preview's.
+                    if self.browsing.is_none() {
+                        if let Some(audio) = &mut self.timeline_audio {
+                            audio.pause();
+                        }
+                        self.reset_playback_speed_to_normal();
+                        self.last_viewer_frame_kind = None;
+                    }
                     return;
                 }
             }
@@ -4929,6 +4941,8 @@ impl VenturiApp {
                 &mixer_panel::ChainView {
                     installed: &installed,
                     scanning: self.plugin_scan_rx.is_some(),
+                    generation: self.session.history.generation(),
+                    playhead: self.timeline_state.playhead,
                     known: &|effect| {
                         self.timeline_audio
                             .as_ref()
@@ -4954,6 +4968,15 @@ impl VenturiApp {
                     },
                 },
             ));
+            if let Some(frame) = self.mixer_panel.seek_requested.take()
+                && frame != self.timeline_state.playhead
+            {
+                self.stop_browsing();
+                self.timeline_state.playhead = frame;
+                self.ensure_active_clip_matches_playhead(true);
+                self.sync_selection_to_playhead();
+                self.play_scrub_audio();
+            }
             if std::mem::take(&mut self.mixer_panel.rescan_requested) {
                 self.start_plugin_scan(ui.ctx(), true);
             }

@@ -2566,10 +2566,12 @@ pub enum AudioEffectKind {
     Equalizer(Equalizer),
     Vst3(Vst3Effect),
     Limiter(Limiter),
+    /// Measures what reaches it and lets it through untouched.
+    LoudnessMeter(LoudnessMeter),
 }
 
 impl AudioEffectKind {
-    pub const ALL: [AudioEffectKind; 5] = [
+    pub const ALL: [AudioEffectKind; 6] = [
         AudioEffectKind::Normalize {
             target_db: NORMALIZE_TARGET_DEFAULT,
             mode: NormalizeMode::SamplePeak,
@@ -2580,6 +2582,7 @@ impl AudioEffectKind {
         AudioEffectKind::Equalizer(Equalizer::DEFAULT),
         AudioEffectKind::Limiter(Limiter::DEFAULT),
         AudioEffectKind::Mono,
+        AudioEffectKind::LoudnessMeter(LoudnessMeter::DEFAULT),
     ];
 }
 
@@ -2668,6 +2671,22 @@ impl Limiter {
     };
     pub const CEILING_RANGE_DB: (f32, f32) = (-12.0, 0.0);
     pub const RELEASE_RANGE_MS: (f32, f32) = (10.0, 1000.0);
+}
+
+/// What the readings of a loudness meter are compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoudnessMeter {
+    pub target_lufs: f32,
+    pub peak_limit_db: f32,
+}
+
+impl LoudnessMeter {
+    pub const DEFAULT: Self = Self {
+        target_lufs: -14.0,
+        peak_limit_db: -1.0,
+    };
+    /// Around the target, still on it.
+    pub const TOLERANCE_LU: f32 = 1.0;
 }
 
 /// Three bands split at `crossovers_hz`, each with its own compressor.

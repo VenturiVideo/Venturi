@@ -376,8 +376,9 @@ pub struct ExternalVulkanDevice {
     /// A `VkPhysicalDeviceFeatures2` chain of what the device enabled: at
     /// least timeline semaphores and synchronization2.
     pub features: *const std::ffi::c_void,
-    /// Also used for compute and transfers.
     pub graphics_family: u32,
+    /// Also used for transfers; may be `graphics_family`.
+    pub compute_family: u32,
     pub decode_family: u32,
     pub encode_family: Option<u32>,
     /// `VkVideoCodecOperationFlagsKHR` of the decode and encode families.
@@ -460,7 +461,8 @@ pub unsafe fn wrap_vulkan_device(
         vk.nb_enabled_inst_extensions = keepalive._instance_extensions.len() as i32;
         vk.enabled_dev_extensions = keepalive._device_extensions.as_ptr();
         vk.nb_enabled_dev_extensions = keepalive._device_extensions.len() as i32;
-        const GRAPHICS_COMPUTE_TRANSFER: u32 = 0x1 | 0x2 | 0x4;
+        const GRAPHICS: u32 = 0x1;
+        const COMPUTE_TRANSFER: u32 = 0x2 | 0x4;
         const VIDEO_DECODE: u32 = 0x20;
         const VIDEO_ENCODE: u32 = 0x40;
         // VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR
@@ -468,7 +470,8 @@ pub unsafe fn wrap_vulkan_device(
         let encodes_h264 =
             device.encode_family.is_some() && device.encode_video_caps & ENCODE_H264 != 0;
         let families = [
-            Some((device.graphics_family, GRAPHICS_COMPUTE_TRANSFER, 0)),
+            Some((device.graphics_family, GRAPHICS, 0)),
+            Some((device.compute_family, COMPUTE_TRANSFER, 0)),
             Some((device.decode_family, VIDEO_DECODE, device.decode_video_caps)),
             device
                 .encode_family
