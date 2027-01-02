@@ -407,9 +407,12 @@ impl Drop for GpuYuvFrame {
     fn drop(&mut self) {
         if let Some(planes) = self.planes.take() {
             let mut pool = self.pool.lock().unwrap();
-            if pool.len() < POOLED_PLANES {
-                pool.push(planes);
+            // After a size change a full pool of old frames would never
+            // accept a pair at the new size.
+            if pool.len() == POOLED_PLANES {
+                pool.remove(0);
             }
+            pool.push(planes);
         }
     }
 }
@@ -823,7 +826,7 @@ impl FrameImporter {
             .iter()
             .position(|(y, _)| y.width() == width && y.height() == height)
         {
-            return pool.swap_remove(i);
+            return pool.remove(i);
         }
         drop(pool);
         let plane = |width, height, format| {

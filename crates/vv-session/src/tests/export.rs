@@ -1755,6 +1755,59 @@ fn zero_copy_decode_composes_the_same_pixels_as_the_download() {
     }
 }
 
+#[test]
+#[ignore = "requires a Vulkan video device"]
+fn a_full_import_pool_reuses_planes_after_a_size_change() {
+    let dir = TempDir::new("vv-import-pool");
+    let shared = open_zero_copy(None).unwrap();
+    let decode = |size| {
+        let path = dir.join(format!("{size}.mp4"));
+        vv_media::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=size={size}"),
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+            ],
+            &path,
+        );
+        let mut decoder = vv_media::Decoder::open_with(
+            &path,
+            std::slice::from_ref(&shared.decoder),
+            vv_media::HwPriority::Normal,
+        )
+        .unwrap();
+        decoder.set_keep_on_gpu(true);
+        let (_, vv_media::DecodedFrame::Gpu(frame)) = decoder.next_any_frame().unwrap().unwrap()
+        else {
+            panic!("expected a Vulkan frame");
+        };
+        frame
+    };
+    let large = decode("320x192");
+    let small = decode("160x96");
+    let batch: Vec<_> = (0..8)
+        .map(|_| import(&shared.importer, &large).unwrap())
+        .collect();
+    drop(batch);
+
+    let first = import(&shared.importer, &small).unwrap();
+    let y = first.y().clone();
+    let uv = first.uv().clone();
+    drop(first);
+    let next = import(&shared.importer, &small).unwrap();
+    shared
+        .device
+        .poll(vv_render::wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert_eq!(next.y(), &y);
+    assert_eq!(next.uv(), &uv);
+}
+
 /// A shared decoder of another device already in the list is dropped: its
 /// frames are not this importer's to copy.
 #[test]
