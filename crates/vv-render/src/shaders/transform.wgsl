@@ -27,6 +27,7 @@ struct TransformUniform {
     // 2 if its source is already drawn through its transform.
     extra: vec4<f32>,
     // x: 1 if U/V are interleaved in u_tex (NV12), v_tex then unused.
+    // z: transfer (0=SDR, 1=HLG, 2=PQ).
     planes: vec4<f32>,
     // Shader ids of the clip's active filters, in order of application
     // (0 = empty slot); see `filter_shader_id` in compositor.rs, the only
@@ -231,6 +232,49 @@ fn yuv_to_rgb(y_sample: f32, u_sample: f32, v_sample: f32, matrix_id: i32, full_
     return clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// BT.2020 `rgb` (0-1, still encoded) as SDR BT.709; `transfer_id` as in
+// `TransformUniform.planes`. Must stay aligned with `Transfer::to_sdr` in
+// vv-core, where the steps are explained.
+fn hdr_to_sdr(rgb: vec3<f32>, transfer_id: i32) -> vec3<f32> {
+    let white = 203.0;
+    let peak = 1000.0;
+    let knee = 0.5;
+
+    var nits: vec3<f32>;
+    if (transfer_id == 1) {
+        let scene = select(
+            (exp((rgb - 0.5599107) / 0.17883277) + 0.28466892) / 12.0,
+            rgb * rgb / 3.0,
+            rgb <= vec3<f32>(0.5),
+        );
+        let luma = dot(scene, vec3<f32>(0.2627, 0.6780, 0.0593));
+        nits = scene * peak * pow(max(luma, 1e-6), 0.2);
+    } else {
+        let p = pow(rgb, vec3<f32>(1.0 / 78.84375));
+        let ratio = max(p - 0.8359375, vec3<f32>(0.0)) / (18.8515625 - 18.6875 * p);
+        nits = 10000.0 * pow(ratio, vec3<f32>(1.0 / 0.1593017578125));
+    }
+    let light = nits / white;
+    let linear = max(
+        vec3<f32>(
+            dot(light, vec3<f32>(1.660491, -0.587641, -0.07285)),
+            dot(light, vec3<f32>(-0.12455, 1.1329, -0.008349)),
+            dot(light, vec3<f32>(-0.018151, -0.100579, 1.11873)),
+        ),
+        vec3<f32>(0.0),
+    );
+
+    let brightest = max(linear.r, max(linear.g, linear.b));
+    var gain = 1.0;
+    if (brightest > knee) {
+        let over = (brightest - knee) / (1.0 - knee);
+        let top = (peak / white - knee) / (1.0 - knee);
+        let compressed = over * (1.0 + over / (top * top)) / (1.0 + over);
+        gain = min(knee + (1.0 - knee) * compressed, 1.0) / brightest;
+    }
+    return pow(clamp(linear * gain, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.4));
+}
+
 // The output pixel in the layer's space before the fit: fractions of the
 // output frame from the center of the clip, Y down. Inverse of position,
 // then of rotation and zoom around the anchor.
@@ -419,6 +463,9 @@ fn shade(in: VertexOutput) -> vec4<f32> {
             let matrix_id = i32(transform.color.x);
             let full_range = transform.color.y > 0.5;
             rgb = yuv_to_rgb(y_sample, u_sample, v_sample, matrix_id, full_range);
+            if (transform.planes.z > 0.5) {
+                rgb = hdr_to_sdr(rgb, i32(transform.planes.z));
+            }
             out_alpha = alpha;
         }
     }

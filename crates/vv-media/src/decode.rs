@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use vv_core::FrameIdx;
 
-pub use vv_core::ColorMatrix;
+pub use vv_core::{ColorMatrix, Transfer};
 
 /// The 4:2:0 chroma of a `FrameYuv420`.
 #[derive(Clone)]
@@ -52,6 +52,8 @@ pub struct FrameYuv420 {
     pub matrix: ColorMatrix,
     /// `true` = full range (0-255), `false` = limited (16-235/240), the norm.
     pub full_range: bool,
+    /// An HDR one is converted to SDR where the YUV becomes RGB.
+    pub transfer: Transfer,
     /// Per-pixel coverage (`width`x`height`, not subsampled, *straight*
     /// non-premultiplied alpha): `Some` when the source format has an alpha
     /// channel (`format_has_alpha`), `None` when it is opaque. A PNG with
@@ -109,7 +111,12 @@ impl FrameYuv420 {
         let r = luma + 2.0 * (1.0 - kr) * v;
         let b = luma + 2.0 * (1.0 - kb) * u;
         let g = (luma - kr * r - kb * b) / kg;
-        [r, g, b].map(|c| c.clamp(0.0, 255.0) as u8)
+        let rgb = [r, g, b].map(|c| c.clamp(0.0, 255.0));
+        match self.transfer {
+            Transfer::Sdr => rgb,
+            hdr => hdr.to_sdr(rgb.map(|c| c / 255.0)).map(|c| c * 255.0),
+        }
+        .map(|c| c as u8)
     }
 }
 
@@ -117,6 +124,15 @@ impl FrameYuv420 {
 /// budgets before having decoded it.
 pub fn yuv420_frame_bytes(width: u32, height: u32) -> usize {
     width as usize * height as usize * 3 / 2
+}
+
+/// HDR only if the source signals it: never guessed.
+fn transfer_of(frame: &ffmpeg::frame::Video) -> Transfer {
+    match frame.color_transfer_characteristic() {
+        color::TransferCharacteristic::ARIB_STD_B67 => Transfer::Hlg,
+        color::TransferCharacteristic::SMPTE2084 => Transfer::Pq,
+        _ => Transfer::Sdr,
+    }
 }
 
 /// Matrix when the source does not signal it: BT.601 below 720 rows,
@@ -781,8 +797,9 @@ impl Decoder {
         if self.keep_on_gpu && shared && crate::hw::is_single_nv12_vulkan(decoded) {
             let matrix = guess_matrix(decoded.color_space(), decoded.height());
             let full_range = decoded.color_range() == color::Range::JPEG;
+            let transfer = transfer_of(decoded);
             let target = fitted_size((decoded.width(), decoded.height()), self.max_size);
-            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range);
+            let frame = crate::hw::HwFrame::new(decoded, target, matrix, full_range, transfer);
             return Ok(DecodedFrame::Gpu(Arc::new(frame)));
         }
         Ok(DecodedFrame::Cpu(self.convert(decoded)?))
@@ -800,6 +817,7 @@ impl Decoder {
             decoded
         };
         let matrix = guess_matrix(decoded.color_space(), decoded.height());
+        let transfer = transfer_of(decoded);
         let format = decoded.format();
         // An RGB frame always declares itself `JPEG`, but that is the range of
         // the RGB, not of the YUV sws derives from it: there it converts to
@@ -809,8 +827,14 @@ impl Decoder {
             && (decoded.color_range() == color::Range::JPEG
                 || without_deprecated_range(format) != format);
         decoded.set_format(without_deprecated_range(format));
-        let frame =
-            yuv420_from_decoded(&mut self.scaler, decoded, matrix, full_range, self.max_size)?;
+        let frame = yuv420_from_decoded(
+            &mut self.scaler,
+            decoded,
+            matrix,
+            full_range,
+            transfer,
+            self.max_size,
+        )?;
         Ok(Arc::new(frame))
     }
 }
@@ -911,6 +935,7 @@ fn yuv420_from_decoded(
     decoded: &ffmpeg::frame::Video,
     matrix: ColorMatrix,
     full_range: bool,
+    transfer: Transfer,
     max_size: Option<(u32, u32)>,
 ) -> Result<FrameYuv420, crate::MediaError> {
     let size = fitted_size((decoded.width(), decoded.height()), max_size);
@@ -970,6 +995,7 @@ fn yuv420_from_decoded(
         chroma_height: scaled.plane_height(1),
         matrix,
         full_range,
+        transfer,
         alpha,
     })
 }

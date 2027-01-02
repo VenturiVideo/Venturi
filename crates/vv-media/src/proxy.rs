@@ -6,14 +6,20 @@
 //! Global cache keyed by `content_hash`, not next to the project: it serves
 //! every project using the same file, even before saving.
 
-use crate::decode::{Chroma, ColorMatrix, Decoder};
+use crate::decode::{Chroma, ColorMatrix, Decoder, Transfer};
 use ffmpeg::Dictionary;
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::{self, Pixel};
 use ffmpeg::software::scaling::{context::Context as Scaler, flag::Flags};
 use ffmpeg::util::color;
 use ffmpeg_next as ffmpeg;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+/// Files no longer used. A mark and not a deletion, which fails in a read-only
+/// folder and, on Windows, on a file the preview has open.
+static OUTDATED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 /// Trade-off between decoding speed and sharpness of the preview. Each
 /// quality has its own file, so switching back does not regenerate.
@@ -78,13 +84,27 @@ pub fn proxies_dir() -> PathBuf {
 /// Path of the proxy file for this `content_hash`, whether the file exists
 /// yet or not — see `proxy_exists`.
 pub fn proxy_path_for(content_hash: u64, quality: ProxyQuality) -> PathBuf {
-    proxies_dir().join(format!("{content_hash:016x}{}.mp4", quality.file_suffix()))
+    let hdr = file_path(content_hash, quality, true);
+    if hdr.is_file() {
+        hdr
+    } else {
+        file_path(content_hash, quality, false)
+    }
 }
 
-/// One `stat` per call instead of in-memory state: the file is written by
-/// another thread, so no synchronization is needed this way.
+/// HDR proxies have their own name: one made before they were tagged can be
+/// open in the preview, which goes to the new one because the path changes.
+fn file_path(content_hash: u64, quality: ProxyQuality, hdr: bool) -> PathBuf {
+    let hdr = if hdr { "-hdr" } else { "" };
+    let suffix = quality.file_suffix();
+    proxies_dir().join(format!("{content_hash:016x}{suffix}{hdr}.mp4"))
+}
+
+/// Whether there is a proxy to use: `check_proxy` rules out the outdated ones.
+/// Asks the disk at every call: the file is written by another thread.
 pub fn proxy_exists(content_hash: u64, quality: ProxyQuality) -> bool {
-    proxy_path_for(content_hash, quality).is_file()
+    let path = proxy_path_for(content_hash, quality);
+    path.is_file() && !OUTDATED.lock().unwrap().contains(&path)
 }
 
 /// Generates the proxy and writes it atomically (temporary file + `rename`),
@@ -115,7 +135,8 @@ pub fn generate_proxy(
 
     let dir = proxies_dir();
     std::fs::create_dir_all(&dir)?;
-    let final_path = proxy_path_for(content_hash, quality);
+    let hdr = first_frame.transfer != Transfer::Sdr;
+    let final_path = file_path(content_hash, quality, hdr);
     let tmp_path = dir.join(format!(
         "{content_hash:016x}{}.tmp-{}.mp4",
         quality.file_suffix(),
@@ -131,6 +152,7 @@ pub fn generate_proxy(
             decoder.fps(),
             first_frame.matrix,
             first_frame.full_range,
+            first_frame.transfer,
         )?;
         enc.write_frame(&first_frame)?;
         let mut frames = 1u64;
@@ -138,21 +160,58 @@ pub fn generate_proxy(
             return Err(crate::MediaError::Cancelled);
         }
         while let Some((_, frame)) = decoder.next_frame()? {
+            // The proxy stream carries a single tag.
+            if frame.transfer != first_frame.transfer {
+                return Err(crate::MediaError::NoStream(format!(
+                    "the transfer function changes within {}",
+                    source_path.display()
+                )));
+            }
             enc.write_frame(&frame)?;
             frames += 1;
             if !on_frame(frames) {
                 return Err(crate::MediaError::Cancelled);
             }
         }
-        enc.finish()
+        enc.finish()?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
 
-    std::fs::rename(&tmp_path, &final_path)?;
+    OUTDATED.lock().unwrap().remove(&final_path);
+    if hdr {
+        // The one it replaces, if any: when it cannot go now, it is not used.
+        let _ = std::fs::remove_file(file_path(content_hash, quality, false));
+    }
     Ok(final_path)
+}
+
+/// Marks the proxy of an HDR source made before proxies carried the HDR tag:
+/// the preview would show other colors than the export. `false` if the source
+/// could not be read to tell. Opens the files: not for the UI thread.
+pub fn check_proxy(source_path: &Path, content_hash: u64, quality: ProxyQuality) -> bool {
+    let proxy_path = proxy_path_for(content_hash, quality);
+    if !proxy_path.is_file() || first_transfer(&proxy_path) != Some(Transfer::Sdr) {
+        return true;
+    }
+    let Some(source) = first_transfer(source_path) else {
+        return false;
+    };
+    if source != Transfer::Sdr {
+        OUTDATED.lock().unwrap().insert(proxy_path);
+    }
+    true
+}
+
+/// From the first frame, like the tag `generate_proxy` writes: a new proxy is
+/// never outdated.
+fn first_transfer(path: &Path) -> Option<Transfer> {
+    let (_, frame) = Decoder::open(path).ok()?.next_frame().ok()??;
+    Some(frame.transfer)
 }
 
 /// Dimensions scaled preserving the aspect ratio, width at most `max_w`,
@@ -187,6 +246,15 @@ fn to_ffmpeg_range(full_range: bool) -> color::Range {
     }
 }
 
+fn hdr_characteristic(transfer: Transfer) -> Option<ffmpeg::ffi::AVColorTransferCharacteristic> {
+    use ffmpeg::ffi::AVColorTransferCharacteristic::*;
+    match transfer {
+        Transfer::Sdr => None,
+        Transfer::Hlg => Some(AVCOL_TRC_ARIB_STD_B67),
+        Transfer::Pq => Some(AVCOL_TRC_SMPTE2084),
+    }
+}
+
 /// Proxy encoder: video only (preview audio comes from the originals),
 /// tuned for speed and not quality. Opposite goals to the export `Encoder`,
 /// hence not shared.
@@ -213,6 +281,7 @@ impl ProxyEncoder {
         fps: vv_core::Rational,
         matrix: ColorMatrix,
         full_range: bool,
+        transfer: Transfer,
     ) -> Result<Self, crate::MediaError> {
         let mut octx = format::output(path)?;
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
@@ -233,6 +302,14 @@ impl ProxyEncoder {
         ctx.set_frame_rate(Some(ffmpeg::Rational::new(fps.num, fps.den)));
         ctx.set_colorspace(to_ffmpeg_space(matrix));
         ctx.set_color_range(to_ffmpeg_range(full_range));
+        if let Some(trc) = hdr_characteristic(transfer) {
+            // ffmpeg-next has no setter for primaries/trc.
+            unsafe {
+                let raw = ctx.as_mut_ptr();
+                (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
+                (*raw).color_trc = trc;
+            }
+        }
         if global_header {
             ctx.set_flags(codec::Flags::GLOBAL_HEADER);
         }

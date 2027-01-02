@@ -13,6 +13,7 @@ fn frame() -> Arc<FrameYuv420> {
         chroma_height: 1,
         matrix: vv_media::ColorMatrix::Bt601,
         full_range: false,
+        transfer: vv_media::Transfer::Sdr,
         alpha: None,
     })
 }

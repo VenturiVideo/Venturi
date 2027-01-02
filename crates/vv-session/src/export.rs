@@ -352,6 +352,7 @@ fn import(
             frame.height,
             frame.matrix,
             frame.full_range,
+            frame.transfer,
         )
     })
 }
@@ -485,6 +486,7 @@ pub fn import_now(
             frame.target,
             frame.matrix,
             frame.full_range,
+            frame.transfer,
             Box::new(frame.clone()),
         )
     }

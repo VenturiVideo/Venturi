@@ -1,7 +1,7 @@
 //! Proxy generation on a dedicated thread, one at a time: kept separate from
 //! `render_ahead`'s worker so it does not slow down playback decoding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -28,6 +28,9 @@ pub enum ProxyState {
 #[derive(Default)]
 struct Shared {
     states: Mutex<HashMap<u64, ProxyState>>,
+    /// Ready media whose source could not be read to check the proxy: the next
+    /// `enqueue` tries again.
+    unchecked: Mutex<HashSet<u64>>,
     paused: Mutex<bool>,
     resume: Condvar,
     shutdown: AtomicBool,
@@ -60,7 +63,10 @@ pub struct ProxyProgress {
 /// Bound to one quality: changing it means spawning a new worker.
 pub struct ProxyWorker {
     shared: Arc<Shared>,
-    worker: Worker<Job>,
+    /// Checks the existing proxies and owns the worker that generates: an
+    /// outdated proxy is out of use at once, also during a pause or a long
+    /// generation.
+    checker: Worker<Job>,
     quality: ProxyQuality,
 }
 
@@ -68,7 +74,7 @@ impl ProxyWorker {
     pub fn spawn(quality: ProxyQuality) -> Self {
         let shared = Arc::new(Shared::default());
         let worker_shared = Arc::clone(&shared);
-        let worker = Worker::spawn(move |rx: mpsc::Receiver<Job>| {
+        let generator = Worker::spawn(move |rx: mpsc::Receiver<Job>| {
             let shared = worker_shared;
             while let Ok(job) = rx.recv() {
                 if !shared.wait_while_paused() {
@@ -109,9 +115,27 @@ impl ProxyWorker {
                 }
             }
         });
+        let checker_shared = Arc::clone(&shared);
+        let checker = Worker::spawn(move |rx: mpsc::Receiver<Job>| {
+            let shared = checker_shared;
+            while let Ok(job) = rx.recv() {
+                if shared.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !vv_media::proxy::check_proxy(&job.path, job.content_hash, quality) {
+                    shared.unchecked.lock().unwrap().insert(job.content_hash);
+                }
+                if vv_media::proxy::proxy_exists(job.content_hash, quality) {
+                    shared.set_state(job.content_hash, ProxyState::Ready);
+                } else {
+                    shared.set_state(job.content_hash, ProxyState::Queued);
+                    generator.send(job);
+                }
+            }
+        });
         Self {
             shared,
-            worker,
+            checker,
             quality,
         }
     }
@@ -122,11 +146,14 @@ impl ProxyWorker {
     pub fn enqueue(&self, path: PathBuf, content_hash: u64, duration_frames: u64) {
         {
             let mut states = self.shared.states.lock().unwrap();
-            if matches!(
-                states.get(&content_hash),
-                Some(ProxyState::Queued | ProxyState::Generating(_) | ProxyState::Ready)
-            ) {
-                return;
+            match states.get(&content_hash) {
+                Some(ProxyState::Queued | ProxyState::Generating(_)) => return,
+                Some(ProxyState::Ready)
+                    if !self.shared.unchecked.lock().unwrap().remove(&content_hash) =>
+                {
+                    return;
+                }
+                _ => {}
             }
             let state = if vv_media::proxy::proxy_exists(content_hash, self.quality) {
                 ProxyState::Ready
@@ -134,11 +161,8 @@ impl ProxyWorker {
                 ProxyState::Queued
             };
             states.insert(content_hash, state);
-            if state == ProxyState::Ready {
-                return;
-            }
         }
-        self.worker.send(Job {
+        self.checker.send(Job {
             path,
             content_hash,
             duration_frames,
@@ -194,7 +218,7 @@ impl ProxyWorker {
 
 impl Drop for ProxyWorker {
     fn drop(&mut self) {
-        // Also interrupts an encode in progress or paused before `worker`
+        // Also interrupts an encode in progress or paused before `checker`
         // waits for the thread: otherwise it would wait for the end of the file.
         self.shared.shutdown.store(true, Ordering::Relaxed);
         self.set_paused(false);

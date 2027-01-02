@@ -13,6 +13,7 @@ struct OwnedYuvFrame {
     chroma_height: u32,
     matrix: ColorMatrix,
     full_range: bool,
+    transfer: Transfer,
 }
 
 impl OwnedYuvFrame {
@@ -29,6 +30,7 @@ impl OwnedYuvFrame {
             chroma_height: self.chroma_height,
             matrix: self.matrix,
             full_range: self.full_range,
+            transfer: self.transfer,
             alpha: OPAQUE,
         }
     }
@@ -56,6 +58,7 @@ fn solid_frame(
         chroma_height: ch,
         matrix,
         full_range,
+        transfer: Transfer::Sdr,
     }
 }
 
@@ -91,6 +94,7 @@ fn quadrant_frame() -> OwnedYuvFrame {
         chroma_height: ch,
         matrix: ColorMatrix::Bt601,
         full_range: true,
+        transfer: Transfer::Sdr,
     }
 }
 
@@ -190,6 +194,43 @@ fn yuv_to_rgb_matches_the_reference_formula_across_matrices_and_ranges() {
             assert!(
                 (got[i] as i16 - expected[i] as i16).abs() <= 2,
                 "matrix={matrix:?} full_range={full_range}: got={got:?} expected={expected:?}"
+            );
+        }
+    }
+}
+
+/// The shader and `Transfer::to_sdr` are the same formula written twice.
+#[test]
+fn hdr_frames_render_as_the_sdr_the_cpu_computes() {
+    let compositor = Compositor::new_headless();
+    for transfer in [Transfer::Sdr, Transfer::Hlg, Transfer::Pq] {
+        for (y, u, v) in [
+            (40, 128, 128),
+            (120, 100, 150),
+            (160, 140, 110),
+            (220, 128, 128),
+        ] {
+            let input = OwnedYuvFrame {
+                transfer,
+                ..solid_frame(2, 2, y, u, v, ColorMatrix::Bt2020, false)
+            };
+            let out = compositor.render_frame(
+                &input.as_yuv_frame(),
+                &Transform::default(),
+                OutputFrame::exact(2, 2),
+            );
+            let encoded = yuv_to_rgb_reference(y, u, v, ColorMatrix::Bt2020, false);
+            let [r, g, b] = transfer
+                .to_sdr(encoded.map(|c| c as f32 / 255.0))
+                .map(|c| (c * 255.0).round() as u8);
+            assert!(
+                out[..3]
+                    .iter()
+                    .zip([r, g, b])
+                    .all(|(o, e)| o.abs_diff(e) <= 3),
+                "{transfer:?} {y}/{u}/{v}: got {:?}, expected {:?}",
+                &out[..3],
+                [r, g, b]
             );
         }
     }
@@ -1544,6 +1585,7 @@ fn an_interleaved_chroma_renders_like_the_planar_one() {
         chroma_height: ch,
         matrix: ColorMatrix::Bt709,
         full_range: false,
+        transfer: Transfer::Sdr,
         alpha: OPAQUE,
     };
     let render = |chroma| {

@@ -379,6 +379,7 @@ pub struct GpuYuvFrame {
     pool: Arc<Mutex<Vec<(wgpu::Texture, wgpu::Texture)>>>,
     pub matrix: vv_core::ColorMatrix,
     pub full_range: bool,
+    pub transfer: vv_core::Transfer,
 }
 
 impl GpuYuvFrame {
@@ -620,6 +621,7 @@ impl FrameImporter {
         target: (u32, u32),
         matrix: vv_core::ColorMatrix,
         full_range: bool,
+        transfer: vv_core::Transfer,
         keepalive: Box<dyn Send>,
     ) -> Result<GpuYuvFrame, vk::Result> {
         let semaphore = vk::Semaphore::from_raw(image.semaphore);
@@ -804,6 +806,7 @@ impl FrameImporter {
             pool: self.pool.clone(),
             matrix,
             full_range,
+            transfer,
         })
     }
 
@@ -886,6 +889,7 @@ impl FrameImporter {
         height: u32,
         matrix: vv_core::ColorMatrix,
         full_range: bool,
+        transfer: vv_core::Transfer,
     ) -> GpuYuvFrame {
         let (y, uv) = self.planes(width, height);
         let mut transition = self.device.create_command_encoder(&Default::default());
@@ -992,6 +996,7 @@ impl FrameImporter {
             pool: self.pool.clone(),
             matrix,
             full_range,
+            transfer,
         }
     }
 }
@@ -1143,6 +1148,7 @@ impl FrameImporter {
         _target: (u32, u32),
         _matrix: vv_core::ColorMatrix,
         _full_range: bool,
+        _transfer: vv_core::Transfer,
         _keepalive: Box<dyn Send>,
     ) -> Result<GpuYuvFrame, vk::Result> {
         unreachable!("no FrameImporter on macOS")
@@ -1157,6 +1163,7 @@ impl FrameImporter {
         _height: u32,
         _matrix: vv_core::ColorMatrix,
         _full_range: bool,
+        _transfer: vv_core::Transfer,
     ) -> GpuYuvFrame {
         unreachable!("no FrameImporter on macOS")
     }

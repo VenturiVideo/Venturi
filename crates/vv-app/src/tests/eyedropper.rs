@@ -84,6 +84,7 @@ fn green_and_red(width: u32, height: u32) -> FrameYuv420 {
         chroma_height: ch,
         matrix: vv_media::ColorMatrix::Bt709,
         full_range: true,
+        transfer: vv_media::Transfer::Sdr,
         alpha: None,
     }
 }
