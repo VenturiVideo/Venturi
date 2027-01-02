@@ -230,7 +230,7 @@ fn a_preset_applies_to_the_selection() {
         &[Attribute::Opacity],
         KeyframeAnchor::Start,
     );
-    let id = app.library.add_preset(preset).unwrap();
+    let id = app.library.add_preset(preset);
     let target = add_clip(&mut app, track, 100, 20);
     app.timeline_state
         .set_selection(std::collections::BTreeSet::from([(track, target)]), None);

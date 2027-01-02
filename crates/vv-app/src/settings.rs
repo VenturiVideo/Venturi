@@ -1210,10 +1210,14 @@ impl Settings {
             cache_dirs: self.cache_dirs.clone(),
         };
         let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+        // Called every 30 s from the UI thread, and a synced write waits for the disk.
+        if std::fs::read(path).is_ok_and(|saved| saved == text.as_bytes()) {
+            return Ok(());
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        vv_core::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

@@ -5163,6 +5163,28 @@ fn closing_the_window_asks_to_save_unsaved_changes() {
     assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
 }
 
+#[test]
+fn closing_the_window_stops_once_on_a_failed_library_write() {
+    let dir = vv_media::test_support::TempDir::new("vv-app-close-library");
+    std::fs::create_dir(dir.join("folders.json")).unwrap();
+    for confirmed in [false, true] {
+        let mut app = VenturiApp {
+            library: library::Library::open(dir.to_path_buf()),
+            quit_confirmed: confirmed,
+            ..Default::default()
+        };
+        app.library.add_folder("Folder".into(), None);
+
+        let commands = close_request_commands(&mut app);
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert!(app.project_error.is_some());
+
+        let commands = close_request_commands(&mut app);
+        assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
+    }
+}
+
 /// A media with *two* audio streams (e.g. stereo mix + separate 5.1, the
 /// real bug that motivated `Clip::audio_stream_index`): the import must
 /// create one audio clip per stream, on separate audio tracks (the

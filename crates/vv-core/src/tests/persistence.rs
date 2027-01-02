@@ -474,7 +474,7 @@ fn a_file_with_the_name_of_a_temp_file_is_left_alone() {
     let dir = TempDir::new("vv-core-persistence-taken");
     let path = dir.join("project.vvproj");
     let taken = dir.join(format!(
-        ".vvproj-save.{}.{}.tmp",
+        ".venturi-save.{}.{}.tmp",
         std::process::id(),
         SAVE.load(Ordering::Relaxed)
     ));

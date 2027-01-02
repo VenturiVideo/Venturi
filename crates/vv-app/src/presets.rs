@@ -232,12 +232,11 @@ impl VenturiApp {
             .into_iter()
             .filter(|a| dialog.selected.contains(a))
             .collect();
-        let result = match dialog.editing {
+        match dialog.editing {
             Some(id) => self.library.update_preset(&id, |p| *p = preset),
-            None => self.library.add_preset(preset).map(drop),
-        };
-        if let Err(e) = result {
-            self.project_error = Some(t!("library.save_failed", error = e).into_owned());
+            None => {
+                self.library.add_preset(preset);
+            }
         }
     }
 

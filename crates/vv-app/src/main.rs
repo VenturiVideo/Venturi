@@ -4621,7 +4621,7 @@ impl VenturiApp {
         if let Some((preset, targets)) = self.timeline_state.preset_drop.take() {
             self.apply_preset_by_id(&preset, &targets);
         }
-        self.poll_library();
+        self.poll_library(ui.ctx());
         self.poll_library_copies();
         if let Some(targets) = self.timeline_state.speed_dialog_requested.take() {
             self.open_speed_dialog(targets);

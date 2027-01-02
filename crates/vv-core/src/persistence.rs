@@ -1,4 +1,4 @@
-//! Saving and loading the project in RON.
+//! Saving and loading the project in RON, and the safe replacement of a file.
 
 use crate::model::Project;
 use std::fs::File;
@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Names each save's temp file, so two saves of one project never share it.
+/// Names each save's temp file, so two saves of one file never share it.
 static SAVE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
@@ -21,17 +21,22 @@ pub enum PersistenceError {
     AlreadyOpen,
 }
 
-/// Atomic: the file at `path` is either the previous project or the new one,
-/// never a partial write, even if saving fails or the process dies midway.
 pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceError> {
     let contents = ron::ser::to_string_pretty(project, ron::ser::PrettyConfig::default())?;
+    write_atomic(path, contents.as_bytes())?;
+    Ok(())
+}
+
+/// Atomic: the file at `path` is either the previous one or the new one,
+/// never a partial write, even if writing fails or the process dies midway.
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let target = resolve_links(path);
     // The rename needs only the folder's permission: this keeps a file
     // that forbids writing from being replaced.
     let existing = match std::fs::OpenOptions::new().write(true).open(&target) {
         Ok(file) => Some(file),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     let dir = match target.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -43,11 +48,10 @@ pub fn save_project(project: &Project, path: &Path) -> Result<(), PersistenceErr
         copy_access(existing, &file);
     }
     drop(existing);
-    let written =
-        write_synced(file, contents.as_bytes()).and_then(|()| std::fs::rename(&tmp, &target));
+    let written = write_synced(file, contents).and_then(|()| std::fs::rename(&tmp, &target));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
+        return Err(e);
     }
     // Makes the rename itself survive a crash; best effort.
     #[cfg(unix)]
@@ -83,9 +87,9 @@ fn create_temp(dir: &Path, private: bool) -> std::io::Result<(PathBuf, File)> {
     #[cfg(not(unix))]
     let _ = private;
     loop {
-        // Bounded, whatever the length of the project's name.
+        // Bounded, whatever the length of the file's name.
         let tmp = dir.join(format!(
-            ".vvproj-save.{}.{}.tmp",
+            ".venturi-save.{}.{}.tmp",
             std::process::id(),
             SAVE.fetch_add(1, Ordering::Relaxed)
         ));
