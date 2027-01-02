@@ -220,8 +220,14 @@ settings.hw_decode_intel_experimental:
   en: "Experimental Intel Vulkan decoding (restart required)"
   it: "Decodifica Vulkan Intel sperimentale (richiede riavvio)"
 settings.hw_decode_intel_experimental_hint:
-  en: "On Intel GPUs from Gen9 to Gen11 (Skylake to Ice Lake), Mesa offers Vulkan video decoding only as an experimental feature (ANV_DEBUG=video-decode). It can be faster and frees the CPU, but the driver may decode some files wrongly. Newer Intel GPUs do not need it."
-  it: "Sulle GPU Intel dalla Gen9 alla Gen11 (da Skylake a Ice Lake), Mesa offre la decodifica Vulkan video solo come funzione sperimentale (ANV_DEBUG=video-decode). Può essere più veloce e libera la CPU, ma il driver potrebbe decodificare male alcuni file. Le GPU Intel più recenti non ne hanno bisogno."
+  en: "On some Intel GPUs, such as Gen9 to Gen11 (Skylake to Ice Lake) and Tiger Lake, Mesa offers Vulkan video decoding only as an experimental feature (ANV_DEBUG=video-decode). It can be faster and frees the CPU, but the driver may decode some files wrongly."
+  it: "Su alcune GPU Intel, come quelle dalla Gen9 alla Gen11 (da Skylake a Ice Lake) e Tiger Lake, Mesa offre la decodifica Vulkan video solo come funzione sperimentale (ANV_DEBUG=video-decode). Può essere più veloce e libera la CPU, ma il driver potrebbe decodificare male alcuni file."
+settings.hw_encode_intel_experimental:
+  en: "Experimental Intel Vulkan encoding (restart required)"
+  it: "Codifica Vulkan Intel sperimentale (richiede riavvio)"
+settings.hw_encode_intel_experimental_hint:
+  en: "On some Intel GPUs, such as Tiger Lake, Mesa offers Vulkan video encoding only as an experimental feature (ANV_DEBUG=video-encode). Exports can be faster, but check the result: the driver may encode some videos wrongly. The Vulkan encoder is not offered if it fails a color check."
+  it: "Su alcune GPU Intel, come Tiger Lake, Mesa offre la codifica Vulkan video solo come funzione sperimentale (ANV_DEBUG=video-encode). L'esportazione può essere più veloce, ma controlla il risultato: il driver potrebbe codificare male alcuni video. L'encoder Vulkan non viene proposto se non supera un controllo dei colori."
 settings.hw_decode_memory:
   en: "GPU decoding memory:"
   it: "Memoria decodifica GPU:"

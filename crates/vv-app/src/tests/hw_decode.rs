@@ -106,3 +106,25 @@ fn device_labels_name_the_backend_and_the_gpu() {
         "Vulkan, Intel(R) UHD Graphics 620"
     );
 }
+
+#[test]
+fn a_driver_flag_joins_the_ones_already_set_once() {
+    let with_encode = |set: &str| {
+        let mut flags = OsString::from(set);
+        add_flag(&mut flags, "video-encode");
+        flags
+    };
+    assert_eq!(with_encode(""), "video-encode");
+    assert_eq!(with_encode("video-decode"), "video-decode,video-encode");
+    assert_eq!(with_encode("video-encode,bt"), "video-encode,bt");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_driver_flag_keeps_a_value_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut flags = OsString::from_vec(b"bt,\xff".to_vec());
+    add_flag(&mut flags, "video-encode");
+    add_flag(&mut flags, "video-encode");
+    assert_eq!(flags.into_vec(), b"bt,\xff,video-encode");
+}

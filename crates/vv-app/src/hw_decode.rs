@@ -1,6 +1,7 @@
 //! Which GPU decodes video (Settings > Playback): the setting resolved to
 //! the devices every decoder of the app tries, in order.
 
+use std::ffi::OsString;
 use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 use vv_media::HwDevice;
 use vv_render::wgpu;
@@ -44,19 +45,33 @@ impl HwDecodeMode {
 const NVIDIA_VENDOR_ID: u32 = 0x10de;
 const INTEL_VENDOR_ID: u32 = 0x8086;
 
-/// Mesa's ANV offers Vulkan video before Gen12 only behind this flag, read
+/// On some GPUs Mesa's ANV offers Vulkan video only behind these flags, read
 /// when a Vulkan instance starts.
 ///
 /// # Safety
 /// No other thread may be running (`std::env::set_var`).
-pub unsafe fn enable_intel_experimental_decode() {
-    const FLAG: &str = "video-decode";
-    let flags = match std::env::var("ANV_DEBUG") {
-        Ok(flags) if flags.split(',').any(|flag| flag == FLAG) => return,
-        Ok(flags) if !flags.is_empty() => format!("{flags},{FLAG}"),
-        _ => FLAG.to_owned(),
-    };
-    unsafe { std::env::set_var("ANV_DEBUG", flags) };
+pub unsafe fn enable_intel_experimental(decode: bool, encode: bool) {
+    const VARIABLE: &str = "ANV_DEBUG";
+    let mut flags = std::env::var_os(VARIABLE).unwrap_or_default();
+    for (enabled, flag) in [(decode, "video-decode"), (encode, "video-encode")] {
+        if enabled {
+            add_flag(&mut flags, flag);
+        }
+    }
+    if !flags.is_empty() {
+        unsafe { std::env::set_var(VARIABLE, flags) };
+    }
+}
+
+fn add_flag(flags: &mut OsString, flag: &str) {
+    let mut set = flags.as_encoded_bytes().split(|&byte| byte == b',');
+    if set.any(|f| f == flag.as_bytes()) {
+        return;
+    }
+    if !flags.is_empty() {
+        flags.push(",");
+    }
+    flags.push(flag);
 }
 
 /// `None` while `start` is still enumerating the GPUs.

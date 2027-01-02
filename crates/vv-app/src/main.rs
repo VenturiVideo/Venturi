@@ -5400,10 +5400,13 @@ fn main() -> eframe::Result<()> {
         .map(settings::Settings::load)
         .unwrap_or_default();
     let cache_errors = settings.apply_cache_dirs();
-    if settings.intel_experimental_decode {
-        // SAFETY: no other thread started yet.
-        unsafe { hw_decode::enable_intel_experimental_decode() };
-    }
+    // SAFETY: no other thread started yet.
+    unsafe {
+        hw_decode::enable_intel_experimental(
+            settings.intel_experimental_decode,
+            settings.intel_experimental_encode,
+        )
+    };
     std::thread::spawn(vv_render::text::warm_up);
 
     let mut viewport = egui::ViewportBuilder::default()
