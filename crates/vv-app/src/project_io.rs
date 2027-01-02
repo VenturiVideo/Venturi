@@ -50,6 +50,8 @@ pub(crate) enum DialogKind {
     ImportMedia,
     SaveProjectAs,
     ExportOtio(TimelineId),
+    /// The subtitles: the editor stays usable while the dialog is open.
+    ExportSrt(String),
     ImportOtio,
     OpenProject,
     RelinkMedia(Vec<MediaId>),
@@ -351,6 +353,9 @@ impl VenturiApp {
             }
             (DialogKind::ExportOtio(timeline_id), DialogOutcome::File(Some(path))) => {
                 self.export_otio_to(timeline_id, &path);
+            }
+            (DialogKind::ExportSrt(srt), DialogOutcome::File(Some(path))) => {
+                self.export_srt_to(&srt, &path);
             }
             (DialogKind::ImportOtio, DialogOutcome::File(Some(path))) => {
                 self.import_otio_from(&path);
