@@ -156,11 +156,12 @@ fn lifting_a_range_keeps_a_partner_starting_inside_it_linked() {
     assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
     let timeline = &project.timelines[tl];
     let right = timeline.tracks[0].clips[1].id;
-    assert_eq!(timeline.linked_members(0, v), [(0, right), (1, a)]);
+    assert_eq!(timeline.linked_members(0, v), [(1, a)]);
+    assert!(timeline.linked_members(0, right).is_empty());
 }
 
 #[test]
-fn split_clips_keeps_the_right_half_with_a_member_straddling_the_cut() {
+fn split_clips_of_the_video_only_leaves_its_right_half_unlinked() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
     let [v, a] = linked_av(&mut project, &mut history, tl);
@@ -168,8 +169,10 @@ fn split_clips_keeps_the_right_half_with_a_member_straddling_the_cut() {
     let only = BTreeSet::from([(0, v)]);
     let split = split_clips(&mut project, &mut history, tl, 50, Some(&only));
 
-    let linked = project.timelines[tl].linked_members(1, a);
-    assert_eq!(linked, [(0, v), (0, split[0].1)]);
+    // As in DaVinci Resolve: the uncut audio stays with the left half.
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(1, a), [(0, v)]);
+    assert!(timeline.linked_members(0, split[0].1).is_empty());
 }
 
 #[test]
@@ -972,12 +975,12 @@ fn the_left_piece_of_a_partner_split_by_its_own_range_stays_left() {
 }
 
 #[test]
-fn a_partner_straddling_a_cut_keeps_every_piece_linked() {
+fn a_video_only_overwrite_leaves_the_right_half_unlinked() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
-    let [v, _] = linked_av(&mut project, &mut history, tl);
+    let [v, a] = linked_av(&mut project, &mut history, tl);
 
-    let ranges = [(0, 10, 20), (1, 50, 60)];
+    let ranges = [(0, 40, 60), (1, 200, 210)];
     let mut commands = Vec::new();
     crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
     history.do_command(
@@ -985,13 +988,12 @@ fn a_partner_straddling_a_cut_keeps_every_piece_linked() {
         Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
     );
 
+    // As in DaVinci Resolve: the uncut audio stays with the left half.
+    assert_eq!(spans(&project, tl, 0), [(0, 40, 0), (60, 100, 60)]);
     let timeline = &project.timelines[tl];
-    let others: Vec<ClipRef> = (timeline.tracks.iter().enumerate())
-        .flat_map(|(t, track)| track.clips.iter().map(move |c| (t, c.id)))
-        .filter(|&(_, id)| id != v)
-        .collect();
-    assert_eq!(others.len(), 3);
-    assert_eq!(timeline.linked_members(0, v), others);
+    let right = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(1, a), [(0, v)]);
+    assert!(timeline.linked_members(0, right).is_empty());
 }
 
 #[test]
@@ -1073,10 +1075,9 @@ fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
         [(0, 10, 0), (20, 50, 20), (60, 100, 60)]
     );
     assert_eq!(spans(&project, tl, 1), [(20, 100, 5)]);
-    // The audio straddles the second cut: it stays linked to both sides.
     let timeline = &project.timelines[tl];
-    let [middle, last] = [1, 2].map(|i| timeline.tracks[0].clips[i].id);
-    assert_eq!(timeline.linked_members(1, a), [(0, middle), (0, last)]);
+    let middle = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(1, a), [(0, middle)]);
     assert!(timeline.linked_members(0, v).is_empty());
     history.undo(&mut project);
     assert_eq!(snapshot(&project, tl), before);
