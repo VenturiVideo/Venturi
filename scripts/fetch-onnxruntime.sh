@@ -21,9 +21,15 @@ fi
 mkdir -p "$1"
 DEST="$(cd "$1" && pwd)"
 STAMP="$DEST/.onnxruntime-stamp"
-WANT="# $ORT_SHA256 $WEBGPU_SHA256"
-if [ -f "$STAMP" ] && [ "$(head -n 1 "$STAMP")" = "$WANT" ] &&
-    (cd "$DEST" && sha256sum -c --status "$STAMP"); then
+manifest() {
+    printf '# %s %s\n' "$ORT_SHA256" "$WEBGPU_SHA256"
+    sha256sum libonnxruntime.so libonnxruntime_providers_webgpu.so \
+        ThirdPartyNotices-onnxruntime-webgpu.txt ThirdPartyNotices-onnxruntime.txt
+}
+# Older stamps listed the notices in the locale's glob order.
+if [ -f "$STAMP" ] &&
+    CURRENT="$(cd "$DEST" && manifest 2>/dev/null | LC_ALL=C sort)" &&
+    [ "$CURRENT" = "$(LC_ALL=C sort "$STAMP")" ]; then
     exit 0
 fi
 
@@ -53,6 +59,5 @@ install -m644 "$ORT/ThirdPartyNotices.txt" "$DEST/ThirdPartyNotices-onnxruntime.
 install -m644 webgpu/*.dist-info/licenses/ThirdPartyNotices.txt \
     "$DEST/ThirdPartyNotices-onnxruntime-webgpu.txt"
 cd "$DEST"
-SUMS="$(sha256sum libonnxruntime.so libonnxruntime_providers_webgpu.so ThirdPartyNotices-*.txt)"
-printf '%s\n' "$WANT" "$SUMS" > "$STAMP.new"
+manifest > "$STAMP.new"
 mv "$STAMP.new" "$STAMP"
