@@ -104,6 +104,7 @@ fn a_restart_with_no_gap_is_cut_to_the_quietest_audio() {
         frames_per_media_sec: FPS,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[30, 40]], 0.4, FPS, 50, &clips);
     // The kept "ma" ends at 30 and its protected span at 27.5: the start
@@ -135,6 +136,7 @@ fn an_edge_near_a_clip_edge_snaps_to_it() {
             frames_per_media_sec: FPS,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (100, 200),
@@ -142,6 +144,7 @@ fn an_edge_near_a_clip_edge_snaps_to_it() {
             frames_per_media_sec: FPS,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
     ];
     // The gap [90, 104] keeps 3 frames on each side of the dropped item:
@@ -195,6 +198,7 @@ fn a_quieter_window_inside_a_dropped_word_does_not_pull_the_start_edge_into_it()
         frames_per_media_sec: FPS,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[34, 40]], 0.4, FPS, 50, &clips);
     assert_eq!(plan.cuts, [(31, 38)]);
@@ -227,6 +231,7 @@ fn a_quieter_window_inside_a_dropped_word_does_not_pull_the_end_edge_into_it() {
         frames_per_media_sec: FPS,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[30, 36]], 0.4, FPS, 50, &clips);
     assert_eq!(plan.cuts, [(27, 34)]);
@@ -282,6 +287,7 @@ fn a_second_pass_on_the_cleaned_timeline_cuts_nothing() {
             frames_per_media_sec: FPS,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (12, 33),
@@ -289,6 +295,7 @@ fn a_second_pass_on_the_cleaned_timeline_cuts_nothing() {
             frames_per_media_sec: FPS,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
     ];
     // The 13-frame pause is over max_pause by 0.12 s: not cut again near
@@ -308,6 +315,7 @@ fn an_edge_five_frames_from_a_clip_edge_snaps_to_it() {
             frames_per_media_sec: 50.0,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (65, 100),
@@ -315,6 +323,7 @@ fn an_edge_five_frames_from_a_clip_edge_snaps_to_it() {
             frames_per_media_sec: 50.0,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
     ];
     // At 50 fps the 30-frame gap shrinks to the planned cut [50, 60]; its
@@ -370,6 +379,7 @@ fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
             frames_per_media_sec: 60.0,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (40, 60),
@@ -377,6 +387,7 @@ fn a_six_frame_kept_word_between_an_edge_and_a_clip_edge_blocks_the_snap() {
             frames_per_media_sec: 60.0,
             levels_db: &quiet,
             speech_probs: &[],
+            crossing_rates: &[],
         },
     ];
     // The gap [10, 34] is cut down to [12, 32]; its end edge sits 8 frames
@@ -401,6 +412,7 @@ fn refine_edge_does_not_move_into_a_six_frame_kept_words_middle() {
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     // Window 17 (frames 32.64..34.56) minus the protected span (32, 34)
     // would centre the edge at 34.28, across the hole: the edge takes the
@@ -425,6 +437,7 @@ fn refine_edge_does_not_move_past_a_hole_starting_at_the_edge() {
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let edge = refine_edge(32.0, f64::NEG_INFINITY..f64::INFINITY, &holes, &clips, 60.0);
     assert!(
@@ -456,6 +469,7 @@ fn a_quiet_window_across_a_kept_words_middle_does_not_swallow_it() {
         frames_per_media_sec: 60.0,
         levels_db: &quiet,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[12, 30]], 0.4, 60.0, 60, &clips);
     assert_eq!(plan.cuts, [(7, 24)]);
@@ -478,6 +492,7 @@ fn an_overlapping_removal_before_a_kept_item_cuts_up_to_the_dip() {
         frames_per_media_sec: 60.0,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
     assert_eq!(plan.dropped, ["A"]);
@@ -512,6 +527,7 @@ fn an_overlapping_removal_whose_dip_is_in_another_kept_core_is_not_cut() {
         frames_per_media_sec: 60.0,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[117, 118]], 0.4, 60.0, 200, &clips);
     assert_eq!(plan.not_removed, ["B"]);
@@ -543,6 +559,7 @@ fn two_dip_cuts_never_erase_the_kept_item_between_them() {
         frames_per_media_sec: 60.0,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[104, 106], [116, 118]], 0.4, 60.0, 200, &clips);
     assert_eq!(plan.dropped, ["A"]);
@@ -565,6 +582,7 @@ fn an_overlapping_removal_without_a_dip_is_reported_not_removed() {
         frames_per_media_sec: 60.0,
         levels_db: &flat,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[97, 107]], 0.4, 60.0, 200, &clips);
     assert!(plan.dropped.is_empty());
@@ -590,6 +608,7 @@ fn an_overlapping_removal_after_a_kept_item_cuts_from_the_dip_on() {
         frames_per_media_sec: 60.0,
         levels_db: &loud,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     // The range holds the second "A"'s middle (110) only.
     let plan = plan_word_cuts(&items, &[[107, 111]], 0.4, 60.0, 200, &clips);
@@ -636,6 +655,7 @@ fn whole_clip<'a>(
         frames_per_media_sec: FPS,
         levels_db,
         speech_probs,
+        crossing_rates: &[],
     }
 }
 
@@ -956,6 +976,7 @@ fn a_pause_across_a_clip_edge_is_one_pause() {
             frames_per_media_sec: FPS,
             levels_db: &first_levels,
             speech_probs: &first_probs,
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (50, 100),
@@ -963,6 +984,7 @@ fn a_pause_across_a_clip_edge_is_one_pause() {
             frames_per_media_sec: FPS,
             levels_db: &second_levels,
             speech_probs: &second_probs,
+            crossing_rates: &[],
         },
     ];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
@@ -1026,6 +1048,134 @@ fn a_word_out_of_reach_does_not_stop_listing_another() {
     assert!(listed(&plan, &items[2], 100));
 }
 
+/// Crossing rates per window: voiced (0.05) except over `noisy`.
+fn crossing(secs: f64, noisy: &[(f64, f64, f32)]) -> Vec<f32> {
+    let windows = (secs / WINDOW_SECS).ceil() as usize;
+    let mut rates = vec![0.05; windows];
+    for &(from, to, rate) in noisy {
+        let first = (from / WINDOW_SECS).round() as usize;
+        let last = ((to / WINDOW_SECS).round() as usize).min(windows);
+        rates[first..last].fill(rate);
+    }
+    rates
+}
+
+/// "uno" and "due" around a pause with something soft in it, as
+/// `(levels, probabilities, rates)`; the speech is voiced.
+fn pause_with(from: f64, to: f64, level: f32, rate: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (from, to, level, 0.1),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    (levels_db, speech_probs, crossing(4.0, &[(from, to, rate)]))
+}
+
+fn noisy_clip<'a>(
+    levels_db: &'a [f32],
+    speech_probs: &'a [f32],
+    rates: &'a [f32],
+) -> ClipAudio<'a> {
+    ClipAudio {
+        crossing_rates: rates,
+        ..whole_clip(100, levels_db, speech_probs)
+    }
+}
+
+/// A breath alone in the middle of a pause is part of it: the pause is
+/// trimmed as one, breath and all.
+#[test]
+fn a_breath_alone_in_a_pause_is_trimmed_with_it() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs, rates) = pause_with(1.792, 2.208, -40.0, 0.35);
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// Parakeet stretched "uno" over the sigh after it: the sigh, apart from
+/// the word's sound by quiet, goes with the pause; the sound stays.
+#[test]
+fn a_sigh_under_a_stretched_word_is_trimmed_but_the_word_stays() {
+    let items = [item(0.0, 55.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs, rates) = pause_with(1.6, 1.984, -40.0, 0.35);
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+    assert_untouched(&plan, 0.0, 24.0, "\"uno\"'s sound");
+}
+
+/// A weak voiced final syllable after a stop closure ("sta-te"): voiced and
+/// close to its word, it is no breath and stays.
+#[test]
+fn a_weak_syllable_after_a_stop_closure_stays() {
+    let items = [item(0.0, 20.0, "state"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs, rates) = pause_with(1.088, 1.408, -40.0, 0.05);
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.2, 35.2, "the syllable");
+}
+
+/// An unvoiced fricative after the closure at a word's end: as noisy as a
+/// breath, but too close to the word's sound to be one, so it stays.
+#[test]
+fn an_unvoiced_fricative_at_a_word_edge_stays() {
+    let items = [item(0.0, 20.0, "test"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs, rates) = pause_with(1.088, 1.248, -40.0, 0.4);
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.2, 31.2, "the fricative");
+}
+
+/// A breath taken right after a word, longer than any fricative, under no
+/// word, goes with the pause even though the VAD hears speech in it.
+#[test]
+fn a_breath_right_after_a_word_is_trimmed_with_the_pause() {
+    let items = [item(0.0, 25.0, "stato"), item(75.0, 100.0, "poi")];
+    let (levels_db, speech_probs, rates) = attached_breath();
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
+/// The same stretch under a word's transcript bounds may be part of it.
+#[test]
+fn a_long_noisy_stretch_under_a_word_stays() {
+    let items = [item(0.0, 36.0, "stato"), item(75.0, 100.0, "poi")];
+    let (levels_db, speech_probs, rates) = attached_breath();
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_untouched(&plan, 27.5, 35.5, "the stretch");
+}
+
+/// 0.32 s of soft noise 0.1 s after the speech, where the VAD still hears
+/// speech, as after "stato" on the reference recording.
+fn attached_breath() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (levels_db, speech_probs) = audio(
+        4.0,
+        &[
+            (0.0, 1.0, -20.0, 0.9),
+            (1.1, 1.42, -40.0, 0.95),
+            (3.0, 4.0, -20.0, 0.9),
+        ],
+    );
+    (levels_db, speech_probs, crossing(4.0, &[(1.1, 1.42, 0.3)]))
+}
+
+/// A noisy click alone in a pause goes with it: with that much quiet on
+/// both sides it belongs to no word.
+#[test]
+fn a_noisy_click_alone_in_a_pause_is_trimmed_with_it() {
+    let items = [item(0.0, 25.0, "uno"), item(75.0, 100.0, "due")];
+    let (levels_db, speech_probs, rates) = pause_with(1.984, 2.048, -40.0, 0.4);
+    let clips = [noisy_clip(&levels_db, &speech_probs, &rates)];
+    let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
+    assert_eq!(plan.cuts, [(29, 71)]);
+}
+
 /// The cut moved to list a kept word fails the final check against the next
 /// kept core: the dropped item's own removal still takes it out.
 #[test]
@@ -1043,6 +1193,7 @@ fn a_rejected_listing_move_still_removes_the_dropped_item() {
         frames_per_media_sec: FPS,
         levels_db: &levels_db,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[[40, 55]], 0.3, FPS, 100, &clips);
     assert_eq!(plan.dropped, ["brutto"], "{:?}", plan.cuts);
@@ -1067,6 +1218,7 @@ fn a_pause_past_the_end_of_a_streams_audio_is_one_pause() {
             frames_per_media_sec: FPS,
             levels_db: &first_levels,
             speech_probs: &first_probs,
+            crossing_rates: &[],
         },
         ClipAudio {
             span: (50, 100),
@@ -1074,6 +1226,7 @@ fn a_pause_past_the_end_of_a_streams_audio_is_one_pause() {
             frames_per_media_sec: FPS,
             levels_db: &second_levels,
             speech_probs: &second_probs,
+            crossing_rates: &[],
         },
     ];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
@@ -1171,6 +1324,7 @@ fn two_listing_moves_never_hide_a_listed_word_together() {
         frames_per_media_sec: FPS,
         levels_db: &levels_db,
         speech_probs: &[],
+        crossing_rates: &[],
     }];
     let plan = plan_word_cuts(&items, &[], 0.3, FPS, 100, &clips);
     for word in [&items[0], &items[1], &items[2], &items[4]] {
