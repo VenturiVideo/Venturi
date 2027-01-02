@@ -569,6 +569,121 @@ fn a_seeked_decode_of_several_streams_matches_the_full_decode_of_each() {
     assert!(worst_difference(&long[0], want) <= 1e-4);
 }
 
+/// Its first frames come after thousands of packets of the other streams:
+/// a seek still has to find them to place what it lands on.
+#[test]
+fn a_seeked_decode_of_a_stream_that_starts_late_matches_the_full_decode() {
+    let dir = crate::test_support::TempDir::new("vv-media-seek-late");
+    let late = "aevalsrc=0.5*sin(2*PI*(200+500*t)*t):duration=14:sample_rate=48000";
+    for (name, codec) in [("late.mkv", "libopus"), ("late.mp4", "aac")] {
+        let path = dir.join(name);
+        crate::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=40:size=64x64:rate=60",
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.5*sin(2*PI*(100+300*t)*t):duration=40:sample_rate=48000",
+                "-itsoffset",
+                "25",
+                "-f",
+                "lavfi",
+                "-i",
+                late,
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                codec,
+                "-ac",
+                "2",
+            ],
+            &path,
+        );
+        for streams in [&[1][..], &[0, 1]] {
+            let full = multi_decode(&path, streams, 0, 48_000 * 14);
+            for from in [300, 48_000 * 7 + 123] {
+                let len = 24_000;
+                let got = multi_decode(&path, streams, from, len);
+                for (stream, (g, f)) in streams.iter().zip(got.iter().zip(&full)) {
+                    let want = &f[from as usize * 2..(from + len) as usize * 2];
+                    assert!(want.iter().any(|v| *v != 0.0 && !v.is_nan()));
+                    let worst = worst_difference(g, want);
+                    assert!(
+                        worst <= 1e-4,
+                        "{name}, stream {stream} of {streams:?}: from frame {from} \
+                         the seeked decode differs by {worst}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The anchor of the second audio stream, and whether the file was read.
+fn second_stream_anchor(path: &std::path::Path) -> (Anchor, bool) {
+    crate::probe::ensure_init();
+    let mut ictx = ffmpeg::format::input(path).unwrap();
+    let index = ictx.streams().map(|s| s.index()).max().unwrap();
+    let decoder = StreamDecoder::open(&ictx.stream(index).unwrap(), None).unwrap();
+    let anchors = find_anchors(&mut ictx, path, &mut [Some((index, decoder))]);
+    let mut next = ffmpeg::Packet::empty();
+    let at_start = next.read(&mut ictx).is_ok() && next.pts() == Some(0);
+    (anchors[0].unwrap(), !at_start)
+}
+
+/// Too short to give all the frames looked for, it is read to the end of the
+/// file: only once, unless the file changes.
+#[test]
+fn a_short_stream_is_searched_once_per_file() {
+    let dir = crate::test_support::TempDir::new("vv-media-seek-short");
+    let path = dir.join("short.mkv");
+    let write = |offset: &str, duration: &str| {
+        crate::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=sample_rate=48000:duration={duration}"),
+                "-itsoffset",
+                offset,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=0.05",
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+                "-c:a",
+                "pcm_s16le",
+            ],
+            &path,
+        );
+    };
+
+    write("2", "5");
+    let (first, read) = second_stream_anchor(&path);
+    assert!(read);
+    assert!(first.ts >= 2000, "{}", first.ts);
+    let (again, read) = second_stream_anchor(&path);
+    assert!(!read, "searched again");
+    assert_eq!(again.ts, first.ts);
+
+    write("3.5", "6");
+    let (changed, read) = second_stream_anchor(&path);
+    assert!(read, "the anchor of the old file");
+    assert!(changed.ts >= 3500, "{}", changed.ts);
+}
+
 #[test]
 fn a_seeked_decode_matches_the_full_decode_on_vbr_mp3() {
     let dir = crate::test_support::TempDir::new("vv-media-seek-vbr");

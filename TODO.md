@@ -28,9 +28,6 @@ mix failed, the per-run test fixture dirs and the unclamped audio budget.
 - **Failures cached forever.** A decode error marks the stream `missing`
   until it leaves the timeline; a failed level measure is `Ready(0.0)`, i.e. unity gain, with only an
   `eprintln`. A `recv` error in the export reader reads as end of file.
-- **Weak seek anchor**: when none of the first `MAX_ORIGIN_PACKETS` packets
-  gives two frames, the fallback anchor ignores priming and pre-skip (off by
-  up to a frame). Only logged.
 
 ## Audio: performance
 
