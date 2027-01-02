@@ -20,7 +20,10 @@ pub use audio::{
 };
 pub use cache::{CachedFrame, GpuFrame, Served, SharedFrameCache, WantedRange};
 pub use decode::{Chroma, ColorMatrix, DecodedFrame, Decoder, FrameYuv420, yuv420_frame_bytes};
-pub use encode::{AudioCodec, AudioSettings, Encoder, EncoderFrames, VideoCodec, VideoSettings};
+pub use encode::{
+    AudioCodec, AudioEncoder, AudioPacket, AudioSettings, Encoder, EncoderFrames, VideoCodec,
+    VideoSettings,
+};
 pub use hw::{
     ExternalVulkanDevice, HwDevice, HwFrame, HwPriority, SharedVulkanDevice, VulkanImageLock,
     VulkanImageState, wrap_vulkan_device,

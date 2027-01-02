@@ -182,3 +182,49 @@ fn vulkan_upload_keeps_its_picture_when_the_next_one_is_written() {
         "pictures overwritten after their upload: {wrong:?}"
     );
 }
+
+#[test]
+fn audio_encoded_on_another_thread_is_the_same_as_inline() {
+    let dir = crate::test_support::TempDir::new("vv-media-encode-test");
+    let fps = vv_core::Rational::new(25, 1);
+    let black = solid_i420(16, 16, [16, 128, 128]);
+    // Not a whole number of AAC frames: the last one is padded.
+    let samples: Vec<f32> = (0..50_001 * 2)
+        .map(|i| ((i / 2) as f32 / 48000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5)
+        .collect();
+    let encode = |name: &str, threaded: bool| {
+        let path = dir.join(name);
+        let audio = Some((48000, 2, &AudioSettings::default()));
+        let mut encoder =
+            Encoder::new(&path, 16, 16, fps, &VideoSettings::default(), audio).unwrap();
+        for _ in 0..25 {
+            encoder.write_video_frame(&black).unwrap();
+        }
+        if threaded {
+            let mut audio = encoder.take_audio().unwrap();
+            let packets = std::thread::scope(|scope| {
+                let encoded = scope.spawn(|| {
+                    let mut packets = Vec::new();
+                    for part in samples.chunks(7_000) {
+                        packets.extend(audio.encode(part).unwrap());
+                    }
+                    packets.extend(audio.finish().unwrap());
+                    packets
+                });
+                encoded.join().unwrap()
+            });
+            assert!(packets.is_sorted_by(|a, b| a.start_secs() < b.start_secs()));
+            for packet in packets {
+                encoder.write_audio_packet(packet).unwrap();
+            }
+        } else {
+            encoder.write_audio_samples(&samples).unwrap();
+        }
+        encoder.finish().unwrap();
+        let audio = crate::audio::decode_audio_track(&path, 0).unwrap();
+        audio.expect("audio expected").samples
+    };
+    let inline = encode("inline.mp4", false);
+    assert!(inline.len() >= samples.len());
+    assert!(inline == encode("threaded.mp4", true));
+}

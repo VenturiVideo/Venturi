@@ -1965,3 +1965,201 @@ fn a_scan_blocks_an_export_whose_compound_holds_an_enabled_plugin() {
     assert!(scan_blocks_export(true, &project, outer, true));
     assert!(!scan_blocks_export(false, &project, outer, true));
 }
+
+/// A second of audio per 25 frames of video, longer than the queues between
+/// the export threads.
+fn long_audio_project(dir: &TempDir, missing: bool) -> (Project, TimelineId) {
+    const FRAMES: FrameIdx = 25 * 40;
+    let path = dir.join("tone.wav");
+    if !missing {
+        let source = "sine=frequency=440:sample_rate=48000:duration=40";
+        vv_media::test_support::ffmpeg(&["-f", "lavfi", "-i", source], &path);
+    }
+    let mut project = Project::default();
+    let media = project.media_pool.insert(vv_core::MediaItem {
+        path,
+        meta: vv_core::MediaMeta {
+            duration_frames: FRAMES,
+            fps: vv_core::Rational::new(25, 1),
+            width: 0,
+            height: 0,
+            has_video: false,
+            has_audio: true,
+            sample_rate: 48_000,
+            channels: 1,
+            audio_streams: 1,
+            file: Default::default(),
+        },
+        content_hash: 1,
+        compound: None,
+        folder: None,
+    });
+    let tone = Clip::from_source_range(
+        ClipId(1),
+        ClipSource::Media(media),
+        0,
+        FRAMES,
+        0,
+        vv_core::Rational::one(),
+    );
+    let timeline = Timeline {
+        fps: vv_core::Rational::new(25, 1),
+        ..timeline_with(vec![
+            bench_video_track(vec![solid_color_clip(2, 0, FRAMES, red())]),
+            Track {
+                clips: vec![tone],
+                ..Track::new(TrackKind::Audio)
+            },
+        ])
+    };
+    let id = project.timelines.insert(timeline);
+    (project, id)
+}
+
+#[test]
+fn export_of_a_range_has_all_its_audio() {
+    let dir = TempDir::new("vv-export-range-audio");
+    let (project, id) = long_audio_project(&dir, false);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    export_timeline(&project, id, &settings, 100..975, &progress, &cancel).unwrap();
+
+    let audio = vv_media::decode_audio_track(&settings.output_path, 0)
+        .unwrap()
+        .expect("audio expected");
+    let channels = audio.channels as usize;
+    let expected = 35 * audio.sample_rate as usize;
+    let got = audio.samples.len() / channels;
+    assert!(
+        (expected..expected + 4096).contains(&got),
+        "{got} samples instead of {expected}"
+    );
+    let loud = |second: usize| {
+        let start = second * audio.sample_rate as usize * channels;
+        audio.samples[start..start + 9600]
+            .iter()
+            .any(|s| s.abs() > 0.05)
+    };
+    assert!((0..35).all(loud));
+}
+
+#[test]
+fn export_fails_when_the_audio_cannot_be_mixed() {
+    let dir = TempDir::new("vv-export-missing-audio");
+    let (project, id) = long_audio_project(&dir, true);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    let cancel = AtomicBool::new(false);
+    let exported = export_timeline(&project, id, &settings, 0..1000, &progress, &cancel);
+    assert!(
+        matches!(exported, Err(ExportError::Failed(_))),
+        "{exported:?}"
+    );
+    assert!(progress.lock().unwrap().current_frame < 1000);
+}
+
+#[test]
+fn a_cancelled_export_stops_its_audio_threads() {
+    let dir = TempDir::new("vv-export-cancel-audio");
+    let (project, id) = long_audio_project(&dir, false);
+    let settings = ExportSettings::new(dir.join("out.mp4"));
+    let progress = Mutex::new(ExportProgress::default());
+    // Cancelled from the start: the audio threads run anyway, with more audio
+    // than their queues hold.
+    let cancel = AtomicBool::new(true);
+    let exported = export_timeline(&project, id, &settings, 0..1000, &progress, &cancel);
+    assert!(
+        matches!(exported, Err(ExportError::Cancelled)),
+        "{exported:?}"
+    );
+}
+
+fn encoder_with_audio(dir: &TempDir) -> vv_media::Encoder {
+    let audio = vv_media::AudioSettings::default();
+    vv_media::Encoder::new(
+        &dir.join("out.mp4"),
+        16,
+        16,
+        vv_core::Rational::new(25, 1),
+        &vv_media::VideoSettings::default(),
+        Some((PROJECT_SAMPLE_RATE, PROJECT_CHANNELS, &audio)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn cancelling_stops_the_wait_for_the_last_audio() {
+    let dir = TempDir::new("vv-export-cancel-tail");
+    let mut encoder = encoder_with_audio(&dir);
+    let cancel = AtomicBool::new(false);
+    // Open and silent, like an audio encoder still at work.
+    let (_batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    let mut audio = AudioInterleaver::new(batches_rx, &cancel);
+    let written = std::thread::scope(|scope| {
+        let tail = scope.spawn(|| audio.write_until(&mut encoder, f64::INFINITY));
+        cancel.store(true, Ordering::Relaxed);
+        tail.join().unwrap()
+    });
+    assert!(
+        matches!(written, Err(ExportError::Cancelled)),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn audio_that_stops_before_its_last_batch_is_an_error() {
+    let dir = TempDir::new("vv-export-lost-audio");
+    let write_all = |last: bool| {
+        let mut encoder = encoder_with_audio(&dir);
+        let mut audio_encoder = encoder.take_audio().unwrap();
+        let packets = audio_encoder.encode(&[0.0; 48_000]).unwrap();
+        let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+        assert!(batches_tx.send(Ok(AudioBatch { packets, last })).is_ok());
+        drop(batches_tx);
+        let cancel = AtomicBool::new(false);
+        AudioInterleaver::new(batches_rx, &cancel).write_until(&mut encoder, f64::INFINITY)
+    };
+    assert!(write_all(true).is_ok());
+    let lost = write_all(false);
+    assert!(matches!(lost, Err(ExportError::Failed(_))), "{lost:?}");
+}
+
+#[test]
+fn a_panic_of_the_audio_mix_is_an_error() {
+    let dir = TempDir::new("vv-export-mix-panic");
+    let mut encoder = encoder_with_audio(&dir);
+    let audio_encoder = encoder.take_audio().unwrap();
+    let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    let cancel = AtomicBool::new(false);
+    let written = std::thread::scope(|scope| {
+        let (mix_tx, mix_rx) = std::sync::mpsc::sync_channel(1);
+        let mix = scope.spawn(move || {
+            let _mix_tx = mix_tx;
+            panic!("mix panic of the test")
+        });
+        scope.spawn(move || encode_audio(audio_encoder, mix_rx, || join_mix(mix), &batches_tx));
+        AudioInterleaver::new(batches_rx, &cancel).write_until(&mut encoder, f64::INFINITY)
+    });
+    assert!(
+        matches!(&written, Err(ExportError::Failed(e)) if e.contains("mix thread panicked")),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn a_panic_of_the_audio_mix_after_the_encoding_stopped_is_contained() {
+    let dir = TempDir::new("vv-export-late-mix-panic");
+    let mut encoder = encoder_with_audio(&dir);
+    let audio_encoder = encoder.take_audio().unwrap();
+    let (batches_tx, batches_rx) = std::sync::mpsc::sync_channel(1);
+    drop(batches_rx);
+    std::thread::scope(|scope| {
+        let (mix_tx, mix_rx) = std::sync::mpsc::sync_channel(1);
+        let mix = scope.spawn(move || {
+            while mix_tx.send(vec![0.0; 2048]).is_ok() {}
+            panic!("mix panic of the test")
+        });
+        scope.spawn(move || encode_audio(audio_encoder, mix_rx, || join_mix(mix), &batches_tx));
+    });
+}

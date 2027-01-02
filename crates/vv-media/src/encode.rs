@@ -306,12 +306,13 @@ impl Drop for EncoderFrames {
     }
 }
 
-struct AudioState {
+/// The audio side of an `Encoder`, which can run on a thread of its own
+/// (`Encoder::take_audio`).
+pub struct AudioEncoder {
     encoder: encoder::Audio,
     /// F32 packed -> AAC encoder format, same rate (resampling is already
     /// done upstream).
     resampler: Resampler,
-    input_layout: ChannelLayout,
     stream_index: usize,
     time_base: ffmpeg::Rational,
     ost_time_base: ffmpeg::Rational,
@@ -326,12 +327,25 @@ struct AudioState {
     next_pts: i64,
 }
 
+/// An encoded packet of an `AudioEncoder`, for `Encoder::write_audio_packet`.
+pub struct AudioPacket {
+    packet: ffmpeg::Packet,
+    start_secs: f64,
+}
+
+impl AudioPacket {
+    /// Where it starts in the output.
+    pub fn start_secs(&self) -> f64 {
+        self.start_secs
+    }
+}
+
 /// Video encoder + optional audio + muxer, one frame at a time. One per
 /// export.
 pub struct Encoder {
     octx: format::context::Output,
     video: VideoState,
-    audio: Option<AudioState>,
+    audio: Option<AudioEncoder>,
 }
 
 impl Encoder {
@@ -384,11 +398,7 @@ impl Encoder {
                 let audio_ost = octx.add_stream(audio_codec)?;
                 let audio_stream_index = audio_ost.index();
 
-                let input_layout = if channels >= 2 {
-                    ChannelLayout::STEREO
-                } else {
-                    ChannelLayout::MONO
-                };
+                let input_layout = input_layout(channels);
 
                 let mut audio_ctx = codec::context::Context::new_with_codec(audio_codec)
                     .encoder()
@@ -437,10 +447,9 @@ impl Encoder {
                 )?;
                 let frame_size = (audio_encoder.frame_size() as usize).max(1);
 
-                Some(AudioState {
+                Some(AudioEncoder {
                     encoder: audio_encoder,
                     resampler,
-                    input_layout,
                     stream_index: audio_stream_index,
                     time_base: audio_time_base,
                     // Updated after `write_header`.
@@ -551,29 +560,33 @@ impl Encoder {
             video.ost_time_base,
         )
     }
-    /// `samples`: interleaved f32 PCM, already at the sample rate/channels declared
-    /// in `new`. Buffers internally at AAC frame boundaries
-    /// (`frame_size`); no-op if the project has no audio.
-    pub fn write_audio_samples(&mut self, samples: &[f32]) -> Result<(), crate::MediaError> {
-        let Self { octx, audio, .. } = self;
-        let Some(audio) = audio else {
-            return Ok(());
-        };
-        // Never `drain` from the head of `pending` block by block: with all
-        // the export audio at once it becomes quadratic (minutes).
-        let mut pending = std::mem::take(&mut audio.pending);
-        pending.extend_from_slice(samples);
-        let frame_len = audio.frame_size * audio.channels as usize;
-        let mut chunks = pending.chunks_exact(frame_len);
-        for chunk in &mut chunks {
-            write_audio_chunk(octx, audio, chunk)?;
-        }
-        audio.pending = chunks.remainder().to_vec();
+
+    /// The audio encoder, to run on another thread: its packets, up to those
+    /// of `AudioEncoder::finish`, then go to `write_audio_packet`.
+    pub fn take_audio(&mut self) -> Option<AudioEncoder> {
+        self.audio.take()
+    }
+
+    /// `packet` must come from the `AudioEncoder` taken from this encoder: its
+    /// stream index and timestamps are those of this output.
+    pub fn write_audio_packet(&mut self, packet: AudioPacket) -> Result<(), crate::MediaError> {
+        packet.packet.write_interleaved(&mut self.octx)?;
         Ok(())
     }
 
-    /// Flushes the encoders and `write_trailer`. The last audio block must be
-    /// padded with silence: native AAC only accepts frames of `frame_size`.
+    /// Encodes and writes `samples` (see `AudioEncoder::encode`); no-op if the
+    /// project has no audio.
+    pub fn write_audio_samples(&mut self, samples: &[f32]) -> Result<(), crate::MediaError> {
+        let Some(audio) = &mut self.audio else {
+            return Ok(());
+        };
+        for packet in audio.encode(samples)? {
+            self.write_audio_packet(packet)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the encoders and `write_trailer`.
     pub fn finish(mut self) -> Result<(), crate::MediaError> {
         self.video.encoder.send_eof()?;
         let video = &mut self.video;
@@ -585,21 +598,10 @@ impl Encoder {
             video.ost_time_base,
         )?;
 
-        if let Some(mut audio) = self.audio.take() {
-            if !audio.pending.is_empty() {
-                let frame_len = audio.frame_size * audio.channels as usize;
-                audio.pending.resize(frame_len, 0.0);
-                let chunk = std::mem::take(&mut audio.pending);
-                write_audio_chunk(&mut self.octx, &mut audio, &chunk)?;
+        if let Some(audio) = self.audio.take() {
+            for packet in audio.finish()? {
+                self.write_audio_packet(packet)?;
             }
-            audio.encoder.send_eof()?;
-            drain_packets(
-                &mut self.octx,
-                &mut audio.encoder,
-                audio.stream_index,
-                audio.time_base,
-                audio.ost_time_base,
-            )?;
         }
 
         self.octx.write_trailer()?;
@@ -607,39 +609,89 @@ impl Encoder {
     }
 }
 
-fn write_audio_chunk(
-    octx: &mut format::context::Output,
-    audio: &mut AudioState,
-    samples: &[f32],
-) -> Result<(), crate::MediaError> {
-    let channels = audio.channels as usize;
-    let frame_len = samples.len() / channels.max(1);
-    let mut src = ffmpeg::frame::Audio::new(
-        Sample::F32(SampleType::Packed),
-        frame_len,
-        audio.input_layout,
-    );
-    src.set_rate(audio.rate);
-    {
-        let (chunks, _) = src.data_mut(0).as_chunks_mut::<4>();
-        for (bytes, &sample) in chunks.iter_mut().zip(samples.iter()) {
-            *bytes = sample.to_ne_bytes();
+impl AudioEncoder {
+    /// `samples`: interleaved f32 PCM, already at the sample rate/channels declared
+    /// in `Encoder::new`. Buffers internally at AAC frame boundaries
+    /// (`frame_size`).
+    pub fn encode(&mut self, samples: &[f32]) -> Result<Vec<AudioPacket>, crate::MediaError> {
+        let mut packets = Vec::new();
+        // Never `drain` from the head of `pending` block by block: with all
+        // the export audio at once it becomes quadratic (minutes).
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(samples);
+        let frame_len = self.frame_size * self.channels as usize;
+        let mut chunks = pending.chunks_exact(frame_len);
+        for chunk in &mut chunks {
+            self.encode_frame(chunk, &mut packets)?;
         }
+        self.pending = chunks.remainder().to_vec();
+        Ok(packets)
     }
 
-    let mut resampled = ffmpeg::frame::Audio::empty();
-    audio.resampler.run(&src, &mut resampled)?;
-    resampled.set_pts(Some(audio.next_pts));
-    audio.next_pts += frame_len as i64;
+    /// The packets left in the encoder. The last audio block must be
+    /// padded with silence: native AAC only accepts frames of `frame_size`.
+    pub fn finish(mut self) -> Result<Vec<AudioPacket>, crate::MediaError> {
+        let mut packets = Vec::new();
+        if !self.pending.is_empty() {
+            let mut last = std::mem::take(&mut self.pending);
+            last.resize(self.frame_size * self.channels as usize, 0.0);
+            self.encode_frame(&last, &mut packets)?;
+        }
+        self.encoder.send_eof()?;
+        self.drain(&mut packets);
+        Ok(packets)
+    }
 
-    audio.encoder.send_frame(&resampled)?;
-    drain_packets(
-        octx,
-        &mut audio.encoder,
-        audio.stream_index,
-        audio.time_base,
-        audio.ost_time_base,
-    )
+    fn encode_frame(
+        &mut self,
+        samples: &[f32],
+        packets: &mut Vec<AudioPacket>,
+    ) -> Result<(), crate::MediaError> {
+        let channels = self.channels as usize;
+        let frame_len = samples.len() / channels.max(1);
+        let mut src = ffmpeg::frame::Audio::new(
+            Sample::F32(SampleType::Packed),
+            frame_len,
+            input_layout(self.channels),
+        );
+        src.set_rate(self.rate);
+        {
+            let (chunks, _) = src.data_mut(0).as_chunks_mut::<4>();
+            for (bytes, &sample) in chunks.iter_mut().zip(samples.iter()) {
+                *bytes = sample.to_ne_bytes();
+            }
+        }
+
+        let mut resampled = ffmpeg::frame::Audio::empty();
+        self.resampler.run(&src, &mut resampled)?;
+        resampled.set_pts(Some(self.next_pts));
+        self.next_pts += frame_len as i64;
+
+        self.encoder.send_frame(&resampled)?;
+        self.drain(packets);
+        Ok(())
+    }
+
+    fn drain(&mut self, packets: &mut Vec<AudioPacket>) {
+        let mut packet = ffmpeg::Packet::empty();
+        while self.encoder.receive_packet(&mut packet).is_ok() {
+            packet.set_stream(self.stream_index);
+            packet.rescale_ts(self.time_base, self.ost_time_base);
+            let start_secs = packet.pts().unwrap_or(0) as f64 * f64::from(self.ost_time_base);
+            packets.push(AudioPacket {
+                packet: std::mem::replace(&mut packet, ffmpeg::Packet::empty()),
+                start_secs,
+            });
+        }
+    }
+}
+
+fn input_layout(channels: u16) -> ChannelLayout {
+    if channels >= 2 {
+        ChannelLayout::STEREO
+    } else {
+        ChannelLayout::MONO
+    }
 }
 
 /// The video encoder of `settings`, opened, and the NV12 staging frame if
