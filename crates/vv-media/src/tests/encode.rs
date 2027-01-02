@@ -125,6 +125,33 @@ fn encodes_with_every_available_codec_and_preset_choice() {
     }
 }
 
+#[test]
+fn short_matroska_export_keeps_the_timeline_rate_and_frames() {
+    let dir = crate::test_support::TempDir::new("vv-media-encode-test");
+    let path = dir.join("short.mkv");
+    let fps = vv_core::Rational::new(25, 1);
+    let mut encoder = Encoder::new(&path, 64, 64, fps, &VideoSettings::default(), None).unwrap();
+    let levels = [30, 55, 80, 105, 220];
+    for y in levels {
+        encoder
+            .write_video_frame(&solid_i420(64, 64, [y, 128, 128]))
+            .unwrap();
+    }
+    encoder.finish().unwrap();
+
+    let mut decoder = crate::decode::Decoder::open(&path).unwrap();
+    assert_eq!(decoder.fps(), fps);
+    for y in levels {
+        let (_, frame) = decoder.next_frame().unwrap().unwrap();
+        assert!(
+            frame.y[0].abs_diff(y) <= 5,
+            "expected {y}, got {}",
+            frame.y[0]
+        );
+    }
+    assert!(decoder.next_frame().unwrap().is_none());
+}
+
 /// x264 writes the colors right: the check of `is_available` must not
 /// reject a sound encoder.
 #[test]
