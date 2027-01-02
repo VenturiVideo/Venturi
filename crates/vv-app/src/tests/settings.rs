@@ -573,3 +573,35 @@ fn auto_preview_resolution_keeps_at_least_the_viewer_pixels() {
     assert_eq!(auto.divisor(0.0), 1, "before the viewer is laid out");
     assert_eq!(PreviewResolution::Half.divisor(0.1), 2);
 }
+
+#[test]
+fn shortcut_uses_the_modifiers_at_key_press() {
+    let ctx = egui::Context::default();
+    let command = egui::Modifiers::COMMAND | egui::Modifiers::CTRL;
+    for (pressed, after) in [
+        (command, egui::Modifiers::NONE),
+        (egui::Modifiers::NONE, command),
+    ] {
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(pressed),
+                egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: pressed,
+                },
+                egui::Event::ModifiersChanged(after),
+            ],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.input(|i| {
+                assert_eq!(Shortcut::ctrl(egui::Key::S).pressed(i), pressed.command);
+                assert_eq!(Shortcut::plain(egui::Key::S).pressed(i), !pressed.command);
+            })
+        });
+        output.textures_delta.clear();
+    }
+}

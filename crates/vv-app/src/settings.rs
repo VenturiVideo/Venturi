@@ -382,7 +382,13 @@ impl Shortcut {
         {
             return true;
         }
-        input.key_pressed(self.key) && self.modifiers_match(input.modifiers)
+        // The modifier can be released before a busy multi-window frame is drawn.
+        input.events.iter().any(|event| {
+            matches!(event,
+                egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if *key == self.key && self.modifiers_match(*modifiers)
+            )
+        })
     }
 
     pub fn down(self, input: &egui::InputState) -> bool {
