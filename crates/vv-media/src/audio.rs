@@ -539,6 +539,10 @@ fn seek(
                 trims_first: false,
             })
         });
+        fresh.placing = true;
+        if let Some(start) = fresh.origin_secs() {
+            first_secs = first_secs.min(start);
+        }
         if ictx.format().name().split(',').any(|name| name == "mov")
             && fresh.time_base == 1.0 / f64::from(fresh.in_rate)
             && let Some(Anchor {
@@ -549,10 +553,6 @@ fn seek(
             }) = fresh.anchor
         {
             fresh.grid = Grid::read(&stream, ts, position, frame, fresh.in_rate, secs);
-        }
-        fresh.placing = true;
-        if let Some(start) = fresh.origin_secs() {
-            first_secs = first_secs.min(start);
         }
         *old = fresh;
     }
