@@ -4,6 +4,7 @@
 pub mod compositor;
 pub mod scopes;
 mod smooth_cut;
+pub mod surface;
 pub mod text;
 pub mod video_interop;
 

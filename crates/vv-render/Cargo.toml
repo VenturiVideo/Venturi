@@ -14,3 +14,7 @@ pollster = "1.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 vv-core = { path = "../vv-core" }
 wgpu = "30.0.1"
+
+[dev-dependencies]
+# The error `surface::is_configure_race` looks for, as wgpu-core builds it.
+wgpu-core = "30.0.1"

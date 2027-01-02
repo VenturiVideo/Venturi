@@ -5040,6 +5040,7 @@ dependencies = [
  "serde",
  "vv-core",
  "wgpu",
+ "wgpu-core",
 ]
 
 [[package]]

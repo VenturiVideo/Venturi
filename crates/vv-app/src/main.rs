@@ -42,6 +42,7 @@ mod project_io;
 mod properties_panel;
 mod proxy_worker;
 mod render_ahead;
+mod resize;
 mod settings;
 mod settings_dialog;
 mod silence_dialog;
@@ -5453,7 +5454,12 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
+    let lost = std::sync::Arc::new(resize::LostRace::default());
+    let surface_lost = lost.clone();
+    let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_created = created.clone();
+    let app = eframe::create_native(
         "venturi",
         options,
         Box::new(move |cc| {
@@ -5490,6 +5496,16 @@ fn main() -> eframe::Result<()> {
             // Opened immediately: opening the audio stream blocks for hundreds of ms.
             app.timeline_audio = Some(TimelineAudio::new());
             if let Some(render_state) = cc.wgpu_render_state.clone() {
+                let ctx = cc.egui_ctx.clone();
+                if let Some(window) = cc.winit_window() {
+                    let _ = surface_lost.window.set(std::sync::Arc::downgrade(window));
+                }
+                vv_render::surface::tolerate_configure_races(&render_state.device, move || {
+                    surface_lost
+                        .raced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    ctx.request_repaint()
+                });
                 app.compositor = vv_render::Compositor::new(
                     &render_state.adapter,
                     std::sync::Arc::new(render_state.device.clone()),
@@ -5504,9 +5520,19 @@ fn main() -> eframe::Result<()> {
             }
             app.open_paths(startup_paths);
             app.apply_mcp_setting(&cc.egui_ctx);
+            app_created.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(Box::new(app))
         }),
-    )
+        &event_loop,
+    );
+    event_loop.run_app(&mut resize::RetryResize { app, lost })?;
+    // Unlike run_native, create_native only logs a failed graphics setup.
+    if !created.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(eframe::Error::AppCreation(
+            "the window could not be created".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The UI's device, opened with Vulkan video decode when the Playback
