@@ -61,8 +61,8 @@ pool.delete_many:
   it: "Elimina %{count} elementi selezionati"
 
 pool.delete_hint:
-  en: "Removes them from the project, timelines included; undo restores them"
-  it: "Li rimuove dal progetto, timeline comprese; annulla li ripristina"
+  en: "Clips that use removed media go offline. Selected timelines are removed from the project. Undo restores the removed items."
+  it: "I clip che usano i media rimossi diventano offline. Le timeline selezionate vengono rimosse dal progetto. Annulla ripristina gli elementi rimossi."
 
 pool.relink_many:
   en: "Relink %{count} selected clips..."
