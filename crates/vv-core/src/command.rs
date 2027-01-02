@@ -2974,6 +2974,7 @@ struct Piece {
     start: FrameIdx,
     end: FrameIdx,
     group: Option<PieceGroup>,
+    locked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3052,8 +3053,11 @@ fn resolve_overlap(
 
 /// Appends the commands freeing the stretches in `ranges` (track, start, end):
 /// the clips underneath are shortened, split or removed, never left
-/// overlapping. If a cut splits several members of the same group across the
-/// tracks involved, their right halves get relinked.
+/// overlapping. Each track is cut only by its own ranges. When a cut splits a
+/// linked clip, the members under an overlapping range of their own track are
+/// cut with it. The right halves are linked together, with the members
+/// starting at or after the earliest cut; as in DaVinci Resolve, a member that
+/// is not cut stays with the left half.
 pub fn make_room_for_ranges(
     project: &mut Project,
     timeline_id: TimelineId,
@@ -3062,17 +3066,29 @@ pub fn make_room_for_ranges(
     commands: &mut Vec<Box<dyn Command>>,
 ) {
     let range_tracks: BTreeSet<usize> = ranges.iter().map(|(t, _, _)| *t).collect();
+    // Touching ranges act as one: a later range could remove the right half
+    // an earlier one moved members to.
+    let ranges: Vec<(usize, FrameIdx, FrameIdx)> = range_tracks
+        .iter()
+        .flat_map(|&track| {
+            let on_track = ranges.iter().filter(|&&(t, s, e)| t == track && s < e);
+            crate::edit::merge_ranges(on_track.map(|&(_, s, e)| (s, e)))
+                .into_iter()
+                .map(move |(s, e)| (track, s, e))
+        })
+        .collect();
+    let ranges = ranges.as_slice();
     // The commands are not applied yet: a later range must cut what the
     // earlier ones leave, with its links, not the clip as it is in the project.
+    // Linked clips of the other tracks are never cut, but can follow a right half.
     let mut pieces: Vec<Piece> = Vec::new();
-    for &track_index in &range_tracks {
-        let Some(track) = project.timelines[timeline_id].tracks.get(track_index) else {
-            continue;
-        };
+    for (track_index, track) in project.timelines[timeline_id].tracks.iter().enumerate() {
+        let range_track = range_tracks.contains(&track_index);
         pieces.extend(
             track
                 .clips
                 .iter()
+                .filter(|c| range_track || c.linked_group.is_some())
                 .filter(|c| !exclude.contains(&(track_index, c.id)))
                 .map(|c| Piece {
                     track_index,
@@ -3080,6 +3096,7 @@ pub fn make_room_for_ranges(
                     start: c.timeline_start,
                     end: c.timeline_end(),
                     group: c.linked_group.map(PieceGroup::Existing),
+                    locked: track.locked,
                 }),
         );
     }
@@ -3093,22 +3110,64 @@ pub fn make_room_for_ranges(
             .copied()
             .find(|p| p.track_index == track_index && p.overlaps(new_start, new_end))
         {
-            let (cut, untouched): (Vec<Piece>, Vec<Piece>) = pieces.into_iter().partition(|p| {
-                (p.track_index, p.id) == (track_index, hit.id)
-                    || (hit.group.is_some() && p.group == hit.group)
-            });
-            pieces = untouched;
+            let cut_by = |p: &Piece| {
+                if (p.track_index, p.id) == (track_index, hit.id) {
+                    return Some((new_start, new_end));
+                }
+                if hit.group.is_none() || p.group != hit.group {
+                    return None;
+                }
+                ranges
+                    .iter()
+                    .find(|&&(t, s, e)| {
+                        t == p.track_index
+                            && s < e
+                            && s < new_end
+                            && e > new_start
+                            && p.overlaps(s, e)
+                    })
+                    .map(|&(_, s, e)| (s, e))
+            };
+            let mut cut = Vec::new();
+            let mut untouched = Vec::new();
+            for piece in pieces {
+                match cut_by(&piece) {
+                    Some(range) => cut.push((piece, range)),
+                    None => untouched.push(piece),
+                }
+            }
             let mut rights: Vec<Piece> = Vec::new();
-            for piece in cut {
-                let (kept, right) =
-                    resolve_overlap(project, timeline_id, piece, (new_start, new_end), commands);
-                pieces.extend(kept);
+            let mut holes: Vec<(FrameIdx, FrameIdx)> = Vec::new();
+            let mut kept_pieces: Vec<Piece> = Vec::new();
+            let mut split_lefts: Vec<Piece> = Vec::new();
+            for (piece, range) in cut {
+                let (kept, right) = resolve_overlap(project, timeline_id, piece, range, commands);
+                if right.is_some() {
+                    holes.push(range);
+                    split_lefts.extend(kept);
+                } else {
+                    kept_pieces.extend(kept);
+                }
                 rights.extend(right);
             }
+            pieces = split_lefts;
+            let Some(group) = hit.group.filter(|_| !rights.is_empty()) else {
+                pieces.extend(untouched);
+                pieces.extend(kept_pieces);
+                pieces.extend(rights);
+                continue;
+            };
+            let boundary = holes.iter().map(|&(s, _)| s).min().unwrap_or(new_start);
+            let (follow, stay): (Vec<Piece>, Vec<Piece>) = untouched
+                .into_iter()
+                .chain(kept_pieces)
+                .partition(|p| p.group == Some(group) && !p.locked && p.start >= boundary);
+            pieces.extend(stay);
+            rights.extend(follow);
             if rights.len() >= 2 {
-                let group = PieceGroup::Planned(rights[0].id);
+                let planned = PieceGroup::Planned(rights[0].id);
                 for right in &mut rights {
-                    right.group = Some(group);
+                    right.group = Some(planned);
                 }
                 let targets = rights.iter().map(|r| (r.track_index, r.id)).collect();
                 commands.push(Box::new(LinkClips::new(timeline_id, targets)));
