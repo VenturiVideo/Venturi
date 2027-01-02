@@ -403,8 +403,10 @@ pub fn delete_media_ranges(
     mapped
 }
 
-fn merge_ranges(ranges: impl Iterator<Item = (FrameIdx, FrameIdx)>) -> Vec<(FrameIdx, FrameIdx)> {
-    let mut ranges: Vec<(FrameIdx, FrameIdx)> = ranges.collect();
+pub(crate) fn merge_ranges(
+    ranges: impl IntoIterator<Item = (FrameIdx, FrameIdx)>,
+) -> Vec<(FrameIdx, FrameIdx)> {
+    let mut ranges: Vec<(FrameIdx, FrameIdx)> = ranges.into_iter().collect();
     ranges.sort();
     let mut merged: Vec<(FrameIdx, FrameIdx)> = Vec::new();
     for (start, end) in ranges {

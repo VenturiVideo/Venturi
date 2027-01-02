@@ -67,12 +67,14 @@ const TRACK_Y: f32 = 12.0;
 const SIDE_PADDING: f32 = 10.0;
 const PLAY_BUTTON_SIZE: f32 = 26.0;
 
-/// `total` frames of content; the playhead can sit on `0..total`.
+/// `total` frames of content; the playhead can sit on `0..total`. `used`
+/// highlights `in..out` ranges, e.g. the parts of a media on the timelines.
 pub fn show_transport(
     ui: &mut egui::Ui,
     total: FrameIdx,
     playhead: FrameIdx,
     marks: (FrameIdx, FrameIdx),
+    used: &[(FrameIdx, FrameIdx)],
     playing: bool,
 ) -> TransportResponse {
     let mut response = TransportResponse::default();
@@ -106,6 +108,15 @@ pub fn show_transport(
         egui::pos2(x_of(mark_out), track.bottom()),
     );
     painter.rect_filled(region, 2.0, egui::Color32::from_gray(150));
+    for &(start, end) in used {
+        let (left, right) = (x_of(start), x_of(end));
+        // At least a pixel wide, or a single frame of a long media vanishes.
+        let range = egui::Rect::from_min_max(
+            egui::pos2(left, track.top() - 1.0),
+            egui::pos2(right.max(left + 1.0), track.bottom() + 1.0),
+        );
+        painter.rect_filled(range, 1.0, crate::theme::ACCENT);
+    }
 
     let marker_color = egui::Color32::from_gray(185);
     for (frame, is_in) in [(mark_in, true), (mark_out, false)] {

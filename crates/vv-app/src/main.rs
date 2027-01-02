@@ -97,6 +97,8 @@ struct ArrowHold {
 }
 
 struct MarkTarget<'a> {
+    /// Whether there is a picture to set a mark by: clearing needs none.
+    can_mark: bool,
     marks: &'a mut transport::MarkRange,
     total: FrameIdx,
     playhead: FrameIdx,
@@ -300,7 +302,15 @@ struct VenturiApp {
     import_warnings: Vec<String>,
 
     preview_meta: Option<vv_core::MediaMeta>,
+    /// Path and content hash of the file the preview was opened on.
+    preview_file: Option<(PathBuf, u64)>,
     preview_error: Option<String>,
+    /// Opened on a file whose picture is not on screen yet: marking would go
+    /// by the old one.
+    preview_awaiting_frame: bool,
+    /// The export held the picture, and none was drawn since: the playhead may
+    /// have moved away from it.
+    preview_picture_held: bool,
     /// Viewer texture registered in egui-wgpu once, then
     /// updated: registering a new one on every frame would lose the previous one.
     /// `None` without a shared device (tests).
@@ -542,7 +552,10 @@ impl Default for VenturiApp {
             take: None,
             import_warnings: Vec::new(),
             preview_meta: None,
+            preview_file: None,
             preview_error: None,
+            preview_awaiting_frame: false,
+            preview_picture_held: false,
             video_texture_id: None,
             video_display_size: None,
             viewer_content: None,
@@ -712,7 +725,32 @@ impl VenturiApp {
     }
 
     fn preview_media(&mut self, media_id: MediaId) {
-        self.preview(&Browsed::Media(media_id));
+        let browsed = Browsed::Media(media_id);
+        self.preview(&browsed);
+        // An import does not take the viewer away from the timeline.
+        if self.browsing.is_some() {
+            self.browsing = Some(browsed);
+        }
+    }
+
+    /// Parts of the previewed pool media the active timeline uses, for the
+    /// playback bar.
+    fn browse_used_ranges(&self) -> Vec<(FrameIdx, FrameIdx)> {
+        if !self.settings.show_media_usage {
+            return Vec::new();
+        }
+        let Some(Browsed::Media(id)) = self.browsing else {
+            return Vec::new();
+        };
+        let (Some(timeline), Some(item)) =
+            (self.timeline_id, self.session.project.media_pool.get(id))
+        else {
+            return Vec::new();
+        };
+        media_pool::displayed_usage(
+            &item.meta,
+            &vv_core::used_source_ranges(&self.session.project, timeline, id),
+        )
     }
 
     /// The pool item or the library asset's media.
@@ -742,7 +780,9 @@ impl VenturiApp {
         self.browse_audio_streams = meta.audio_stream_count();
         let has_video = meta.has_video;
         self.preview_meta = Some(meta);
+        self.preview_file = Some((path.clone(), item.content_hash));
         self.preview_error = None;
+        self.preview_awaiting_frame = false;
         self.browse_playhead = 0;
         self.browse_marks = transport::MarkRange::default();
         if !has_video {
@@ -764,9 +804,41 @@ impl VenturiApp {
         // open: the error must be seen here.
         if let Err(e) = vv_media::Decoder::open(&path) {
             self.preview_error = Some(e.to_string());
+            // Or the viewer would keep the old picture instead of the error.
+            self.last_viewer_frame_kind = None;
             return;
         }
         self.browsing_render_ahead = Some(self.spawn_browsing_render_ahead(item));
+        self.preview_awaiting_frame = true;
+    }
+
+    /// Reopens the preview on the media's current file, keeping the playhead
+    /// and the marks.
+    fn refresh_preview(&mut self) {
+        let Some(browsed) = self.browsing.clone() else {
+            return;
+        };
+        let (playhead, marks) = (self.browse_playhead, self.browse_marks);
+        self.preview(&browsed);
+        self.browse_marks = marks;
+        self.seek_browse(playhead);
+        self.last_viewer_frame_kind = None;
+    }
+
+    /// An undone or redone relink changes the file under the preview.
+    fn refresh_stale_preview(&mut self) {
+        if !matches!(self.browsing, Some(Browsed::Media(_))) {
+            return;
+        }
+        let stale = self
+            .browsing_item()
+            .zip(self.preview_file.as_ref())
+            .is_some_and(|(item, (path, hash))| {
+                item.compound.is_none() && (&item.path, item.content_hash) != (path, *hash)
+            });
+        if stale {
+            self.refresh_preview();
+        }
     }
 
     /// A timeline at the media fps with only it on top: the timeline frames
@@ -963,6 +1035,8 @@ impl VenturiApp {
         self.browsing = None;
         self.browsing_render_ahead = None;
         self.preview_meta = None;
+        self.preview_file = None;
+        self.preview_error = None;
         // The clock stayed at the preview position: force the seek to the
         // timeline playhead.
         self.last_synced_playhead = FrameIdx::MIN;
@@ -1035,7 +1109,7 @@ impl VenturiApp {
         let Some(target) = self.mark_target() else {
             return;
         };
-        if target.total <= 0 {
+        if !target.can_mark {
             return;
         }
         if is_in {
@@ -1047,21 +1121,22 @@ impl VenturiApp {
 
     fn mark_target(&mut self) -> Option<MarkTarget<'_>> {
         if self.browsing.is_some() {
-            if self.preview_error.is_some() {
-                None
-            } else {
-                let total = self.browse_total_frames();
-                let playhead = self.browse_playhead;
-                Some(MarkTarget {
-                    marks: &mut self.browse_marks,
-                    total,
-                    playhead,
-                })
-            }
+            let total = self.browse_total_frames();
+            let playhead = self.browse_playhead;
+            // Seeking still works during the export, but the picture stays behind.
+            let stale_picture = self.preview_awaiting_frame
+                || (self.preview_picture_held && !self.browsing_audio_only());
+            Some(MarkTarget {
+                can_mark: total > 0 && self.preview_error.is_none() && !stale_picture,
+                marks: &mut self.browse_marks,
+                total,
+                playhead,
+            })
         } else if let Some(timeline_id) = self.timeline_id {
             let total = self.session.project.timelines[timeline_id].total_frames();
             let playhead = self.timeline_state.playhead;
             Some(MarkTarget {
+                can_mark: total > 0,
                 marks: &mut self.timeline_state.export_marks,
                 total,
                 playhead,
@@ -1747,9 +1822,14 @@ impl VenturiApp {
     /// server too): on NVIDIA, decoding on the UI's device next to a
     /// composition while the export's GPU context works draws wrong frames.
     fn pause_preview_while_exporting(&mut self) {
-        self.preview_paused_for_export = self.session.is_exporting();
+        self.pause_preview(self.session.is_exporting());
+    }
+
+    fn pause_preview(&mut self, paused: bool) {
+        self.preview_paused_for_export = paused;
+        self.preview_picture_held |= self.viewer_frozen();
         for render_ahead in self.viewer_render_aheads() {
-            render_ahead.set_paused(self.preview_paused_for_export);
+            render_ahead.set_paused(paused);
         }
     }
 
@@ -1852,7 +1932,7 @@ impl VenturiApp {
         let Some(timeline) = self.session.project.timelines.get(timeline_id) else {
             return 0;
         };
-        if depth >= vv_core::MAX_COMPOUND_DEPTH {
+        if depth > vv_core::MAX_COMPOUND_DEPTH {
             return 0;
         }
         let mut bytes = 0;
@@ -2131,6 +2211,11 @@ impl VenturiApp {
         }
     }
 
+    /// The viewer stays on its last frame for the whole export.
+    fn viewer_frozen(&self) -> bool {
+        self.preview_paused_for_export && self.video_texture_id.is_some()
+    }
+
     /// Composes `layers` and shows the resulting texture in the viewer, without
     /// readback. It does nothing without a shared device (tests).
     fn show_composited(
@@ -2139,8 +2224,7 @@ impl VenturiApp {
         output: vv_render::OutputFrame,
     ) {
         self.sync_compositor_precision();
-        // The viewer stays on its last frame for the whole export.
-        if self.preview_paused_for_export && self.video_texture_id.is_some() {
+        if self.viewer_frozen() {
             self.last_viewer_frame_kind = Some(ViewerFrameKind::Video);
             return;
         }
@@ -2323,12 +2407,49 @@ impl VenturiApp {
         Some(frames.map(|f| slip_viewer::split_layers(f, source_size, timeline_size)))
     }
 
+    fn show_browsed_frame(&mut self) {
+        if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
+            self.last_viewer_frame_kind = None;
+        } else if let Some(frame) = self.browsing_video_frame() {
+            // Displayed at the native size even when decoded smaller:
+            // the viewer scale, and so the Auto divisor, must not
+            // depend on the divisor itself.
+            let native = self
+                .preview_meta
+                .as_ref()
+                .map(|m| (m.width, m.height))
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((frame.width, frame.height));
+            let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
+            let layer = frame_provider::OwnedLayer {
+                content: frame_provider::OwnedContent::Video {
+                    source_size: native,
+                    frame,
+                },
+                transform: vv_core::Transform::default(),
+                opacity: 1.0,
+                filters: Vec::new(),
+                blend: vv_core::BlendMode::Normal,
+                masks: Vec::new(),
+            };
+            self.show_composited(vec![layer], output);
+        }
+        if self.preview_awaiting_frame {
+            self.last_viewer_frame_kind = None;
+        }
+    }
+
     /// The frame of the media pool preview at its playhead, if already
     /// decoded.
     fn browsing_video_frame(&mut self) -> Option<std::sync::Arc<vv_media::FrameYuv420>> {
         let (render_ahead, media_id) = self.browsing_render_ahead.as_ref()?;
         render_ahead.set_target(self.browse_playhead);
-        render_ahead.get_frame(*media_id, self.browse_playhead)
+        let frame = render_ahead.get_frame(*media_id, self.browse_playhead);
+        if frame.is_some() && !self.viewer_frozen() {
+            self.preview_awaiting_frame = false;
+            self.preview_picture_held = false;
+        }
+        frame
     }
 
     /// Appends the media to the video track (and the audio clips alongside).
@@ -2837,7 +2958,14 @@ impl VenturiApp {
                         .rect_filled(bar, 0.0, egui::Color32::from_black_alpha(170));
                     let inner = bar.shrink2(egui::vec2(24.0, 24.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        action = transport::show_transport(ui, total, playhead, marks, playing);
+                        action = transport::show_transport(
+                            ui,
+                            total,
+                            playhead,
+                            marks,
+                            &self.browse_used_ranges(),
+                            playing,
+                        );
                     });
                 }
             });
@@ -3243,6 +3371,7 @@ impl VenturiApp {
         if self.browsing.is_some() && self.browsing_item().is_none() {
             self.stop_browsing();
         }
+        self.refresh_stale_preview();
         self.leave_removed_timelines();
         self.media_pool_state.forget_removed(&self.session.project);
     }
@@ -5098,11 +5227,12 @@ impl VenturiApp {
                     });
                 });
             let (total, playhead, marks, playing) = self.transport_state();
+            let used = self.browse_used_ranges();
             egui::Panel::bottom("transport")
                 .resizable(false)
                 .show(ui, |ui| {
                     transport_action =
-                        transport::show_transport(ui, total, playhead, marks, playing);
+                        transport::show_transport(ui, total, playhead, marks, &used, playing);
                 });
             egui::Panel::top("viewer_zoom_bar")
                 .resizable(false)
@@ -5137,32 +5267,7 @@ impl VenturiApp {
             if media_offline {
                 self.last_viewer_frame_kind = Some(ViewerFrameKind::Offline);
             } else if self.browsing.is_some() {
-                if self.preview_meta.as_ref().is_some_and(|m| !m.has_video) {
-                    self.last_viewer_frame_kind = None;
-                } else if let Some(frame) = self.browsing_video_frame() {
-                    // Displayed at the native size even when decoded smaller:
-                    // the viewer scale, and so the Auto divisor, must not
-                    // depend on the divisor itself.
-                    let native = self
-                        .preview_meta
-                        .as_ref()
-                        .map(|m| (m.width, m.height))
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                        .unwrap_or((frame.width, frame.height));
-                    let output = vv_render::OutputFrame::scaled(frame.width, frame.height, native);
-                    let layer = frame_provider::OwnedLayer {
-                        content: frame_provider::OwnedContent::Video {
-                            source_size: native,
-                            frame,
-                        },
-                        transform: vv_core::Transform::default(),
-                        opacity: 1.0,
-                        filters: Vec::new(),
-                        blend: vv_core::BlendMode::Normal,
-                        masks: Vec::new(),
-                    };
-                    self.show_composited(vec![layer], output);
-                }
+                self.show_browsed_frame();
             } else if let Some(layers) = layers {
                 let output = self.viewer_output(&layers);
                 self.show_composited(layers, output);

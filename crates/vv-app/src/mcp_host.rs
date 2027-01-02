@@ -489,6 +489,7 @@ impl VenturiApp {
                 self.handle_session_event(event);
             }
         }
+        self.refresh_stale_preview();
         if let Some((_, id)) = open_timeline.filter(|&(epoch, id)| {
             epoch == self.seen_epoch && self.session.project.timelines.contains_key(id)
         }) {

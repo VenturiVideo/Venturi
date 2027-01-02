@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::hash::Hasher;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -191,6 +192,17 @@ impl Rational {
         let b = 2 * num;
         (-((-a).div_euclid(b)) - 1) as FrameIdx // ceil(a/b) - 1
     }
+
+    /// The source frames the time span `scaled` overlaps, even in part.
+    pub fn unscale_span(self, scaled: Range<FrameIdx>) -> Range<FrameIdx> {
+        if self.is_one() || self.num <= 0 || self.den <= 0 {
+            return scaled;
+        }
+        let (num, den) = (self.num as i128, self.den as i128);
+        let start = (scaled.start as i128 * den).div_euclid(num);
+        let end = -(-(scaled.end as i128) * den).div_euclid(num);
+        start as FrameIdx..end as FrameIdx
+    }
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -306,7 +318,7 @@ pub struct MediaItem {
 
 /// Nesting limit for whoever walks into compound clips: a safety net
 /// against a cycle (`Project::would_create_a_cycle` prevents creating one),
-/// not a design limit.
+/// not a design limit. The outermost timeline does not count.
 pub const MAX_COMPOUND_DEPTH: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2193,6 +2205,14 @@ impl Clip {
             .unscale_round(timeline_frame - self.timeline_start + self.source_offset)
     }
 
+    /// Source frames heard over `timeline_frames`: the audio plays through
+    /// them, without the rounding to whole pictures of `source_frame_at`.
+    pub fn audio_frames_over(&self, timeline_frames: Range<FrameIdx>) -> Range<FrameIdx> {
+        let offset = self.source_offset - self.timeline_start;
+        self.rate
+            .unscale_span(timeline_frames.start + offset..timeline_frames.end + offset)
+    }
+
     /// Inverse of `source_frame_at`, even outside the trim (needed by the trim
     /// limits).
     pub fn timeline_frame_at(&self, source_frame: FrameIdx) -> FrameIdx {
@@ -2359,7 +2379,7 @@ pub fn convert_frames(frames: FrameIdx, from: Rational, to: Rational) -> FrameId
     (2 * num + den).div_euclid(2 * den) as FrameIdx
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
     Video,
     Audio,
@@ -2885,19 +2905,22 @@ impl Track {
     /// `frame`, with the two clips involved.
     pub fn crossing_at(&self, frame: FrameIdx) -> Option<(&Clip, &Clip, &CrossTransition)> {
         self.crossings.iter().find_map(|c| {
-            let left = self.clip(c.left_clip)?;
-            let right = self.clip(c.right_clip)?;
-            // An adjustment half would adjust a stack already holding the other half.
-            if left.timeline_end() != right.timeline_start
-                || left.is_adjustment()
-                || right.is_adjustment()
-            {
-                return None;
-            }
+            let (left, right) = self.crossing_clips(c)?;
             c.window(left, right)
                 .contains(&frame)
                 .then_some((left, right, c))
         })
+    }
+
+    /// The left and right clips of `crossing`, if the pair is still valid.
+    pub fn crossing_clips(&self, crossing: &CrossTransition) -> Option<(&Clip, &Clip)> {
+        let left = self.clip(crossing.left_clip)?;
+        let right = self.clip(crossing.right_clip)?;
+        // An adjustment half would adjust a stack already holding the other half.
+        let valid = left.timeline_end() == right.timeline_start
+            && !left.is_adjustment()
+            && !right.is_adjustment();
+        valid.then_some((left, right))
     }
 
     /// The crossing transition (valid or not) whose `left_clip` is `id`.
