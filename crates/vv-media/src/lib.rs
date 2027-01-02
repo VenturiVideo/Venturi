@@ -11,6 +11,7 @@ pub mod encode;
 pub mod hw;
 pub mod probe;
 pub mod proxy;
+mod seek_grid;
 pub mod thumbnail;
 pub mod waveform;
 
