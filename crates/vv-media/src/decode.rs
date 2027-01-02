@@ -498,6 +498,12 @@ impl Decoder {
         self.skip_before.is_some()
     }
 
+    /// The first frame `next_frame` can still hand out, if known before
+    /// decoding it: a `skip_before` has the ones in flight before it dropped.
+    pub fn first_available(&self) -> Option<FrameIdx> {
+        self.skip_before.or(self.landing())
+    }
+
     /// Advances a `skip_before` by at most `max` frames, so a caller can
     /// check between steps whether it still wants the frame it is heading to.
     /// Returns the last frame skipped.

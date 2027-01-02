@@ -20,37 +20,124 @@ pub enum Served {
     Keyframe,
 }
 
+/// How a `WantedRange` advances on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// `rate` is the clip's `Clip::rate`: timeline frames per source frame.
+    Moving {
+        rate: vv_core::Rational,
+        rounding: Rounding,
+    },
+    /// One picture for the whole range: a freeze frame, or a clip held on the
+    /// edge of its media.
+    Held,
+}
+
+impl Pace {
+    pub fn moving(rate: vv_core::Rational) -> Self {
+        Self::Moving {
+            rate,
+            rounding: Rounding::Within(0),
+        }
+    }
+
+    pub fn rate(self) -> Option<vv_core::Rational> {
+        match self {
+            Self::Moving { rate, .. } => Some(rate),
+            Self::Held => None,
+        }
+    }
+}
+
+/// Timeline frames by which a `Pace::Moving` rate may run ahead of the picture
+/// shown: each compound clip around rounds on its own. `Within(0)` outside one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rounding {
+    Within(FrameIdx),
+    Unknown,
+}
+
+impl Rounding {
+    /// Seen through a compound clip at `outer_rate`.
+    fn seen_through(self, outer_rate: vv_core::Rational) -> Self {
+        let Self::Within(frames) = self else {
+            return self;
+        };
+        // Both timelines count the same frames: nothing to add.
+        if outer_rate.is_one() {
+            return self;
+        }
+        let (num, den) = (outer_rate.num as FrameIdx, outer_rate.den as FrameIdx);
+        // Rounded up, and one more: `timeline_start` is rounded too.
+        frames
+            .checked_add(1)
+            .and_then(|frames| frames.checked_mul(num))
+            .and_then(|scaled| scaled.checked_add(2 * den - 1))
+            .map_or(Self::Unknown, |scaled| Self::Within(scaled / den))
+    }
+}
+
 /// Stretch of source frames wanted by the current window, with its
 /// position on the timeline: used to measure the distance from the playhead.
+/// Built with `new`, so a field added later breaks no caller.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct WantedRange {
     pub media_id: MediaId,
     pub source_start: FrameIdx,
     pub source_end: FrameIdx,
     /// Where `source_start` falls in timeline space.
     pub timeline_start: FrameIdx,
-    /// The clip's `Clip::rate`: timeline frames per source frame.
-    pub rate: vv_core::Rational,
+    pub pace: Pace,
 }
 
 impl WantedRange {
+    pub fn new(
+        media_id: MediaId,
+        source_start: FrameIdx,
+        source_end: FrameIdx,
+        timeline_start: FrameIdx,
+        pace: Pace,
+    ) -> Self {
+        Self {
+            media_id,
+            source_start,
+            source_end,
+            timeline_start,
+            pace,
+        }
+    }
+
     fn contains(&self, idx: FrameIdx) -> bool {
         idx >= self.source_start && idx <= self.source_end
     }
 
     fn timeline_position_of(&self, idx: FrameIdx) -> FrameIdx {
-        self.timeline_start + self.rate.scale_round(idx) - self.rate.scale_round(self.source_start)
+        // A held range counts its frames one to one, as `scale_round` does
+        // without a rate.
+        let rate = self.pace.rate().unwrap_or(vv_core::Rational::one());
+        self.timeline_start + rate.scale_round(idx) - rate.scale_round(self.source_start)
     }
 
     /// A range of a compound clip's nested timeline placed on the timeline
     /// of `outer`, the compound clip's own range: positions in two
     /// different timelines cannot be compared with each other.
     pub fn seen_through(self, outer: &WantedRange) -> Self {
+        let pace = match (self.pace, outer.pace) {
+            (
+                Pace::Moving { rate, rounding },
+                Pace::Moving {
+                    rate: outer_rate, ..
+                },
+            ) => Pace::Moving {
+                rate: outer_rate.divided_by(vv_core::Rational::new(rate.den, rate.num)),
+                rounding: rounding.seen_through(outer_rate),
+            },
+            _ => Pace::Held,
+        };
         Self {
             timeline_start: outer.timeline_position_of(self.timeline_start),
-            rate: outer
-                .rate
-                .divided_by(vv_core::Rational::new(self.rate.den, self.rate.num)),
+            pace,
             ..self
         }
     }
