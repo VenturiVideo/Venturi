@@ -1226,7 +1226,7 @@ fn read_back(compositor: &Compositor, texture: &wgpu::Texture, w: u32, h: u32) -
 }
 
 #[test]
-fn render_frame_to_texture_produces_the_same_pixels_as_render_frame() {
+fn render_layers_to_texture_produces_the_same_pixels_as_render_layers() {
     let compositor = Compositor::new_headless();
     let input = quadrant_frame();
     let transform = Transform {
@@ -1236,16 +1236,18 @@ fn render_frame_to_texture_produces_the_same_pixels_as_render_frame() {
         ..Transform::default()
     };
 
-    let via_readback = compositor.render_frame(
-        &input.as_yuv_frame(),
-        &transform,
-        OutputFrame::exact(16, 16),
-    );
-    let texture = compositor.render_frame_to_texture(
-        &input.as_yuv_frame(),
-        &transform,
-        OutputFrame::exact(16, 16),
-    );
+    let frame = input.as_yuv_frame();
+    let layers = [Layer::new(
+        LayerContent::Video {
+            frame: frame.borrowed(),
+            source_size: (frame.width, frame.height),
+        },
+        transform,
+    )];
+
+    let output = OutputFrame::exact(16, 16);
+    let via_readback = compositor.render_layers(&layers, output);
+    let texture = compositor.render_layers_to_texture(&layers, output);
     let via_texture = read_back(&compositor, &texture, 16, 16);
 
     assert_eq!(

@@ -17,7 +17,7 @@ pub(crate) struct FrameWord {
 /// frames (0.2 s) end a word too.
 const SPLITTING_BLANKS: usize = 10;
 
-fn softmax_max(logits: &[f32]) -> (usize, f32) {
+pub(crate) fn softmax_max(logits: &[f32]) -> (usize, f32) {
     let (best, max) = logits
         .iter()
         .copied()
