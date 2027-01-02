@@ -21,6 +21,35 @@ fn export_sizes_above_the_old_fixed_caps_are_limited_by_the_device() {
 }
 
 #[test]
+#[ignore = "requires H.264 Vulkan encoding and Vulkan validation"]
+fn cancelling_vulkan_export_drains_pending_packets() {
+    use vv_media::{VideoCodec, VideoSettings};
+
+    const FRAMES: FrameIdx = 90;
+    let dir = TempDir::new("vv-vulkan-cancel");
+    let mut timeline = timeline_with(vec![Track {
+        clips: vec![solid_color_clip(1, 0, FRAMES, red())],
+        ..Track::new(TrackKind::Video)
+    }]);
+    timeline.resolution = (1280, 720);
+    let (project, id) = project_with(timeline);
+    let mut settings = ExportSettings::new(dir.join("cancelled.mp4"));
+    settings.video = VideoSettings::for_codec(VideoCodec::Vulkan);
+    settings.audio = None;
+    let progress = Mutex::new(ExportProgress {
+        cancel_after: Some(3),
+        ..Default::default()
+    });
+    let cancel = AtomicBool::new(false);
+    let outcome = export_timeline(&project, id, &settings, 0..FRAMES, &progress, &cancel);
+    assert_eq!(outcome, Err(ExportError::Cancelled));
+    let progress = progress.into_inner().unwrap();
+    assert_eq!(progress.current_frame, 3);
+    assert_eq!(progress.drained, Some(true));
+    assert!(!progress.done);
+}
+
+#[test]
 fn custom_export_stretches_high_precision_color_without_an_extra_quantization() {
     let compositor =
         vv_render::Compositor::new_headless_with_precision(vv_core::ProcessingPrecision::High);
