@@ -38,7 +38,7 @@ impl WantedRange {
         idx >= self.source_start && idx <= self.source_end
     }
 
-    fn timeline_position_of(&self, idx: FrameIdx) -> FrameIdx {
+    pub fn timeline_position_of(&self, idx: FrameIdx) -> FrameIdx {
         self.timeline_start + self.rate.scale_round(idx) - self.rate.scale_round(self.source_start)
     }
 
