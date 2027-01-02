@@ -17,6 +17,15 @@ fn delete_from_context_menu(app: &mut VenturiApp, target: MediaId, selected: Vec
         _ => t!("menu.delete"),
     };
     let label = app.settings.keymap.menu_label(&text, Action::Delete);
+    click_in_context_menu(app, target, selected, &label);
+}
+
+fn click_in_context_menu(
+    app: &mut VenturiApp,
+    target: MediaId,
+    selected: Vec<MediaId>,
+    label: &str,
+) {
     app.media_pool_state.select_only(selected);
     let ctx = egui::Context::default();
     let mut time = 0.0;
@@ -59,11 +68,7 @@ fn delete_from_context_menu(app: &mut VenturiApp, target: MediaId, selected: Vec
         center_of(&output, &name),
         egui::PointerButton::Secondary,
     );
-    click(
-        app,
-        center_of(&output, &label),
-        egui::PointerButton::Primary,
-    );
+    click(app, center_of(&output, label), egui::PointerButton::Primary);
     assert!(!egui::Popup::is_any_open(&ctx));
 }
 
@@ -275,6 +280,79 @@ fn f2_renames_a_single_selected_timeline_or_folder() {
             .map(|r| r.target.clone()),
         Some(media_pool::RenameTarget::Folder(folder))
     );
+}
+
+#[test]
+fn showing_a_media_in_the_timeline_steps_through_its_clips_and_the_compounds_with_it() {
+    let mut app = VenturiApp::default();
+    let timeline = app.ensure_timeline();
+    let mut item = app.session.project.media_pool[timeline_item(&app, timeline)].clone();
+    item.path = "footage.mp4".into();
+    item.compound = None;
+    let media = app.session.project.media_pool.insert(item.clone());
+    let other = app.session.project.media_pool.insert(item.clone());
+    let mut nested = app.session.project.timelines[timeline].clone();
+    nested.tracks.iter_mut().for_each(|t| t.clips.clear());
+    let nested = app.session.project.timelines.insert(nested);
+    item.compound = Some(nested);
+    let compound = app.session.project.media_pool.insert(item);
+    let mut place = |timeline, source, start| {
+        let clip = vv_core::Clip::from_source_range(
+            app.session.project.alloc_clip_id(),
+            vv_core::ClipSource::Media(source),
+            0,
+            10,
+            start,
+            vv_core::Rational::one(),
+        );
+        app.session.project.timelines[timeline].tracks[0].insert_sorted(clip);
+    };
+    // The two halves of a split clip, then a clip of another media.
+    place(timeline, media, 10);
+    place(timeline, media, 20);
+    place(timeline, other, 30);
+    place(timeline, compound, 40);
+    place(nested, media, 0);
+
+    let mut playheads = Vec::new();
+    for _ in 0..4 {
+        app.show_in_timeline(vec![media]);
+        playheads.push(app.timeline_state.playhead);
+    }
+    assert_eq!(playheads, [10, 20, 40, 10], "the last one wraps around");
+    assert_eq!(app.timeline_state.highlight, [media]);
+    app.enter_compound_timeline(nested, 0, None);
+    assert_eq!(app.timeline_state.highlight, [media]);
+    app.exit_to_timeline_stack_index(0);
+    assert_eq!(app.timeline_state.highlight, [media]);
+    app.open_timeline(nested);
+    assert_eq!(app.timeline_state.highlight, [media]);
+    app.open_timeline(timeline);
+    app.timeline_state.playhead = 10;
+
+    let unused = app
+        .session
+        .project
+        .media_pool
+        .insert(app.session.project.media_pool[media].clone());
+    app.show_in_timeline(vec![unused]);
+    assert_eq!(app.timeline_state.playhead, 10, "nothing to go to");
+    assert!(media_starts(&app.session.project, timeline, &[unused]).is_empty());
+
+    let unused_too = app
+        .session
+        .project
+        .media_pool
+        .insert(app.session.project.media_pool[media].clone());
+    for id in [unused, unused_too] {
+        app.session.project.media_pool[id].path = format!("{id:?}.mp4").into();
+    }
+    app.timeline_state.highlight.clear();
+    let label = t!("pool.show_in_timeline_many", count = 2);
+    click_in_context_menu(&mut app, unused, vec![unused, unused_too], &label);
+    assert!(app.timeline_state.highlight.is_empty());
+    click_in_context_menu(&mut app, unused, vec![unused, media], &label);
+    assert_eq!(app.timeline_state.highlight, [media, unused]);
 }
 
 #[test]

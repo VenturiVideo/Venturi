@@ -5,6 +5,7 @@
 
 use super::*;
 use media_pool::{FolderDrag, PoolId, PoolLayout, PoolRow, PoolState, Rename, RenameTarget};
+use std::collections::BTreeSet;
 
 pub(crate) const DURATION_COL_W: f32 = 64.0;
 const MIN_NAME_COL_W: f32 = 80.0;
@@ -71,12 +72,12 @@ pub(crate) enum PoolEvent<I, F, A> {
 /// Entries of the context menus that only one pool has.
 pub(crate) trait PoolMenus<I, F> {
     type Action;
-    /// `selected`: how many items the menu acts on.
+    /// `selected`: the items the menu acts on.
     fn item_menu(
         &self,
         ui: &mut egui::Ui,
         entry: &PoolEntry<I, F>,
-        selected: usize,
+        selected: &BTreeSet<I>,
         out: &mut Vec<MenuChoice<I, Self::Action>>,
     );
     /// Between "Rename" and "Delete folder".
@@ -989,7 +990,7 @@ fn item_row<I: PoolId, F: PoolId, M: PoolMenus<I, F>>(
         state.click(id.clone(), egui::Modifiers::NONE, order);
     }
     resp.context_menu(|ui| {
-        menus.item_menu(ui, entry, state.selected.len().max(1), menu_choices);
+        menus.item_menu(ui, entry, &state.selected, menu_choices);
     });
     if resp.drag_started() {
         state.rename_pending = None;

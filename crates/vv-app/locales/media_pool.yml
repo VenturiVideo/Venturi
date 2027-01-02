@@ -268,3 +268,19 @@ pool.grid_root:
 pool.folder_open_hint:
   en: "Double click a folder to open it"
   it: "Doppio click su una cartella per aprirla"
+
+pool.show_in_timeline:
+  en: "Show in Timeline"
+  it: "Mostra nella timeline"
+
+pool.show_in_timeline_many:
+  en: "Show %{count} items in Timeline"
+  it: "Mostra %{count} elementi nella timeline"
+
+pool.show_in_timeline_hint:
+  en: "Highlights its clips in the open timeline and moves the playhead to the next one. Esc or a click on empty space clears the highlight"
+  it: "Evidenzia le sue clip nella timeline aperta e sposta la testina sulla successiva. Esc o un clic su uno spazio vuoto toglie l'evidenziazione"
+
+pool.not_in_timeline:
+  en: "Not used in the open timeline"
+  it: "Non usato nella timeline aperta"

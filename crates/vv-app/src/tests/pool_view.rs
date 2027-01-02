@@ -22,7 +22,7 @@ impl PoolMenus<String, String> for NoMenus {
         &self,
         _ui: &mut egui::Ui,
         _entry: &PoolEntry<String, String>,
-        _selected: usize,
+        _selected: &BTreeSet<String>,
         _out: &mut Vec<MenuChoice<String, ()>>,
     ) {
     }
