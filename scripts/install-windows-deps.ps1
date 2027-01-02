@@ -62,6 +62,9 @@ if (-not ($isccPaths | Where-Object { Test-Path $_ })) {
 $deps = if ($env:VENTURI_DEPS) { $env:VENTURI_DEPS } else { Join-Path $env:LOCALAPPDATA 'venturi-deps' }
 $ffmpeg = Join-Path $deps 'ffmpeg'
 if (-not (Test-Path (Join-Path $ffmpeg 'bin\avcodec-*.dll'))) {
+    if (Test-Path $ffmpeg) {
+        throw "$ffmpeg is not a shared FFmpeg build: move or delete it, then run this again"
+    }
     # GPL shared build (libx264, librubberband, NVENC, Vulkan, D3D11VA) from a
     # dated BtbN release, so builds are reproducible. Only a month's last build
     # stays published for long (daily ones go after two weeks). Bump the tag and
@@ -80,7 +83,7 @@ if (-not (Test-Path (Join-Path $ffmpeg 'bin\avcodec-*.dll'))) {
         throw "Checksum mismatch for $name.zip: expected $sha256, got $actual"
     }
     Expand-Archive -Path $zip -DestinationPath $deps -Force
-    Rename-Item (Join-Path $deps $name) $ffmpeg
+    Rename-Item (Join-Path $deps $name) 'ffmpeg'
     Remove-Item $zip
 }
 
