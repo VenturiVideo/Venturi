@@ -85,8 +85,9 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
     let steps_before = app.session.history.labels().count();
 
     let recordings = app.recordings_dir().unwrap();
-    let path = write_take(&recordings, None, &one_second_take()).unwrap();
-    app.place_take(path, timeline, 25, &[1]).unwrap();
+    let take = one_second_take();
+    let path = write_take(&recordings, None, &take).unwrap();
+    app.place_take(path, &take, timeline, 25, &[1]).unwrap();
 
     let format = AudioFileFormat::resolve(None);
     let file = format!("Voiceover 001.{}", format.extension());
@@ -131,6 +132,109 @@ fn a_take_is_saved_next_to_the_project_and_overwrites_the_track_in_one_step() {
             .values()
             .all(|m| m.path != take_file)
     );
+}
+
+#[test]
+fn voiceover_length_comes_from_recorded_samples_for_every_available_format() {
+    for format in AudioFileFormat::available() {
+        let dir = temp_dir(format.id());
+        let (mut app, timeline) = app_with_armed_track();
+        app.settings.recording_format = Some(format);
+        app.save_take(&target(&app, timeline, &dir), &one_second_take());
+        let recorded = app.session.project.timelines[timeline].tracks[1]
+            .clips
+            .iter()
+            .find(|clip| matches!(clip.source, ClipSource::Media(_)))
+            .unwrap();
+        assert_eq!(recorded.timeline_len, 25, "{format:?}");
+        let ClipSource::Media(media_id) = recorded.source else {
+            unreachable!()
+        };
+        let meta = &app.session.project.media_pool[media_id].meta;
+        assert_eq!(meta.duration_frames as f64, meta.fps.as_f64(), "{format:?}");
+    }
+}
+
+#[test]
+fn take_duration_is_rounded_once_at_the_timeline_frame_rate() {
+    for fps in [
+        Rational::new(24, 1),
+        Rational::new(25, 1),
+        Rational::new(30_000, 1001),
+    ] {
+        for samples in [48_001, 48_912, 49_008] {
+            let dir = temp_dir("rounding");
+            let (mut app, timeline) = app_with_armed_track();
+            app.session.project.timelines[timeline].fps = fps;
+            app.settings.recording_format = Some(AudioFileFormat::Wav);
+            let mut take = one_second_take();
+            take.samples.resize(samples, 0.0);
+            app.save_take(&target(&app, timeline, &dir), &take);
+            let recorded = app.session.project.timelines[timeline].tracks[1]
+                .clips
+                .iter()
+                .find(|clip| matches!(clip.source, ClipSource::Media(_)))
+                .unwrap();
+            let expected = (take.seconds() * fps.as_f64()).round() as FrameIdx;
+            assert_eq!(
+                recorded.timeline_len, expected,
+                "{fps:?}: {samples} samples"
+            );
+        }
+    }
+}
+
+#[test]
+fn recorded_media_keeps_the_tail_beyond_its_rounded_timeline_clip() {
+    let dir = temp_dir("media-tail");
+    let (mut app, timeline) = app_with_armed_track();
+    app.session.project.timelines[timeline].fps = Rational::new(24, 1);
+    app.settings.recording_format = Some(AudioFileFormat::Wav);
+    let mut take = one_second_take();
+    take.samples.resize(48_912, 0.25);
+    app.save_take(&target(&app, timeline, &dir), &take);
+    let recorded = app.session.project.timelines[timeline].tracks[1]
+        .clips
+        .iter()
+        .find(|clip| matches!(clip.source, ClipSource::Media(_)))
+        .unwrap();
+    assert_eq!(recorded.timeline_len, 24);
+    let ClipSource::Media(id) = recorded.source else {
+        unreachable!()
+    };
+    let meta = &app.session.project.media_pool[id].meta;
+    assert!(
+        meta.duration_frames as f64 / meta.fps.as_f64() >= take.seconds(),
+        "reusing the media must retain the recorded tail"
+    );
+    assert!((meta.duration_frames - 1) as f64 / meta.fps.as_f64() < take.seconds());
+    let media = &app.session.project.media_pool[id];
+    let decoded = vv_media::decode_audio_track(&media.path, 0)
+        .unwrap()
+        .unwrap();
+    let tail_start = decoded.sample_rate as usize * decoded.channels as usize;
+    let tail = decoded.samples.get(tail_start..).unwrap();
+    assert_eq!(tail.len(), 912, "the complete recorded tail must remain");
+    assert!(
+        tail.iter().all(|sample| (*sample - 0.25).abs() < 1e-4),
+        "the recorded tail must retain its audio samples"
+    );
+}
+
+#[test]
+fn a_subframe_take_creates_one_frame_instead_of_a_zero_length_clip() {
+    let dir = temp_dir("subframe");
+    let (mut app, timeline) = app_with_armed_track();
+    app.settings.recording_format = Some(AudioFileFormat::Wav);
+    let mut take = one_second_take();
+    take.samples.truncate(1);
+    app.save_take(&target(&app, timeline, &dir), &take);
+    let recorded = app.session.project.timelines[timeline].tracks[1]
+        .clips
+        .iter()
+        .find(|clip| matches!(clip.source, ClipSource::Media(_)))
+        .unwrap();
+    assert_eq!(recorded.timeline_len, 1);
 }
 
 #[test]
@@ -219,6 +323,8 @@ fn a_take_goes_only_on_the_tracks_still_there() {
     );
 
     app.session.history.undo(&mut app.session.project);
+    // Let the background reader finish before deleting the take.
+    drop(app.waveform_worker.take());
     std::fs::remove_dir_all(&target.dir).unwrap();
     target.tracks.remove(0);
     app.save_take(&target, &one_second_take());
@@ -295,12 +401,21 @@ fn a_take_its_folder_refuses_goes_to_the_one_selected_since() {
     let elsewhere = dir.join("Elsewhere");
     app.settings.recording_dir = Some(elsewhere.clone());
 
-    app.save_take(&target, &one_second_take());
+    let mut take = one_second_take();
+    take.samples.resize(49_600, 0.25);
+    app.settings.recording_format = Some(AudioFileFormat::Wav);
+    app.save_take(&target, &take);
 
     assert_eq!(app.project_error, None);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
     let track = &app.session.project.timelines[timeline].tracks[1];
     assert_eq!(track.clips.len(), 3);
+    let clip = &track.clips[1];
+    let ClipSource::Media(id) = clip.source else {
+        unreachable!()
+    };
+    assert_eq!(clip.timeline_len, 26);
+    assert_eq!(app.session.project.media_pool[id].meta.duration_frames, 31);
 }
 
 #[test]

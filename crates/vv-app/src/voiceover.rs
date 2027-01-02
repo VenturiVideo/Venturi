@@ -238,7 +238,7 @@ impl VenturiApp {
                     Some(t!("voiceover.kept_as_file", path = path.display()).into_owned());
                 Ok(())
             } else {
-                self.place_take(path, target.timeline, target.start, &tracks)
+                self.place_take(path, recorded, target.timeline, target.start, &tracks)
             }
         });
         if let Err(e) = saved {
@@ -251,26 +251,35 @@ impl VenturiApp {
     fn place_take(
         &mut self,
         path: PathBuf,
+        recorded: &Take,
         timeline: TimelineId,
         start: FrameIdx,
         tracks: &[usize],
     ) -> Result<(), String> {
-        let meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
+        let mut meta = vv_media::probe_media(&path).map_err(|e| e.to_string())?;
+        let frames_at = |fps: Rational| {
+            recorded.frames() as f64 * fps.num as f64
+                / (recorded.sample_rate as f64 * fps.den as f64)
+        };
+        // Ignore encoder padding but keep the tail beyond the rounded clip.
+        meta.duration_frames = (frames_at(meta.fps).ceil() as FrameIdx).max(1);
 
         let group = self.session.history.begin_group();
         let media_id = self.session.add_media(path, meta.clone());
         let project = &mut self.session.project;
         let rate = Rational::conform_rate(project.timelines[timeline].fps, meta.fps);
+        let take_len = (frames_at(project.timelines[timeline].fps).round() as FrameIdx).max(1);
         let clips = tracks
             .iter()
             .map(|&track| {
-                let clip = Clip::from_source_range(
+                let clip = Clip::new(
                     project.alloc_clip_id(),
                     ClipSource::Media(media_id),
                     0,
-                    meta.duration_frames,
                     start,
+                    take_len,
                     rate,
+                    Rational::one(),
                 );
                 (track, clip, None::<u64>)
             })
