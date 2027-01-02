@@ -340,7 +340,9 @@ pub fn is_image_path(path: &Path) -> bool {
         })
 }
 
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "avi", "webm", "m4v"];
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "avi", "webm", "m4v", "mts", "m2ts", "mts2",
+];
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "m4a", "aac", "ogg", "opus"];
 
 /// Whether the extension is one of the media Venturi imports.
