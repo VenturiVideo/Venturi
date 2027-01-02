@@ -27,6 +27,9 @@ struct TransformUniform {
     // 2 if its source is already drawn through its transform.
     extra: vec4<f32>,
     // x: 1 if U/V are interleaved in u_tex (NV12), v_tex then unused.
+    // y: factor from the sampled plane value to the `code / 255` scale of
+    // 8-bit planes (1.0 for 8-bit; the P010 words carry the 10-bit code in
+    // their top bits).
     planes: vec4<f32>,
     // Shader ids of the clip's active filters, in order of application
     // (0 = empty slot); see `filter_shader_id` in compositor.rs, the only
@@ -412,13 +415,14 @@ fn shade(in: VertexOutput) -> vec4<f32> {
             rgb = transform.solid.rgb;
             out_alpha = alpha * transform.solid.a * y_sample;
         } else {
+            let scale = transform.planes.y;
             let u_texel = textureSample(u_tex, input_sampler, source_uv);
             let v_planar = textureSample(v_tex, input_sampler, source_uv).r;
-            let u_sample = u_texel.r;
-            let v_sample = select(v_planar, u_texel.g, transform.planes.x > 0.5);
+            let u_sample = u_texel.r * scale;
+            let v_sample = select(v_planar, u_texel.g, transform.planes.x > 0.5) * scale;
             let matrix_id = i32(transform.color.x);
             let full_range = transform.color.y > 0.5;
-            rgb = yuv_to_rgb(y_sample, u_sample, v_sample, matrix_id, full_range);
+            rgb = yuv_to_rgb(y_sample * scale, u_sample, v_sample, matrix_id, full_range);
             out_alpha = alpha;
         }
     }

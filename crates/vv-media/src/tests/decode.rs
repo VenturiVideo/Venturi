@@ -946,7 +946,7 @@ fn av1_decodes_to_the_end_with_many_decoder_threads() {
         &path,
     );
     let mut decoder =
-        Decoder::open_with_threads(&path, &[], crate::hw::HwPriority::Normal, 16).unwrap();
+        Decoder::open_with_threads(&path, &[], crate::hw::HwPriority::Normal, 16, false).unwrap();
 
     let mut frames = 0;
     while decoder.next_frame().unwrap().is_some() {
@@ -965,6 +965,7 @@ fn uniform_frame(y: u8, u: u8, v: u8, full_range: bool) -> FrameYuv420 {
         chroma_height: 1,
         matrix: ColorMatrix::Bt709,
         full_range,
+        ten_bit: false,
         alpha: None,
     }
 }
@@ -993,4 +994,74 @@ fn rgb_at_converts_with_the_frame_matrix_and_range() {
 fn rgb_at_clamps_points_past_the_edges() {
     let frame = uniform_frame(173, 42, 26, false);
     assert_eq!(frame.rgb_at(100, 100), frame.rgb_at(3, 1));
+}
+
+/// A lossless 10-bit luma ramp of one code a column, from 200, with neutral
+/// chroma.
+fn ten_bit_ramp() -> (crate::test_support::TempDir, std::path::PathBuf) {
+    let dir = crate::test_support::TempDir::new("vv-media-ten-bit-test");
+    let path = dir.join("ramp.mkv");
+    crate::test_support::ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=70x16:rate=25:duration=0.2,format=yuv420p10le,geq=lum=200+X:cb=512:cr=512",
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "yuv420p10le",
+        ],
+        &path,
+    );
+    (dir, path)
+}
+
+#[test]
+fn a_ten_bit_source_keeps_every_code_when_asked() {
+    let (_dir, path) = ten_bit_ramp();
+    let mut decoder = Decoder::open_ten_bit(&path, &[], crate::hw::HwPriority::Normal).unwrap();
+    let (_, frame) = decoder.next_frame().unwrap().unwrap();
+
+    assert!(frame.ten_bit);
+    assert_eq!(frame.byte_len(), 70 * 16 * 3);
+    let codes: Vec<u16> = frame.y[..70 * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| u16::from_le_bytes(*word) >> 6)
+        .collect();
+    assert_eq!(codes, (200..270).collect::<Vec<u16>>());
+    assert_eq!(frame.chroma_at(3, 2), (128, 128));
+
+    let eight_bit = decode_first_frame(&path).unwrap();
+    for x in [0, 33, 69] {
+        for (ten, eight) in frame.rgb_at(x, 5).iter().zip(eight_bit.rgb_at(x, 5)) {
+            assert!(ten.abs_diff(eight) <= 2, "column {x}: {ten} and {eight}");
+        }
+    }
+}
+
+#[test]
+fn a_ten_bit_source_comes_out_in_8_bits_by_default() {
+    let (_dir, path) = ten_bit_ramp();
+    let frame = decode_first_frame(&path).unwrap();
+    assert!(!frame.ten_bit);
+    assert_eq!(frame.byte_len(), 70 * 16 * 3 / 2);
+}
+
+#[test]
+fn only_deep_yuv_sources_without_alpha_stay_ten_bit() {
+    for (source, target) in [
+        (Pixel::YUV420P10LE, Pixel::P010LE),
+        (Pixel::YUV422P12LE, Pixel::P010LE),
+        (Pixel::P010LE, Pixel::P010LE),
+        (Pixel::YUV420P, Pixel::YUV420P),
+        (Pixel::NV12, Pixel::NV12),
+        (Pixel::YUVA444P10LE, Pixel::YUVA420P),
+        (Pixel::RGB48LE, Pixel::YUV420P),
+    ] {
+        assert_eq!(target_format(source, true), target, "{source:?}");
+    }
+    assert_eq!(target_format(Pixel::P010LE, false), Pixel::NV12);
 }
