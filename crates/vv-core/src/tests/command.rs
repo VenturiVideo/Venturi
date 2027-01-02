@@ -23,6 +23,52 @@ fn tracks(project: &Project, timeline: TimelineId) -> usize {
 }
 
 #[test]
+fn move_track_swaps_consecutive_same_kind_tracks_and_is_undoable() {
+    let (mut project, timeline) = project();
+    let tracks = &mut project.timelines[timeline].tracks;
+    let mut audio = Track::new(TrackKind::Audio);
+    audio.muted = true;
+    audio.locked = true;
+    audio.armed = true;
+    audio.mix.gain_db = -6.0;
+    tracks.extend([
+        audio,
+        Track::new(TrackKind::Video),
+        Track::new(TrackKind::Audio),
+    ]);
+    let original = serde_json::to_value(&*tracks).unwrap();
+    let movement = MoveTrack {
+        timeline,
+        from: 1,
+        to: 3,
+    };
+    assert!(movement.is_valid(&project.timelines[timeline]));
+    assert!(!MoveTrack { to: 2, ..movement }.is_valid(&project.timelines[timeline]));
+    assert!(!MoveTrack { to: 5, ..movement }.is_valid(&project.timelines[timeline]));
+
+    let mut history = History::default();
+    history.do_command(&mut project, Box::new(movement));
+    let track_values =
+        |project: &Project| serde_json::to_value(&project.timelines[timeline].tracks).unwrap();
+    let moved = track_values(&project);
+    assert_eq!(
+        moved,
+        serde_json::json!([original[0], original[3], original[2], original[1]])
+    );
+    assert_eq!(
+        history.labels().collect::<Vec<_>>(),
+        [CommandLabel::MoveTrack]
+    );
+    assert_eq!(history.track_move_at(0).unwrap().to, 3);
+
+    history.undo(&mut project);
+    assert_eq!(track_values(&project), original);
+    assert_eq!(history.track_move_at(0).unwrap().from, 1);
+    history.redo(&mut project);
+    assert_eq!(track_values(&project), moved);
+}
+
+#[test]
 fn joined_commands_are_one_step() {
     let (mut project, tl) = project();
     let mut history = History::default();

@@ -1986,3 +1986,16 @@ fn a_clip_whose_audio_failed_shows_a_warning_badge() {
         std::collections::HashMap::from([(clip_id, ClipAudioFailure::Decode("corrupt".into()))]);
     assert_eq!(badges(&failed) - badges(&Default::default()), 1);
 }
+
+#[test]
+fn track_move_neighbors_follow_visible_order_within_each_kind() {
+    use TrackKind::{Audio, Video};
+    let kinds = [Video, Audio, Video, Video, Audio];
+    let order = track_row_order(&kinds);
+    assert_eq!(order, [3, 2, 0, 1, 4]);
+    assert_eq!(track_move_neighbors(&kinds, &order, 0), [None, Some(2)]);
+    assert_eq!(track_move_neighbors(&kinds, &order, 1), [Some(3), Some(0)]);
+    assert_eq!(track_move_neighbors(&kinds, &order, 2), [Some(2), None]);
+    assert_eq!(track_move_neighbors(&kinds, &order, 3), [None, Some(4)]);
+    assert_eq!(track_move_neighbors(&kinds, &order, 4), [Some(1), None]);
+}
