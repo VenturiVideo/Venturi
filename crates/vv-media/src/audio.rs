@@ -7,8 +7,10 @@ use ffmpeg::format::sample::{Sample, Type as SampleType};
 use ffmpeg::media::Type;
 use ffmpeg::software::resampling::context::Context as Resampler;
 use ffmpeg_next as ffmpeg;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 
 pub struct AudioBuffer {
     pub sample_rate: u32,
@@ -74,6 +76,10 @@ struct Anchor {
     /// moving its timestamp.
     trims_first: bool,
 }
+
+/// Anchors by file fingerprint and stream: finding the one of a stream that
+/// starts late, or has too few frames, can read the whole file.
+static ANCHORS: LazyLock<Mutex<HashMap<(u64, usize), Anchor>>> = LazyLock::new(Default::default);
 
 struct StreamDecoder {
     decoder: ffmpeg::decoder::Audio,
@@ -398,7 +404,7 @@ fn decode_streams(
         return Ok(formats);
     }
     if let Some(secs) = seek_to {
-        seek(&mut ictx, &mut decoders, out_rate, secs)?;
+        seek(&mut ictx, path, &mut decoders, out_rate, secs)?;
     }
 
     let mut samples = Vec::new();
@@ -469,84 +475,141 @@ fn slot_of(decoders: &[Option<(usize, StreamDecoder)>], stream_index: usize) -> 
         .position(|d| d.as_ref().is_some_and(|(i, _)| *i == stream_index))
 }
 
-/// What the demuxer does with the packets of the streams not in `decoders`:
-/// discarding them skips over the video in an mp4 instead of reading it.
-fn discard_others(
-    ictx: &mut ffmpeg::format::context::Input,
-    decoders: &[Option<(usize, StreamDecoder)>],
-    discard: ffmpeg::ffi::AVDiscard,
-) {
+/// Has the demuxer discard the packets of the other streams: in an mp4 it
+/// skips over the video instead of reading it.
+fn read_only(ictx: &mut ffmpeg::format::context::Input, wanted: impl Fn(usize) -> bool) {
+    use ffmpeg::ffi::AVDiscard::{AVDISCARD_ALL, AVDISCARD_DEFAULT};
     for mut stream in ictx.streams_mut() {
-        if slot_of(decoders, stream.index()).is_none() {
-            // SAFETY: a field of a stream `ictx` owns, borrowed mutably here.
-            unsafe { (*stream.as_mut_ptr()).discard = discard };
+        let discard = if wanted(stream.index()) {
+            AVDISCARD_DEFAULT
+        } else {
+            AVDISCARD_ALL
+        };
+        // SAFETY: a field of a stream `ictx` owns, borrowed mutably here.
+        unsafe { (*stream.as_mut_ptr()).discard = discard };
+    }
+}
+
+/// The search for the first frames of a stream.
+struct Search<'a> {
+    slot: usize,
+    index: usize,
+    decoder: &'a mut ffmpeg::decoder::Audio,
+    packets: usize,
+    /// (timestamp, samples)
+    frames: Vec<(Option<i64>, u64)>,
+}
+
+impl Search<'_> {
+    fn is_over(&self) -> bool {
+        self.frames.len() >= ORIGIN_FRAMES || self.packets >= MAX_ORIGIN_PACKETS
+    }
+
+    fn feed(&mut self, packet: &ffmpeg::Packet) {
+        self.packets += 1;
+        if self.decoder.send_packet(packet).is_err() {
+            return;
+        }
+        let mut decoded = ffmpeg::frame::Audio::empty();
+        while self.decoder.receive_frame(&mut decoded).is_ok() {
+            self.frames.push((
+                decoded.timestamp().or(decoded.pts()),
+                decoded.samples() as u64,
+            ));
         }
     }
+}
+
+/// The anchor of each slot with a decoder, from the first frames of its
+/// stream. `ictx` must be at the start; it and the decoders need a seek after.
+fn find_anchors(
+    ictx: &mut ffmpeg::format::context::Input,
+    path: &Path,
+    decoders: &mut [Option<(usize, StreamDecoder)>],
+) -> Vec<Option<Anchor>> {
+    let file = crate::probe::content_fingerprint(path).ok();
+    let mut anchors = vec![None; decoders.len()];
+    let mut searches = Vec::new();
+    for (slot, entry) in decoders.iter_mut().enumerate() {
+        let Some((index, stream)) = entry else {
+            continue;
+        };
+        anchors[slot] = file.and_then(|file| ANCHORS.lock().unwrap().get(&(file, *index)).copied());
+        if anchors[slot].is_none() {
+            searches.push(Search {
+                slot,
+                index: *index,
+                decoder: &mut stream.decoder,
+                packets: 0,
+                frames: Vec::new(),
+            });
+        }
+    }
+    if searches.is_empty() {
+        return anchors;
+    }
+    read_only(ictx, |index| searches.iter().any(|s| s.index == index));
+    let conclusive = loop {
+        if searches.iter().all(Search::is_over) {
+            break true;
+        }
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(ictx) {
+            Ok(()) => {}
+            Err(e) => break e == ffmpeg::Error::Eof,
+        }
+        for search in &mut searches {
+            if search.index == packet.stream() && !search.is_over() {
+                search.feed(&packet);
+            }
+        }
+    };
+    read_only(ictx, |_| true);
+    for Search {
+        slot,
+        index,
+        frames,
+        ..
+    } in searches
+    {
+        let found = anchor(&frames).unwrap_or_else(|| {
+            eprintln!(
+                "audio seek: no anchor frames in stream {index}, \
+                 placing from its start time (may be off by up to a frame)"
+            );
+            Anchor {
+                ts: ictx.stream(index).map_or(0, |s| s.start_time().max(0)),
+                position: 0,
+                frame_samples: None,
+                trims_first: false,
+            }
+        });
+        if let Some(file) = file.filter(|_| conclusive) {
+            ANCHORS.lock().unwrap().insert((file, index), found);
+        }
+        anchors[slot] = Some(found);
+    }
+    anchors
 }
 
 /// Seeks to `secs` after the first frame, with fresh decoders that place
 /// their frames by timestamp, anchored on the first frames from the start.
 fn seek(
     ictx: &mut ffmpeg::format::context::Input,
+    path: &Path,
     decoders: &mut [Option<(usize, StreamDecoder)>],
     out_rate: Option<u32>,
     secs: f64,
 ) -> Result<(), crate::MediaError> {
-    // (timestamp, samples) of the first frames of every stream.
-    let mut firsts: Vec<Vec<(Option<i64>, u64)>> = decoders.iter().map(|_| Vec::new()).collect();
-    let mut packets = vec![0; decoders.len()];
-    discard_others(ictx, decoders, ffmpeg::ffi::AVDiscard::AVDISCARD_ALL);
-    let mut decoded = ffmpeg::frame::Audio::empty();
-    loop {
-        let mut packet = ffmpeg::Packet::empty();
-        if packet.read(ictx).is_err() {
-            break;
-        }
-        let Some(slot) = slot_of(decoders, packet.stream()) else {
-            continue;
-        };
-        let (Some((_, stream)), frames) = (&mut decoders[slot], &mut firsts[slot]) else {
-            continue;
-        };
-        packets[slot] += 1;
-        if frames.len() < ORIGIN_FRAMES && stream.decoder.send_packet(&packet).is_ok() {
-            while stream.decoder.receive_frame(&mut decoded).is_ok() {
-                frames.push((
-                    decoded.timestamp().or(decoded.pts()),
-                    decoded.samples() as u64,
-                ));
-            }
-        }
-        if decoders
-            .iter()
-            .zip(firsts.iter().zip(&packets))
-            .all(|(d, (frames, &read))| {
-                d.is_none() || frames.len() >= ORIGIN_FRAMES || read >= MAX_ORIGIN_PACKETS
-            })
-        {
-            break;
-        }
-    }
-    discard_others(ictx, decoders, ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT);
+    let anchors = find_anchors(ictx, path, decoders);
     let mut first_secs = f64::INFINITY;
-    for (entry, frames) in decoders.iter_mut().zip(&firsts) {
+    for (entry, anchor) in decoders.iter_mut().zip(anchors) {
         let Some((index, old)) = entry else {
             continue;
         };
         let stream = ictx.stream(*index).ok_or(ffmpeg::Error::StreamNotFound)?;
         let mut fresh = StreamDecoder::open(&stream, out_rate)?;
-        fresh.anchor = anchor(frames).or_else(|| {
-            eprintln!(
-                "audio seek: no anchor frames in stream {index}, \
-                 placing from its start time (may be off by up to a frame)"
-            );
-            Some(Anchor {
-                ts: stream.start_time().max(0),
-                position: 0,
-                frame_samples: None,
-                trims_first: false,
-            })
-        });
+        fresh.anchor = anchor;
         fresh.placing = true;
         if let Some(start) = fresh.origin_secs() {
             first_secs = first_secs.min(start);

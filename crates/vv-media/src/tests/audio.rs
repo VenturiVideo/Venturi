@@ -628,6 +628,62 @@ fn a_seeked_decode_of_a_stream_that_starts_late_matches_the_full_decode() {
     }
 }
 
+/// The anchor of the second audio stream, and whether the file was read.
+fn second_stream_anchor(path: &std::path::Path) -> (Anchor, bool) {
+    crate::probe::ensure_init();
+    let mut ictx = ffmpeg::format::input(path).unwrap();
+    let index = ictx.streams().map(|s| s.index()).max().unwrap();
+    let decoder = StreamDecoder::open(&ictx.stream(index).unwrap(), None).unwrap();
+    let anchors = find_anchors(&mut ictx, path, &mut [Some((index, decoder))]);
+    let mut next = ffmpeg::Packet::empty();
+    let at_start = next.read(&mut ictx).is_ok() && next.pts() == Some(0);
+    (anchors[0].unwrap(), !at_start)
+}
+
+/// Too short to give all the frames looked for, it is read to the end of the
+/// file: only once, unless the file changes.
+#[test]
+fn a_short_stream_is_searched_once_per_file() {
+    let dir = crate::test_support::TempDir::new("vv-media-seek-short");
+    let path = dir.join("short.mkv");
+    let write = |offset: &str, duration: &str| {
+        crate::test_support::ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=sample_rate=48000:duration={duration}"),
+                "-itsoffset",
+                offset,
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=0.05",
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+                "-c:a",
+                "pcm_s16le",
+            ],
+            &path,
+        );
+    };
+
+    write("2", "5");
+    let (first, read) = second_stream_anchor(&path);
+    assert!(read);
+    assert!(first.ts >= 2000, "{}", first.ts);
+    let (again, read) = second_stream_anchor(&path);
+    assert!(!read, "searched again");
+    assert_eq!(again.ts, first.ts);
+
+    write("3.5", "6");
+    let (changed, read) = second_stream_anchor(&path);
+    assert!(read, "the anchor of the old file");
+    assert!(changed.ts >= 3500, "{}", changed.ts);
+}
+
 #[test]
 fn a_seeked_decode_matches_the_full_decode_on_vbr_mp3() {
     let dir = crate::test_support::TempDir::new("vv-media-seek-vbr");
