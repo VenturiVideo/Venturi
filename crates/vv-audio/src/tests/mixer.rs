@@ -3196,3 +3196,140 @@ fn a_master_meter_starts_over_when_a_track_reaches_it_differently() {
     let tap = pending.meters.loudness(MixerChannel::Master, 0).unwrap();
     assert!(tap.reading().true_peak.is_finite());
 }
+
+#[test]
+fn a_buffer_started_before_pause_cannot_move_the_paused_clock() {
+    let clock = PlaybackClock::default();
+    clock.seek(107);
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.pause();
+    clock.seek(start);
+    let mut buffer = [0.25, -0.5];
+    clock.commit_buffer(start, 1, &mut buffer);
+    assert_eq!(buffer, [0.0; 2]);
+    assert_eq!(clock.position(), 107);
+    assert_eq!(clock.playing_position(), None);
+    clock.play();
+    let mut resumed = [0.25, -0.5];
+    clock.commit_buffer(clock.playing_position().unwrap(), 1, &mut resumed);
+    assert_eq!(resumed, [0.25, -0.5]);
+    assert_eq!(clock.position(), 108);
+}
+
+#[test]
+fn a_seek_during_a_mix_wins_over_the_pending_advance() {
+    let clock = PlaybackClock::default();
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(320);
+    let mut buffer = [0.5; 32];
+    clock.commit_buffer(start, 16, &mut buffer);
+    assert_eq!(buffer, [0.0; 32]);
+    assert_eq!(clock.playing_position(), Some(320));
+}
+
+#[test]
+fn rejected_loudness_does_not_replace_the_last_accepted_measurement() {
+    let (project, a, _) = project();
+    let mut track = audio_track(vec![clip_at(a, 0, 0, 40)]);
+    let meter = AudioEffectKind::LoudnessMeter(vv_core::LoudnessMeter::DEFAULT);
+    track.mix.effects = vec![vv_core::AudioEffect::new(meter)];
+    let tl = timeline(vec![track]);
+    let rate = 48_000;
+    let frames = 4800;
+    let mut source = |_: &Path, _| {
+        let mut tone = [0.05, 0.05, -0.05, -0.05].repeat(rate as usize);
+        tone[frames..2 * frames].iter_mut().for_each(|s| *s *= 10.0);
+        Some(SampleBlocks::contiguous(Arc::new(tone), 0, 1))
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, rate, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = vec![0.0; frames];
+    let tap = snap.meters.loudness(MixerChannel::Track(0), 0).unwrap();
+    let clock = PlaybackClock::default();
+    clock.play();
+    let allocations = ALLOCS.with(|c| c.get());
+    clock.render_buffer(&snap, &mut state, 0, &mut out);
+    assert!(out.iter().any(|s| *s != 0.0));
+    let before = tap.latest();
+    assert_eq!(before.1, frames as u64);
+    let start = clock.playing_position().unwrap();
+    clock.pause();
+    clock.render_buffer(&snap, &mut state, start, &mut out);
+    assert!(out.iter().all(|s| *s == 0.0));
+    assert_eq!(tap.latest(), before);
+    clock.seek(2 * frames as u64);
+    clock.play();
+    clock.render_buffer(&snap, &mut state, 2 * frames as u64, &mut out);
+    assert_eq!(tap.latest().1, 3 * frames as u64);
+    assert!(tap.reading().true_peak < -15.0);
+    assert_eq!(ALLOCS.with(|c| c.get()) - allocations, 0);
+}
+
+#[test]
+fn rejected_effects_reset_even_if_the_seek_lands_at_the_block_end() {
+    let (project, tl) = plugin_timeline(vec![vst3(1, b"")]);
+    assert_rejected_effect_resets(&project, &tl);
+}
+
+fn compound_with_plugin(start: FrameIdx) -> (Project, Timeline) {
+    let (mut project, compound) = project_with_compound();
+    let nested = project.media_pool[compound].compound.unwrap();
+    project.timelines[nested].master.effects = vec![vst3(1, b"")];
+    let tl = timeline(vec![audio_track(vec![clip_at(compound, start, 0, 5)])]);
+    (project, tl)
+}
+
+#[test]
+fn rejected_effects_inside_a_compound_reset_at_the_block_end() {
+    let (project, tl) = compound_with_plugin(0);
+    assert_rejected_effect_resets(&project, &tl);
+}
+
+fn assert_rejected_effect_resets(project: &Project, tl: &Timeline) {
+    let plugin = FakePlugin::new(0.5);
+    let mut source = PluginSource {
+        plugin: Some(plugin.clone()),
+        ..Default::default()
+    };
+    let snap = MixSnapshot::from_timeline(project, tl, RATE, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let mut out = [0.0; 10];
+    let clock = PlaybackClock::default();
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(10);
+    clock.render_buffer(&snap, &mut state, start, &mut out);
+    let before = plugin.resets.load(Ordering::Relaxed);
+    clock.render_buffer(&snap, &mut state, 10, &mut out);
+    assert_eq!(plugin.resets.load(Ordering::Relaxed), before + 1);
+    clock.render_buffer(&snap, &mut state, 20, &mut out);
+    assert_eq!(plugin.resets.load(Ordering::Relaxed), before + 1);
+}
+
+#[test]
+fn an_edit_does_not_restore_rejected_compound_effects() {
+    let (project, tl) = compound_with_plugin(1);
+    let plugin = FakePlugin::new(0.5);
+    let mut source = PluginSource {
+        plugin: Some(plugin.clone()),
+        ..Default::default()
+    };
+    let snap = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut source);
+    let mut state = MixState::new(&snap);
+    let clock = PlaybackClock::default();
+    let mut out = [0.0; 10];
+    clock.seek(10);
+    clock.play();
+    let start = clock.playing_position().unwrap();
+    clock.seek(0);
+    clock.render_buffer(&snap, &mut state, start, &mut out);
+    clock.render_buffer(&snap, &mut state, 0, &mut out);
+    let before = plugin.resets.load(Ordering::Relaxed);
+    let next = MixSnapshot::from_timeline(&project, &tl, RATE, 1, &mut source);
+    let mut edited = MixState::new(&next);
+    edited.continue_from(&state);
+    clock.render_buffer(&next, &mut edited, 10, &mut out);
+    assert_eq!(plugin.resets.load(Ordering::Relaxed), before + 1);
+}

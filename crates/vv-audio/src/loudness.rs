@@ -184,6 +184,11 @@ pub(crate) struct TruePeak {
 }
 
 impl TruePeak {
+    pub(crate) fn copy_state(&mut self, other: &Self) {
+        self.pending.clone_from(&other.pending);
+        self.peak = other.peak;
+    }
+
     pub(crate) fn new(channels: usize) -> Self {
         let phases = true_peak_phases();
         Self {
@@ -274,6 +279,12 @@ pub(crate) struct Weighted {
 }
 
 impl Weighted {
+    pub(crate) fn copy_state(&mut self, other: &Self) {
+        self.filters.copy_from_slice(&other.filters);
+        self.energy = other.energy;
+        self.frames = other.frames;
+    }
+
     pub(crate) fn new(sample_rate: u32, channels: usize) -> Self {
         let rate = sample_rate.max(1) as f64;
         // Surround weights on 5.1 (L R C LFE Ls Rs); the device order of
