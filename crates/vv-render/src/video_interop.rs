@@ -195,10 +195,12 @@ impl Drop for AllQueues<'_> {
 
 /// wgpu waits for the whole device before it reconfigures or drops a
 /// window's surface. Vulkan forbids any submit meanwhile, and FFmpeg's hung
-/// NVIDIA's driver (#247): wgpu's `vkDeviceWaitIdle` holds every queue.
+/// NVIDIA's driver (#247): wgpu's `vkDeviceWaitIdle` holds every queue. So
+/// does its `vkCreateSwapchainKHR`, where that driver hangs too.
 struct WaitIdleHook {
     device: vk::Device,
     wait_idle: vk::PFN_vkDeviceWaitIdle,
+    create_swapchain: Option<vk::PFN_vkCreateSwapchainKHR>,
     queues: std::sync::Weak<QueueLocks>,
 }
 
@@ -207,6 +209,7 @@ static WAIT_IDLE_HOOKS: Mutex<Vec<WaitIdleHook>> = Mutex::new(Vec::new());
 fn hook_wait_idle(
     device: vk::Device,
     wait_idle: vk::PFN_vkDeviceWaitIdle,
+    create_swapchain: Option<vk::PFN_vkCreateSwapchainKHR>,
     queues: &Arc<QueueLocks>,
 ) {
     let mut hooks = WAIT_IDLE_HOOKS.lock().unwrap();
@@ -214,6 +217,7 @@ fn hook_wait_idle(
     hooks.push(WaitIdleHook {
         device,
         wait_idle,
+        create_swapchain,
         queues: Arc::downgrade(queues),
     });
 }
@@ -232,6 +236,106 @@ unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result {
     let _idle = queues.as_deref().map(QueueLocks::lock_all);
     // SAFETY: the driver's function, for the device it was loaded for.
     unsafe { wait_idle(device) }
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe extern "system" fn create_swapchain(
+    device: vk::Device,
+    info: *const vk::SwapchainCreateInfoKHR<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    swapchain: *mut vk::SwapchainKHR,
+) -> vk::Result {
+    let (create, queues) = {
+        let hooks = WAIT_IDLE_HOOKS.lock().unwrap();
+        let hook = hooks.iter().rev().find(|h| h.device == device);
+        let hook = hook.expect("only hooked devices load this");
+        (hook.create_swapchain.unwrap(), hook.queues.upgrade())
+    };
+    let _idle = queues.as_deref().map(QueueLocks::lock_all);
+    // SAFETY: the driver's function, with its caller's arguments.
+    unsafe { create(device, info, allocator, swapchain) }
+}
+
+#[cfg(not(target_os = "macos"))]
+static GET_DEVICE_PROC_ADDR: std::sync::OnceLock<vk::PFN_vkGetDeviceProcAddr> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "macos"))]
+unsafe extern "system" fn get_device_proc_addr(
+    device: vk::Device,
+    name: *const std::ffi::c_char,
+) -> vk::PFN_vkVoidFunction {
+    // SAFETY: the loader's function, with its caller's arguments.
+    let found = unsafe { GET_DEVICE_PROC_ADDR.get().unwrap()(device, name) };
+    // SAFETY: a C string, as Vulkan asks.
+    if unsafe { CStr::from_ptr(name) } != c"vkCreateSwapchainKHR" {
+        return found;
+    }
+    let hooks = WAIT_IDLE_HOOKS.lock().unwrap();
+    if !hooks
+        .iter()
+        .any(|h| h.device == device && h.create_swapchain.is_some())
+    {
+        return found;
+    }
+    // SAFETY: what Vulkan does with every function pointer.
+    Some(unsafe {
+        std::mem::transmute::<vk::PFN_vkCreateSwapchainKHR, unsafe extern "system" fn()>(
+            create_swapchain,
+        )
+    })
+}
+
+/// `instance`, with a `vkGetDeviceProcAddr` that lets `create_swapchain`
+/// in: wgpu loads the swapchain's functions through the instance.
+#[cfg(not(target_os = "macos"))]
+fn hook_instance(instance: wgpu::Instance) -> Option<wgpu::Instance> {
+    // SAFETY: only read, and kept alive by the drop callback below.
+    let hal = unsafe { instance.as_hal::<Vulkan>() }?;
+    let shared = hal.shared_instance();
+    let entry = shared.entry().clone();
+    let handle = shared.raw_instance().handle();
+    let original = shared.raw_instance().fp_v1_0().get_device_proc_addr;
+    GET_DEVICE_PROC_ADDR.get_or_init(|| original);
+    // SAFETY: every other pointer is the loader's, by its name.
+    let raw = unsafe {
+        ash::Instance::load_with(
+            |name| {
+                if name == c"vkGetDeviceProcAddr" {
+                    get_device_proc_addr as vk::PFN_vkGetDeviceProcAddr as *const c_void
+                } else {
+                    (entry.static_fn().get_instance_proc_addr)(handle, name.as_ptr())
+                        .map_or(std::ptr::null(), |f| f as *const c_void)
+                }
+            },
+            handle,
+        )
+    };
+    // SAFETY: only enumerates.
+    let optimus = unsafe { entry.enumerate_instance_layer_properties() }
+        .unwrap_or_default()
+        .iter()
+        .any(|l| l.layer_name_as_c_str() == Ok(c"VK_LAYER_NV_optimus"));
+    let version = shared.instance_api_version();
+    let extensions = shared.extensions().to_vec();
+    // SAFETY: wgpu's own instance, alive until the callback drops it.
+    let hooked = unsafe {
+        wgpu::hal::vulkan::Instance::from_raw(
+            entry,
+            raw,
+            version,
+            0,
+            None,
+            extensions,
+            wgpu::InstanceFlags::default(),
+            Default::default(),
+            optimus,
+            Some(Box::new(move || drop(instance))),
+        )
+    }
+    .ok()?;
+    // SAFETY: a valid instance of this backend.
+    Some(unsafe { wgpu::Instance::from_hal::<Vulkan>(hooked) })
 }
 
 /// `device`'s functions, with `vkDeviceWaitIdle` holding `queues`.
@@ -255,7 +359,12 @@ unsafe fn load_device(
     // SAFETY: the driver's `vkDeviceWaitIdle`.
     let wait_idle =
         unsafe { std::mem::transmute::<*const c_void, vk::PFN_vkDeviceWaitIdle>(wait_idle) };
-    hook_wait_idle(device, wait_idle, queues);
+    let swapchain = load(c"vkCreateSwapchainKHR");
+    // SAFETY: the driver's `vkCreateSwapchainKHR`, or null without the extension.
+    let swapchain = unsafe {
+        std::mem::transmute::<*const c_void, Option<vk::PFN_vkCreateSwapchainKHR>>(swapchain)
+    };
+    hook_wait_idle(device, wait_idle, swapchain, queues);
     let hooked = device_wait_idle as vk::PFN_vkDeviceWaitIdle as *const c_void;
     // SAFETY: every other pointer is the driver's, by its name.
     unsafe {
@@ -300,6 +409,7 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
+    let instance = hook_instance(instance)?;
     let adapter = match adapter_name {
         Some(name) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
             .into_iter()

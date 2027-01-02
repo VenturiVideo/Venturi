@@ -83,7 +83,7 @@ unsafe extern "system" fn driver_wait_idle(_: vk::Device) -> vk::Result {
 fn the_driver_waits_for_the_device_with_every_queue_held() {
     let locks = HOOKED_QUEUES.get_or_init(|| Arc::new(QueueLocks::new(0, [5])));
     let device = vk::Device::from_raw(0x5ee);
-    hook_wait_idle(device, driver_wait_idle, locks);
+    hook_wait_idle(device, driver_wait_idle, None, locks);
     assert_eq!(unsafe { device_wait_idle(device) }, vk::Result::SUCCESS);
     assert!(try_lock(locks.get(5)), "released after the wait");
     locks.unlock(5);

@@ -42,6 +42,7 @@ mod project_io;
 mod properties_panel;
 mod proxy_worker;
 mod render_ahead;
+mod resize;
 mod settings;
 mod settings_dialog;
 mod silence_dialog;
@@ -5445,7 +5446,10 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
+    let lost = std::sync::Arc::new(resize::LostRace::default());
+    let surface_lost = lost.clone();
+    let app = eframe::create_native(
         "venturi",
         options,
         Box::new(move |cc| {
@@ -5483,8 +5487,13 @@ fn main() -> eframe::Result<()> {
             app.timeline_audio = Some(TimelineAudio::new());
             if let Some(render_state) = cc.wgpu_render_state.clone() {
                 let ctx = cc.egui_ctx.clone();
-                // The next frame finds the surface out of date and configures it again.
+                if let Some(window) = cc.winit_window() {
+                    let _ = surface_lost.window.set(std::sync::Arc::downgrade(window));
+                }
                 vv_render::surface::tolerate_configure_races(&render_state.device, move || {
+                    surface_lost
+                        .raced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     ctx.request_repaint()
                 });
                 app.compositor = vv_render::Compositor::new(
@@ -5503,7 +5512,10 @@ fn main() -> eframe::Result<()> {
             app.apply_mcp_setting(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
-    )
+        &event_loop,
+    );
+    event_loop.run_app(&mut resize::RetryResize { app, lost })?;
+    Ok(())
 }
 
 /// The UI's device, opened with Vulkan video decode when the Playback
