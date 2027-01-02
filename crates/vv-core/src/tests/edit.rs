@@ -116,6 +116,66 @@ fn split_clips_relinks_the_right_halves_and_skips_locked_tracks() {
 }
 
 #[test]
+fn split_clips_moves_the_members_right_of_the_cut_to_the_right_half() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let left = put(&mut project, &mut history, tl, 1, 10, 10);
+    let right = put(&mut project, &mut history, tl, 1, 60, 10);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, left), (1, right)])),
+    );
+
+    let split = split_clips(&mut project, &mut history, tl, 50, None);
+
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(0, v), [(1, left)]);
+    assert_eq!(timeline.linked_members(0, split[0].1), [(1, right)]);
+    history.undo(&mut project);
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(0, v), [(1, left), (1, right)]);
+}
+
+#[test]
+fn lifting_a_range_keeps_a_partner_starting_inside_it_linked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 15, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let mode = RangeDelete::Lift {
+        tracks: Some(vec![0]),
+    };
+    delete_ranges(&mut project, &mut history, tl, &[(10, 20)], &mode);
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    let timeline = &project.timelines[tl];
+    let right = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(0, v), [(1, a)]);
+    assert!(timeline.linked_members(0, right).is_empty());
+}
+
+#[test]
+fn split_clips_of_the_video_only_leaves_its_right_half_unlinked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let [v, a] = linked_av(&mut project, &mut history, tl);
+
+    let only = BTreeSet::from([(0, v)]);
+    let split = split_clips(&mut project, &mut history, tl, 50, Some(&only));
+
+    // As in DaVinci Resolve: the uncut audio stays with the left half.
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(1, a), [(0, v)]);
+    assert!(timeline.linked_members(0, split[0].1).is_empty());
+}
+
+#[test]
 fn split_clips_restricted_to_only_leaves_the_others_whole() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
@@ -862,7 +922,135 @@ fn every_cut_of_a_linked_pair_relinks_its_right_halves() {
 }
 
 #[test]
-fn cutting_an_unlinked_right_half_spares_the_former_partner() {
+fn overlapping_ranges_of_different_lengths_keep_the_right_halves_linked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    linked_av(&mut project, &mut history, tl);
+
+    let ranges = [(0, 10, 20), (1, 10, 25)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(spans(&project, tl, 1), [(0, 10, 0), (25, 100, 25)]);
+    let timeline = &project.timelines[tl];
+    for (v, a) in timeline.tracks[0]
+        .clips
+        .iter()
+        .zip(&timeline.tracks[1].clips)
+    {
+        assert_eq!(timeline.linked_members(0, v.id), [(1, a.id)]);
+    }
+}
+
+#[test]
+fn the_left_piece_of_a_partner_split_by_its_own_range_stays_left() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 20, 80);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let ranges = [(0, 10, 30), (1, 25, 35)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (30, 100, 30)]);
+    assert_eq!(spans(&project, tl, 1), [(20, 25, 0), (35, 100, 15)]);
+    let timeline = &project.timelines[tl];
+    assert_eq!(timeline.linked_members(0, v), [(1, a)]);
+    let [right_v, right_a] = [0, 1].map(|t| timeline.tracks[t].clips[1].id);
+    assert_eq!(timeline.linked_members(0, right_v), [(1, right_a)]);
+}
+
+#[test]
+fn a_video_only_overwrite_leaves_the_right_half_unlinked() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let [v, a] = linked_av(&mut project, &mut history, tl);
+
+    let ranges = [(0, 40, 60), (1, 200, 210)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    // As in DaVinci Resolve: the uncut audio stays with the left half.
+    assert_eq!(spans(&project, tl, 0), [(0, 40, 0), (60, 100, 60)]);
+    let timeline = &project.timelines[tl];
+    let right = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(1, a), [(0, v)]);
+    assert!(timeline.linked_members(0, right).is_empty());
+}
+
+#[test]
+fn members_follow_the_right_half_from_the_actual_cut_in_any_range_order() {
+    for ranges in [[(0, 10, 30), (1, 25, 35)], [(1, 25, 35), (0, 10, 30)]] {
+        let (mut project, tl) =
+            project_with_tracks(&[TrackKind::Video, TrackKind::Audio, TrackKind::Audio]);
+        let mut history = History::default();
+        let v = put(&mut project, &mut history, tl, 0, 20, 80);
+        let a = put(&mut project, &mut history, tl, 1, 0, 100);
+        let b = put(&mut project, &mut history, tl, 2, 15, 5);
+        history.do_command(
+            &mut project,
+            Box::new(LinkClips::new(tl, vec![(0, v), (1, a), (2, b)])),
+        );
+
+        let mut commands = Vec::new();
+        crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+        history.do_command(
+            &mut project,
+            Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+        );
+
+        assert_eq!(spans(&project, tl, 0), [(30, 100, 10)]);
+        assert_eq!(spans(&project, tl, 1), [(0, 25, 0), (35, 100, 35)]);
+        let timeline = &project.timelines[tl];
+        let right_a = timeline.tracks[1].clips[1].id;
+        assert_eq!(timeline.linked_members(1, a), [(2, b)]);
+        assert_eq!(timeline.linked_members(0, v), [(1, right_a)]);
+    }
+}
+
+#[test]
+fn touching_ranges_do_not_strand_a_member_on_a_removed_right_half() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 60, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let ranges = [(0, 40, 50), (0, 50, 100)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 40, 0)]);
+    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+}
+
+#[test]
+fn a_partner_that_followed_a_right_half_is_spared_by_a_later_range() {
     let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
     let mut history = History::default();
     let v = put(&mut project, &mut history, tl, 0, 0, 100);
@@ -874,7 +1062,7 @@ fn cutting_an_unlinked_right_half_spares_the_former_partner() {
     let before = snapshot(&project, tl);
 
     // The first range splits the video but only trims the audio.
-    let ranges = [(0, 10, 20), (0, 50, 60), (1, 200, 210)];
+    let ranges = [(0, 10, 20), (1, 10, 20), (0, 50, 60)];
     let mut commands = Vec::new();
     crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
     history.do_command(
@@ -887,9 +1075,49 @@ fn cutting_an_unlinked_right_half_spares_the_former_partner() {
         [(0, 10, 0), (20, 50, 20), (60, 100, 60)]
     );
     assert_eq!(spans(&project, tl, 1), [(20, 100, 5)]);
-    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+    let timeline = &project.timelines[tl];
+    let middle = timeline.tracks[0].clips[1].id;
+    assert_eq!(timeline.linked_members(1, a), [(0, middle)]);
+    assert!(timeline.linked_members(0, v).is_empty());
     history.undo(&mut project);
     assert_eq!(snapshot(&project, tl), before);
+    assert_eq!(project.timelines[tl].linked_members(0, v), [(1, a)]);
+}
+
+#[test]
+fn a_partner_right_of_a_cut_follows_the_right_half() {
+    let (mut project, tl) =
+        project_with_tracks(&[TrackKind::Video, TrackKind::Audio, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let trimmed = put(&mut project, &mut history, tl, 1, 45, 15);
+    let untouched = put(&mut project, &mut history, tl, 2, 60, 10);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(
+            tl,
+            vec![(0, v), (1, trimmed), (2, untouched)],
+        )),
+    );
+
+    let ranges = [(0, 40, 50), (1, 40, 50)];
+    let mut commands = Vec::new();
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 40, 0), (50, 100, 50)]);
+    assert_eq!(spans(&project, tl, 1), [(50, 60, 5)]);
+    assert_eq!(spans(&project, tl, 2), [(60, 70, 0)]);
+    let timeline = &project.timelines[tl];
+    let right = timeline.tracks[0].clips[1].id;
+    assert_eq!(
+        timeline.linked_members(0, right),
+        [(1, trimmed), (2, untouched)]
+    );
+    assert!(timeline.linked_members(0, v).is_empty());
 }
 
 #[test]
@@ -913,6 +1141,29 @@ fn a_linked_clip_away_from_the_range_is_not_touched() {
 
     assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
     assert_eq!(spans(&project, tl, 1), [(200, 300, 0)]);
+}
+
+#[test]
+fn a_range_does_not_cut_a_linked_clip_on_another_track() {
+    let (mut project, tl) = project_with_tracks(&[TrackKind::Video, TrackKind::Audio]);
+    let mut history = History::default();
+    let v = put(&mut project, &mut history, tl, 0, 0, 100);
+    let a = put(&mut project, &mut history, tl, 1, 0, 100);
+    history.do_command(
+        &mut project,
+        Box::new(LinkClips::new(tl, vec![(0, v), (1, a)])),
+    );
+
+    let mut commands = Vec::new();
+    let ranges = [(0, 10, 20), (1, 50, 60)];
+    crate::make_room_for_ranges(&mut project, tl, &ranges, &[], &mut commands);
+    history.do_command(
+        &mut project,
+        Box::new(CompositeCommand::new(CommandLabel::MoveClips, commands)),
+    );
+
+    assert_eq!(spans(&project, tl, 0), [(0, 10, 0), (20, 100, 20)]);
+    assert_eq!(spans(&project, tl, 1), [(0, 50, 0), (60, 100, 60)]);
 }
 
 #[test]
