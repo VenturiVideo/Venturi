@@ -226,7 +226,7 @@ impl StageStats {
 }
 
 fn rate(frames: FrameIdx, time: std::time::Duration) -> Option<f64> {
-    (frames > 0 && !time.is_zero()).then(|| frames as f64 / time.as_secs_f64())
+    (frames > 0 && !time.is_zero()).then_some(frames as f64 / time.as_secs_f64())
 }
 
 /// Decoder kept open for the active video clip, with a seek/reopen only

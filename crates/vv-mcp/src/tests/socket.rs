@@ -71,6 +71,21 @@ fn live_sockets_drop_the_leftovers_of_dead_editors() {
     assert!(dir.join("notes.txt").exists());
 }
 
+#[tokio::test]
+async fn the_bridge_ends_when_the_editor_closes_even_with_the_input_open() {
+    let (editor, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_input_writer, input) = tokio::io::duplex(64);
+    drop(editor);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bridge(client, input, tokio::io::sink()),
+    )
+    .await
+    .expect("the bridge waited for the input to end")
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn failed_accept_waits_before_retrying() {

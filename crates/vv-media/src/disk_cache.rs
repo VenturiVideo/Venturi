@@ -14,14 +14,10 @@ const MARKER: &str = ".venturi-cache";
 
 static CUSTOM_DIRS: RwLock<BTreeMap<String, PathBuf>> = RwLock::new(BTreeMap::new());
 
-/// `$XDG_CACHE_HOME/venturi/<name>` (or `~/.cache/...`, or the system temp
-/// dir without `HOME`).
+/// `$XDG_CACHE_HOME/venturi/<name>` (or `~/.cache/...`, `%LOCALAPPDATA%` on
+/// Windows, the system temp dir last).
 pub fn default_dir(name: &str) -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir);
+    let base = vv_core::dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
     base.join("venturi").join(name)
 }
 

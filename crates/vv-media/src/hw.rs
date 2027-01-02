@@ -18,6 +18,7 @@ pub enum HwDevice {
     /// `None`: the driver's first device; else the GPU whose name contains
     /// the string (FFmpeg matches it against `deviceName`).
     Vulkan(Option<String>),
+    D3d11va,
     /// The compositor's own device: its frames can stay on the GPU (see
     /// `Decoder::set_keep_on_gpu`).
     VulkanShared(SharedVulkanDevice),
@@ -29,6 +30,7 @@ impl HwDevice {
             Self::VideoToolbox => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
             Self::Cuda => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
             Self::Vulkan(_) | Self::VulkanShared(_) => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+            Self::D3d11va => ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
         }
     }
 }

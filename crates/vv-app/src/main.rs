@@ -1,6 +1,9 @@
 //! egui window: media pool, viewer, properties panel, timeline. The
 //! viewer composes on the GPU the active clips of all the video tracks and passes
 //! the texture to egui-wgpu without readback (plans/REFACTOR_PIPELINE.md B2).
+// A release opened from Explorer must not bring up a console window; debug
+// builds keep it for the logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[macro_use]
 extern crate rust_i18n;
@@ -275,6 +278,26 @@ pub(crate) enum Browsed {
     Asset(String),
 }
 
+/// Set from eframe's device at startup; the headless fallback is only for
+/// tests, so the app never opens a second GPU device.
+#[derive(Default)]
+struct LazyCompositor(std::cell::OnceCell<vv_render::Compositor>);
+
+impl std::ops::Deref for LazyCompositor {
+    type Target = vv_render::Compositor;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.get_or_init(vv_render::Compositor::new_headless)
+    }
+}
+
+impl std::ops::DerefMut for LazyCompositor {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.get_or_init(vv_render::Compositor::new_headless);
+        self.0.get_mut().unwrap()
+    }
+}
+
 struct VenturiApp {
     session: vv_session::Session,
     timeline_id: Option<TimelineId>,
@@ -375,7 +398,7 @@ struct VenturiApp {
     /// frames and transform are read. `None` on a gap or during the preview
     /// from the media pool.
     active_clip: Option<(usize, ClipId)>,
-    compositor: vv_render::Compositor,
+    compositor: LazyCompositor,
     /// Opened on the first change made with the pointer down, closed on
     /// release: a drag is a single undo step.
     edit_drag_group: Option<vv_core::GroupMark>,
@@ -570,7 +593,7 @@ impl Default for VenturiApp {
             waveform_missing: Default::default(),
             waveform_partial: Default::default(),
             active_clip: None,
-            compositor: vv_render::Compositor::new_headless(),
+            compositor: LazyCompositor::default(),
             edit_drag_group: None,
             mask_focus: None,
             mask_overlay: Default::default(),
@@ -5383,6 +5406,8 @@ fn app_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
     env_logger::init();
 
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -5425,6 +5450,11 @@ fn main() -> eframe::Result<()> {
         }
         .into(),
         None => eframe::egui_wgpu::WgpuSetupCreateNew {
+            instance_descriptor: wgpu::InstanceDescriptor {
+                backends: vv_render::backends(),
+                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+                    .instance_descriptor
+            },
             device_descriptor: std::sync::Arc::new(|adapter| wgpu::DeviceDescriptor {
                 label: Some("egui wgpu device"),
                 required_limits: vv_render::device_limits(adapter),
@@ -5490,11 +5520,14 @@ fn main() -> eframe::Result<()> {
             // Opened immediately: opening the audio stream blocks for hundreds of ms.
             app.timeline_audio = Some(TimelineAudio::new());
             if let Some(render_state) = cc.wgpu_render_state.clone() {
-                app.compositor = vv_render::Compositor::new(
-                    &render_state.adapter,
-                    std::sync::Arc::new(render_state.device.clone()),
-                    std::sync::Arc::new(render_state.queue.clone()),
-                    app.session.project.precision,
+                app.compositor = LazyCompositor(
+                    vv_render::Compositor::new(
+                        &render_state.adapter,
+                        std::sync::Arc::new(render_state.device.clone()),
+                        std::sync::Arc::new(render_state.queue.clone()),
+                        app.session.project.precision,
+                    )
+                    .into(),
                 );
                 app.egui_render_state = Some(render_state);
             }
@@ -5509,6 +5542,22 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+/// A GUI-subsystem process gets no console: run from a terminal, it borrows
+/// the terminal's so `mcp` and the logs still print there. Pipes set up by an
+/// MCP client are already valid handles and are left alone.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: plain queries; attaching fails harmlessly without a parent console.
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() && GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// The UI's device, opened with Vulkan video decode when the Playback
 /// decoder is Vulkan; `None` to let eframe open its own.
 fn preview_zero_copy(mode: hw_decode::HwDecodeMode) -> Option<vv_session::export::ZeroCopyDevice> {
@@ -5516,7 +5565,7 @@ fn preview_zero_copy(mode: hw_decode::HwDecodeMode) -> Option<vv_session::export
         return None;
     }
     let gpus = vv_render::vulkan_adapters();
-    let first = hw_decode::resolve(mode, &gpus, false).into_iter().next()?;
+    let first = hw_decode::resolve_here(mode, &gpus).into_iter().next()?;
     let vv_media::HwDevice::Vulkan(adapter_name) = first else {
         return None;
     };

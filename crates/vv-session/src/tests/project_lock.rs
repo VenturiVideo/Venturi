@@ -73,9 +73,12 @@ fn a_failed_open_keeps_the_lock_of_the_current_project() {
     let path = dir.join("p.vvproj");
     let mut session = saved_session(&path);
 
-    assert!(session.open(&dir.join("missing.vvproj")).is_err());
+    let missing = dir.join("missing.vvproj");
+    assert!(session.open(&missing).is_err());
 
-    assert_eq!(lock_files(&dir), [".~lock.p.vvproj#"]);
+    // Outside Unix the lock file of the failed open stays, unlocked.
+    assert!(!cfg!(unix) || lock_files(&dir) == [".~lock.p.vvproj#"]);
+    Session::default().save_to(&missing).unwrap();
     assert!(is_already_open(Session::default().open(&path)));
 }
 

@@ -17,6 +17,16 @@ pub use video_interop::GpuYuvFrame;
 /// same wgpu version as the compositor.
 pub use wgpu;
 
+/// `WGPU_BACKEND` wins; otherwise DX12 on Windows, where some Intel
+/// Vulkan drivers crash natively in `request_device`.
+pub fn backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or(if cfg!(windows) {
+        wgpu::Backends::DX12 | wgpu::Backends::GL
+    } else {
+        wgpu::Backends::PRIMARY | wgpu::Backends::GL
+    })
+}
+
 /// Holds `video_interop::WGPU_QUEUE`: FFmpeg may submit to the same queue
 /// from its threads, and `video_interop` stages semaphores for the
 /// queue's next submit, which must be its own.

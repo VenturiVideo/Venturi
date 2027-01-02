@@ -413,10 +413,7 @@ fn a_blocked_bundle_is_retried_only_once_it_changed_on_disk() {
     #[cfg(target_os = "macos")]
     let binary = bundle.join("Contents/MacOS/Crash");
     #[cfg(not(target_os = "macos"))]
-    let binary = bundle.join(format!(
-        "Contents/{}-linux/Crash.so",
-        std::env::consts::ARCH
-    ));
+    let binary = vv_plugin::bundle_binary(&bundle).unwrap();
     std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
     std::fs::write(&binary, b"").unwrap();
     let marker = dir.join("scan.marker");
@@ -430,7 +427,10 @@ fn a_blocked_bundle_is_retried_only_once_it_changed_on_disk() {
 
     let later = std::time::SystemTime::UNIX_EPOCH
         + std::time::Duration::from_secs(recorded.unwrap() + 1000);
-    std::fs::File::open(&binary)
+    // Write access: Windows refuses to change the times of a read-only handle.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&binary)
         .unwrap()
         .set_modified(later)
         .unwrap();

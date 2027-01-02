@@ -281,15 +281,53 @@ fn time_range(start: FrameIdx, duration: FrameIdx, fps: Rational) -> Value {
 fn file_url(path: &Path) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut url = String::from("file://");
-    for byte in absolute.to_string_lossy().bytes() {
+    let path = absolute.to_string_lossy();
+    #[cfg(windows)]
+    let path = windows_url_path(&path);
+    for byte in path.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 url.push(byte as char)
             }
+            // The drive letter's.
+            b':' if cfg!(windows) => url.push(':'),
             _ => url.push_str(&format!("%{byte:02X}")),
         }
     }
     url
+}
+
+/// `C:\dir\f` as `/C:/dir/f`, and `\\server\share\f` as `server/share/f`: the
+/// server is the URL's host. A `localhost` host would mean this machine's root,
+/// so `\\localhost\share\f` stays whole, as `//localhost/share/f`. A verbatim
+/// drive or UNC path is written as the plain one, since other editors can't
+/// resolve the `\\?\` prefix. The prefix stays when a name ends with a dot or
+/// a space, because Windows drops them from a plain path.
+#[cfg(windows)]
+fn windows_url_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let plain = match path
+        .strip_prefix("//?/")
+        .filter(|rest| !rest.split('/').any(|name| name.ends_with(['.', ' '])))
+    {
+        Some(rest) if matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) => {
+            Some(format!("/{rest}"))
+        }
+        Some(rest) => rest.strip_prefix("UNC/").map(|share| format!("//{share}")),
+        None => None,
+    };
+    let path = plain.unwrap_or(path);
+    let on_localhost = |unc: &str| {
+        unc.split('/')
+            .next()
+            .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+    };
+    match path.strip_prefix("//") {
+        Some(unc) if !on_localhost(unc) => unc.to_owned(),
+        Some(_) => path,
+        None if path.starts_with('/') => path,
+        None => format!("/{path}"),
+    }
 }
 
 #[cfg(test)]

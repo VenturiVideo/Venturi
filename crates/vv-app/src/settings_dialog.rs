@@ -765,10 +765,14 @@ fn integrations_section(ui: &mut egui::Ui, settings: &mut Settings, forced: bool
             let path = exe.display().to_string();
             PathBuf::from(path.strip_suffix(" (deleted)").unwrap_or(&path))
         });
-    let command = format!(
-        "{} mcp --attach",
-        exe.map_or_else(|| "vv-app".into(), |exe| exe.display().to_string())
-    );
+    let exe = exe.map_or_else(|| "vv-app".into(), |exe| exe.display().to_string());
+    // Quoted, a path with spaces stays one argument in sh, cmd and PowerShell.
+    let exe = if exe.contains(' ') {
+        format!("\"{exe}\"")
+    } else {
+        exe
+    };
+    let command = format!("{exe} mcp --attach");
     ui.add(
         egui::TextEdit::singleline(&mut command.as_str())
             .code_editor()
@@ -812,6 +816,10 @@ fn hw_decode_settings(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
             }
             HwDecodeMode::Off => (t!("settings.hw_decode_off"), None),
             HwDecodeMode::Nvdec => (t!("settings.hw_decode_nvdec"), None),
+            HwDecodeMode::D3d11va => (
+                t!("settings.hw_decode_d3d11va"),
+                Some(t!("settings.hw_decode_d3d11va_hint")),
+            ),
             HwDecodeMode::Vulkan => (
                 t!("settings.hw_decode_vulkan"),
                 Some(t!("settings.hw_decode_vulkan_hint")),
