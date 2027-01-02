@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -104,6 +105,11 @@ fn target_dir() -> PathBuf {
 
 fn build_bundle() -> PathBuf {
     let target = target_dir();
+    let root = target.join("fixture").join("bundle");
+    std::fs::create_dir_all(&root).expect("create bundle root");
+    // A concurrent cargo build can briefly remove the cdylib, so only one may run until it is copied.
+    let lock = File::create(root.join(".lock")).expect("create bundle lock");
+    lock.lock().expect("lock bundle");
     // Own target dir: the outer cargo holds the lock on the shared one while tests run.
     let output = Command::new(env!("CARGO"))
         .args(["build", "-p", "vv-plugin-fixture", "--message-format=json"])
@@ -124,13 +130,9 @@ fn build_bundle() -> PathBuf {
         )
     });
 
-    // Cargo re-uplifts target/<profile>/ on every build, briefly removing the file a concurrent copy reads.
-    let cdylib = deps_artifact(&cdylib);
-
     // One bundle per target dir (removed by `cargo clean`). Every process writes the same
     // bytes to its own temp file and renames it over the binary, so readers never see a
     // partial file and a dylib already loaded keeps its old inode.
-    let root = target.join("fixture").join("bundle");
     let bundle = root.join(format!("{BUNDLE}.vst3"));
     let (dir, file) = if cfg!(target_os = "macos") {
         ("MacOS".to_string(), BUNDLE.to_string())
@@ -148,20 +150,6 @@ fn build_bundle() -> PathBuf {
     std::fs::copy(&cdylib, &tmp).expect("copy fixture binary");
     std::fs::rename(&tmp, bin_dir.join(file)).expect("install fixture binary");
     bundle
-}
-
-/// The copy of `uplifted` that cargo keeps in `deps/`, or `uplifted` if that is missing.
-fn deps_artifact(uplifted: &Path) -> PathBuf {
-    let deps = uplifted
-        .parent()
-        .expect("artifact has a parent")
-        .join("deps")
-        .join(uplifted.file_name().expect("artifact has a name"));
-    if deps.exists() {
-        deps
-    } else {
-        uplifted.to_path_buf()
-    }
 }
 
 fn cdylib_path(cargo_json: &str) -> Option<PathBuf> {
