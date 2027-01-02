@@ -119,6 +119,11 @@ pub fn yuv420_frame_bytes(width: u32, height: u32) -> usize {
     width as usize * height as usize * 3 / 2
 }
 
+/// Like `yuv420_frame_bytes`, with an alpha plane.
+pub fn yuva420_frame_bytes(width: u32, height: u32) -> usize {
+    yuv420_frame_bytes(width, height) + width as usize * height as usize
+}
+
 /// Matrix when the source does not signal it: BT.601 below 720 rows,
 /// BT.709 above, like ffmpeg. BT.2020 is never guessed.
 fn guess_matrix(space: color::Space, height: u32) -> ColorMatrix {

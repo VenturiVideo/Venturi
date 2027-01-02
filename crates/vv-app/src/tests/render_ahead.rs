@@ -121,6 +121,75 @@ fn walk_and_fill_decodes_a_stretched_image_clip_past_its_only_real_frame() {
     }
 }
 
+/// A project whose only clip is a 320x240 image stretched over 50 frames.
+fn stretched_image_project(path: std::path::PathBuf) -> (Project, MediaId, TimelineId) {
+    let (mut project, image, timeline_id) = single_media_project(path);
+    let meta = &mut project.media_pool[image].meta;
+    meta.duration_frames = vv_core::IMAGE_DURATION_FRAMES;
+    meta.fps = vv_media::IMAGE_FPS;
+    (project, image, timeline_id)
+}
+
+/// The whole stretched image fits a budget of a single frame of it: every
+/// index holds the same frame, so it is counted once.
+#[test]
+fn walk_and_fill_fits_a_stretched_image_in_the_budget_of_one_frame() {
+    let (_dir_path, path) = make_test_image("vv-app-render-ahead-image-budget", "still.png");
+    let (project, image, timeline_id) = stretched_image_project(path);
+    let one_frame = vv_media::yuv420_frame_bytes(320, 240);
+
+    // From the middle the still is in both windows, behind and ahead.
+    for playhead in [0, 25] {
+        let caches = SharedFrameCache::new();
+        let outcome = fill_around(&project, timeline_id, &caches, playhead, one_frame);
+
+        assert!(outcome.caught_up, "playhead={playhead}");
+        assert!(
+            (0..50).all(|frame| caches.get(image, frame).is_some()),
+            "playhead={playhead}"
+        );
+        assert_eq!(caches.bytes_used(), one_frame, "playhead={playhead}");
+    }
+}
+
+/// An image the budget cannot hold is not reported as buffered.
+#[test]
+fn walk_and_fill_is_not_caught_up_on_an_image_larger_than_the_budget() {
+    let (_dir_path, path) = make_test_image("vv-app-render-ahead-image-too-big", "still.png");
+    let (project, _, timeline_id) = stretched_image_project(path);
+    let one_frame = vv_media::yuv420_frame_bytes(320, 240);
+    let caches = SharedFrameCache::new();
+
+    let outcome = fill_around(&project, timeline_id, &caches, 0, one_frame - 1);
+
+    assert!(!outcome.caught_up);
+    assert_eq!(caches.bytes_used(), 0);
+}
+
+fn fill_around(
+    project: &Project,
+    timeline_id: TimelineId,
+    caches: &SharedFrameCache,
+    playhead: FrameIdx,
+    budget_bytes: usize,
+) -> WalkOutcome {
+    walk_and_fill(
+        project,
+        timeline_id,
+        caches,
+        &mut HashMap::new(),
+        &mut HashMap::new(),
+        playhead,
+        budget_bytes,
+        false,
+        None,
+        1,
+        DEFAULT_LOOKAHEAD_SECS,
+        DEFAULT_BEHIND_SECS,
+        &LiveTarget::still(playhead),
+    )
+}
+
 /// Like `make_test_clip`, but with a short and explicit GOP: without
 /// this, the keyframe nearest to a target far from the start
 /// is still the initial one (default keyint 250, longer
