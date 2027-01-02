@@ -1,6 +1,5 @@
-//! Encoding + muxing into MP4 (H.264 x264/NVENC/VideoToolbox/Vulkan + AAC). It receives already
-//! composited I420 frames (BT.709 limited) and already mixed PCM; it only
-//! converts the audio into the AAC encoder's native format.
+//! MP4 export with H.264 video and optional AAC or ALAC audio.
+//! The input is composited I420 (BT.709 limited) and mixed PCM.
 
 use ffmpeg::codec::{self, encoder};
 use ffmpeg::format::sample::{Sample, Type as SampleType};
@@ -218,15 +217,17 @@ impl Default for VideoSettings {
 pub enum AudioCodec {
     Aac,
     FdkAac,
+    Alac,
 }
 
 impl AudioCodec {
-    pub const ALL: [Self; 2] = [Self::Aac, Self::FdkAac];
+    pub const ALL: [Self; 3] = [Self::Aac, Self::FdkAac, Self::Alac];
 
     fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Aac => "aac",
             Self::FdkAac => "libfdk_aac",
+            Self::Alac => "alac",
         }
     }
 
@@ -308,15 +309,14 @@ impl Drop for EncoderFrames {
 
 struct AudioState {
     encoder: encoder::Audio,
-    /// F32 packed -> AAC encoder format, same rate (resampling is already
+    /// F32 packed -> audio encoder format, same rate (resampling is already
     /// done upstream).
     resampler: Resampler,
     input_layout: ChannelLayout,
     stream_index: usize,
     time_base: ffmpeg::Rational,
     ost_time_base: ffmpeg::Rational,
-    /// Samples per channel the AAC encoder expects in each frame
-    /// (fixed for the native `aac` encoder, not variable frame size).
+    /// Samples per channel in one full audio frame.
     frame_size: usize,
     channels: u16,
     rate: u32,
@@ -371,7 +371,7 @@ impl Encoder {
         let video_stream_index = video_ost.index();
         video_ost.set_parameters(&video_encoder);
 
-        // --- audio: AAC (optional) ---
+        // --- optional audio ---
         let audio_state = match audio {
             Some((sample_rate, channels, settings)) => {
                 let audio_codec =
@@ -394,16 +394,24 @@ impl Encoder {
                     .encoder()
                     .audio()?;
                 audio_ctx.set_rate(sample_rate as i32);
-                audio_ctx.set_bit_rate(settings.bitrate_kbps as usize * 1000);
+                if settings.codec != AudioCodec::Alac {
+                    audio_ctx.set_bit_rate(settings.bitrate_kbps as usize * 1000);
+                }
                 audio_ctx.set_channel_layout(input_layout);
                 audio_ctx.set_format(
                     audio_codec
                         .audio()?
                         .formats()
-                        .and_then(|mut formats| formats.next())
+                        .and_then(|mut formats| {
+                            if settings.codec == AudioCodec::Alac {
+                                formats.find(|f| *f == Sample::I32(SampleType::Planar))
+                            } else {
+                                formats.next()
+                            }
+                        })
                         .ok_or_else(|| {
                             crate::MediaError::NoStream(
-                                "no sample format supported by the AAC encoder".into(),
+                                "no suitable sample format for the audio encoder".into(),
                             )
                         })?,
                 );
@@ -552,8 +560,7 @@ impl Encoder {
         )
     }
     /// `samples`: interleaved f32 PCM, already at the sample rate/channels declared
-    /// in `new`. Buffers internally at AAC frame boundaries
-    /// (`frame_size`); no-op if the project has no audio.
+    /// in `new`. Buffers samples at encoder frame boundaries.
     pub fn write_audio_samples(&mut self, samples: &[f32]) -> Result<(), crate::MediaError> {
         let Self { octx, audio, .. } = self;
         let Some(audio) = audio else {
@@ -572,8 +579,7 @@ impl Encoder {
         Ok(())
     }
 
-    /// Flushes the encoders and `write_trailer`. The last audio block must be
-    /// padded with silence: native AAC only accepts frames of `frame_size`.
+    /// Flushes the encoders and `write_trailer`. ALAC accepts a short final frame.
     pub fn finish(mut self) -> Result<(), crate::MediaError> {
         self.video.encoder.send_eof()?;
         let video = &mut self.video;
@@ -587,8 +593,10 @@ impl Encoder {
 
         if let Some(mut audio) = self.audio.take() {
             if !audio.pending.is_empty() {
-                let frame_len = audio.frame_size * audio.channels as usize;
-                audio.pending.resize(frame_len, 0.0);
+                if audio.encoder.id() != codec::Id::ALAC {
+                    let frame_len = audio.frame_size * audio.channels as usize;
+                    audio.pending.resize(frame_len, 0.0);
+                }
                 let chunk = std::mem::take(&mut audio.pending);
                 write_audio_chunk(&mut self.octx, &mut audio, &chunk)?;
             }

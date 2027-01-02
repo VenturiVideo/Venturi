@@ -34,7 +34,7 @@ fn video_frame(
     output
 }
 
-fn label_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+fn find_label(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
     fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::Shape::Text(text) if text.galley.text() == label => {
@@ -48,7 +48,41 @@ fn label_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
         .shapes
         .iter()
         .find_map(|shape| find(&shape.shape, label))
-        .unwrap_or_else(|| panic!("label {label:?} is not visible"))
+}
+
+fn label_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+    find_label(output, label).unwrap_or_else(|| panic!("label {label:?} is not visible"))
+}
+
+#[test]
+fn alac_hides_bitrate_without_losing_the_aac_setting() {
+    let info = TimelineInfo {
+        resolution: (1920, 1080),
+        fps: Rational::new(25, 1),
+        total_frames: 25,
+        marks: None,
+        has_audio: true,
+        waits_for_scan: false,
+    };
+    let mut dialog = ExportDialog::new(ExportSettings::new(PathBuf::from("out.mp4")), Vec::new());
+    let ctx = egui::Context::default();
+    dialog.settings.audio.as_mut().unwrap().bitrate_kbps = 192;
+    for codec in [AudioCodec::Aac, AudioCodec::Alac, AudioCodec::Aac] {
+        dialog.settings.audio.as_mut().unwrap().codec = codec;
+        let mut render = || {
+            let mut output = ctx.run_ui(Default::default(), |ui| dialog.audio_section(ui, &info));
+            output.textures_delta.clear();
+            output
+        };
+        let _ = render();
+        let output = render();
+        label_center(&output, &audio_codec_label(codec));
+        assert_eq!(
+            find_label(&output, "Bitrate").is_some(),
+            codec != AudioCodec::Alac
+        );
+        assert_eq!(dialog.settings.audio.as_ref().unwrap().bitrate_kbps, 192);
+    }
 }
 
 fn video_click(

@@ -8,6 +8,44 @@ use super::*;
 // `ffmpeg` CLI are verified by decoding them with this crate).
 
 #[test]
+fn alac_preserves_24_bit_samples_and_the_partial_last_frame() {
+    if !AudioCodec::Alac.is_available() {
+        return;
+    }
+    let dir = crate::test_support::TempDir::new("vv-alac");
+    let settings = AudioSettings {
+        codec: AudioCodec::Alac,
+        ..AudioSettings::default()
+    };
+    for (rate, channels) in [(44100, 1), (48000, 2)] {
+        let path = dir.join(format!("alac-{rate}.mp4"));
+        let mut encoder = Encoder::new(
+            &path,
+            16,
+            16,
+            vv_core::Rational::new(25, 1),
+            &VideoSettings::default(),
+            Some((rate, channels, &settings)),
+        )
+        .unwrap();
+        encoder
+            .write_video_frame(&solid_i420(16, 16, [16, 128, 128]))
+            .unwrap();
+        let samples: Vec<_> = (0..4097 * usize::from(channels))
+            .map(|i| ((i * 2053 % 8_388_608) as f32 - 4_194_304.0) / 8_388_608.0)
+            .collect();
+        for chunk in samples.chunks(500) {
+            encoder.write_audio_samples(chunk).unwrap();
+        }
+        encoder.finish().unwrap();
+        let decoded = crate::audio::decode_audio_track(&path, 0).unwrap().unwrap();
+        assert_eq!((decoded.sample_rate, decoded.channels), (rate, channels));
+        assert_eq!(decoded.samples.len(), samples.len());
+        assert!(decoded.samples == samples);
+    }
+}
+
+#[test]
 fn encodes_video_only_file_with_correct_dimensions_and_frame_count() {
     let dir = crate::test_support::TempDir::new("vv-media-encode-test");
     let path = dir.join("video_only.mp4");

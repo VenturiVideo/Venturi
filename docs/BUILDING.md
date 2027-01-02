@@ -216,7 +216,7 @@ the same image and runs the same script on x86_64 and aarch64 runners, see
 [Releases](#releases).
 
 The AppImage is GPL (it includes libx264) and does not include FDK-AAC:
-export uses FFmpeg's native AAC encoder.
+AAC export uses FFmpeg's native encoder.
 
 ### macOS (Apple Silicon)
 
