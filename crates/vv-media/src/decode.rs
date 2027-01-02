@@ -669,8 +669,10 @@ impl Decoder {
             self.path.display()
         );
         crate::hw::mark_failed(&self.path);
-        let (transfer_time, observed_gop) = (self.transfer_time, self.observed_gop);
+        let (max_size, transfer_time, observed_gop) =
+            (self.max_size, self.transfer_time, self.observed_gop);
         *self = Self::open(&self.path)?;
+        self.max_size = max_size;
         self.transfer_time = transfer_time;
         self.observed_gop = observed_gop;
         Ok(())

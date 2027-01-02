@@ -707,6 +707,22 @@ fn a_hw_error_mid_stream_goes_on_in_software_without_changing_the_frames() {
 }
 
 #[test]
+fn a_hw_error_keeps_the_reduced_size() {
+    let (_dir, path) = make_test_clip_with_gop_and_bframes("hw_error_max_size.mp4", 1, 25, 2);
+    let mut decoder = fake_hw(
+        &path,
+        ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_YUV420P,
+        Some(5),
+    );
+    decoder.set_max_size(Some((160, 120)));
+    let sizes: std::collections::HashSet<_> = std::iter::from_fn(|| decoder.next_frame().unwrap())
+        .map(|(_, frame)| (frame.width, frame.height))
+        .collect();
+    assert!(!decoder.is_hw());
+    assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [(160, 120)]);
+}
+
+#[test]
 fn a_hw_error_during_a_transit_lands_on_the_wanted_frame() {
     let (_dir, path) = make_test_clip_with_gop_and_bframes("hw_error_transit.mp4", 4, 25, 2);
     let want = decode_all(Decoder::open(&path).unwrap());
