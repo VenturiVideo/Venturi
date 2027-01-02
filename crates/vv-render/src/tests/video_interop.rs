@@ -88,3 +88,32 @@ fn the_driver_waits_for_the_device_with_every_queue_held() {
     assert!(try_lock(locks.get(5)), "released after the wait");
     locks.unlock(5);
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn opening_a_second_device_preserves_the_hook_for_retained_handles() {
+    let Some(first) = open(None) else {
+        return;
+    };
+    let raw = vk::Device::from_raw(first.handles.device);
+    let device = first.device.clone();
+    let queue = first.queue.clone();
+    let locks = Arc::downgrade(&first.queue_locks);
+    drop(first);
+    // Check before opening another device. Losing this entry could abort
+    // inside the Vulkan callback during teardown.
+    assert!(locks.upgrade().is_some());
+    let Some(second) = open(None) else {
+        return;
+    };
+    let registered = WAIT_IDLE_HOOKS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.device == raw);
+    assert!(registered);
+    assert_eq!(unsafe { device_wait_idle(raw) }, vk::Result::SUCCESS);
+    drop((device, queue));
+    assert!(locks.upgrade().is_none());
+    drop(second);
+}

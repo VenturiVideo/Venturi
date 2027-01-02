@@ -520,12 +520,33 @@ pub fn open(adapter_name: Option<&str>) -> Option<VideoDevice> {
     // SAFETY: just created on this instance.
     let raw_device = unsafe { load_device(raw_instance, created.handle(), &queue_locks) };
     let limits = crate::device_limits(&adapter);
-    // SAFETY: created with wgpu's own extensions and features for `features`,
-    // and its queue on `graphics_family`; wgpu destroys it.
+    // The device and queue can outlive VideoDevice. A second open must not
+    // prune their hooks while wgpu still uses the first raw device.
+    struct DeviceOwner {
+        raw: ash::Device,
+        _instance: wgpu::Instance,
+        _queues: Arc<QueueLocks>,
+    }
+
+    impl Drop for DeviceOwner {
+        fn drop(&mut self) {
+            // SAFETY: the HAL callback transfers destruction to us and runs
+            // after the last user. This also covers a failed HAL import.
+            unsafe { self.raw.destroy_device(None) };
+        }
+    }
+
+    let owner = DeviceOwner {
+        raw: created,
+        _instance: instance.clone(),
+        _queues: queue_locks.clone(),
+    };
+    // SAFETY: the same enabled extensions and features, with the original
+    // device and its parent held until the HAL releases them.
     let open = unsafe {
         hal_adapter.device_from_raw(
             raw_device,
-            None,
+            Some(Box::new(move || drop(owner))),
             &enabled,
             features,
             &limits,
