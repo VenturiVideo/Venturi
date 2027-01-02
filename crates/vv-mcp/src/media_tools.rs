@@ -280,6 +280,48 @@ pub(crate) fn audio_levels(session: &Session, args: AudioLevelsArgs) -> Dispatch
     }
 }
 
+pub(crate) fn measure_loudness(session: &Session, args: MeasureLoudnessArgs) -> Dispatch {
+    let project = &session.project;
+    let timeline = match ids::timeline_id(project, &args.timeline_id) {
+        Ok(id) => id,
+        Err(e) => return Dispatch::Handled(Err(e)),
+    };
+    let total = project.timelines[timeline].total_frames();
+    let start = args.start.unwrap_or(0);
+    let end = args.end.unwrap_or(total).min(total);
+    if start < 0 || end <= start {
+        return fail(format!("empty range {start}..{end}"));
+    }
+    if session.export_waits_for_scan(timeline, true) {
+        return fail("plugins are being scanned, retry shortly");
+    }
+    let snapshot = project.clone();
+    let revision = session.timeline_revision(timeline);
+    on_worker(session, move || {
+        let mut levels = vv_session::audio_render::LevelCache::on_disk();
+        let reading = vv_session::analysis::timeline_loudness(
+            &snapshot,
+            timeline,
+            None,
+            start..end,
+            &mut levels,
+            |_| {},
+        )
+        .map_err(export_error)?
+        .reading;
+        let value = |level: f32| level.is_finite().then(|| round_db(level));
+        Ok(ToolOutput::json(json!({
+            "revision": revision,
+            "start": start,
+            "end": end,
+            "integrated_lufs": value(reading.integrated),
+            "max_momentary_lufs": value(reading.max_momentary),
+            "max_short_term_lufs": value(reading.max_short_term),
+            "true_peak_dbtp": value(reading.true_peak),
+        })))
+    })
+}
+
 pub(crate) fn transcribe(session: &Session, args: TranscribeArgs, progress: Progress) -> Dispatch {
     if args.pause.is_some_and(|pause| pause < 1) {
         return fail("`pause` must be at least one frame");

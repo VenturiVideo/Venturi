@@ -122,6 +122,7 @@ pub fn dispatch(session: &mut Session, call: ToolCall, progress: Progress) -> Di
         ToolCall::ImportOtio(args) => import_otio(session, args),
         ToolCall::RenderFrame(args) => media_tools::render_frame(session, args),
         ToolCall::GetAudioLevels(args) => media_tools::audio_levels(session, args),
+        ToolCall::MeasureLoudness(args) => media_tools::measure_loudness(session, args),
         ToolCall::Transcribe(args) => media_tools::transcribe(session, args, progress),
         ToolCall::FindSilences(args) => media_tools::find_silences(session, args, progress),
         ToolCall::CutWords(args) => media_tools::cut_words(session, args, progress),
@@ -236,6 +237,7 @@ fn run(session: &mut Session, call: ToolCall) -> ToolResult {
         | ToolCall::ImportOtio(_)
         | ToolCall::RenderFrame(_)
         | ToolCall::GetAudioLevels(_)
+        | ToolCall::MeasureLoudness(_)
         | ToolCall::Transcribe(_)
         | ToolCall::FindSilences(_)
         | ToolCall::CutWords(_) => Err(ToolError("deferred call run as immediate".into())),
@@ -275,10 +277,16 @@ fn import_otio(session: &mut Session, args: ImportOtioArgs) -> Dispatch {
 
 fn otio_json(session: &Session, result: &OtioMerged) -> Value {
     let project = &session.project;
+    // The user can undo the import before it is reported.
+    let timelines = result.timelines.iter().copied();
+    let timelines = timelines.filter(|&id| project.timelines.contains_key(id));
+    let media = result.added_media.iter().copied();
+    let media = media.filter(|&id| project.media_pool.contains_key(id));
+    let folder = result.folder.filter(|&id| project.folders.contains_key(id));
     json!({
-        "timelines": result.timelines.iter().map(|&id| timeline_json(session, id)).collect::<Vec<_>>(),
-        "added_media": result.added_media.iter().map(|&id| media_json(project, id)).collect::<Vec<_>>(),
-        "folder": result.folder.map(key_to_string),
+        "timelines": timelines.map(|id| timeline_json(session, id)).collect::<Vec<_>>(),
+        "added_media": media.map(|id| media_json(project, id)).collect::<Vec<_>>(),
+        "folder": folder.map(key_to_string),
         "warnings": result.warnings.iter().map(|w| format!("{w:?}")).collect::<Vec<_>>(),
     })
 }
