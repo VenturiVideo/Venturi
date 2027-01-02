@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl git make nasm pkg-config \
         gcc g++ clang libclang-dev \
         zlib1g-dev libwayland-dev libxkbcommon-dev libx11-dev \
-        libvulkan-dev libasound2-dev meson ninja-build \
+        libvulkan-dev libasound2-dev libdav1d-dev meson ninja-build \
         patchelf file desktop-file-utils zsync qemu-user python3 \
     && rm -rf /var/lib/apt/lists/*
 
