@@ -184,8 +184,7 @@ All `unsafe` and all COM code live here.
 7. Linux editors: not tested by hand. The run loop is pumped by waking a
    full egui frame at the next timer deadline: a lighter frame that only
    pumps the run loop would cost less.
-8. OpenFX video plugins, which need the video pipeline and are not on this
-   plan.
+8. OpenFX video plugins: see [OPENFX_HOST.md](OPENFX_HOST.md).
 9. Offline instances (export, level and stretch workers) are created,
    activated and dropped on worker threads, though VST3 names the UI thread
    for those calls. A plugin that needs the main thread (JUCE MessageManager,
