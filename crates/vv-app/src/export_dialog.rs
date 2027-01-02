@@ -34,6 +34,9 @@ pub enum ExportDialogAction {
 pub struct ExportDialog {
     settings: ExportSettings,
     remembered_custom_size: Option<(u32, u32)>,
+    /// The bitrate target while constant quality is chosen, so that switching
+    /// back (even a hover preview) restores it.
+    remembered_bitrate_kbps: u32,
     path_text: String,
     whole_timeline: bool,
     /// Kept aside while "Include audio" is off, so they can be restored.
@@ -64,6 +67,10 @@ impl ExportDialog {
             },
             gpu_decoders,
             remembered_custom_size: settings.custom_size,
+            remembered_bitrate_kbps: settings
+                .video
+                .bitrate_kbps
+                .unwrap_or(VideoSettings::DEFAULT_BITRATE_KBPS),
             settings,
             encoder_pending: false,
             whole_timeline: false,
@@ -99,7 +106,7 @@ impl ExportDialog {
                 Some((_, None)) => {}
                 Some((&codec, _)) => {
                     self.encoder_pending = false;
-                    self.settings.video = VideoSettings::for_codec(codec);
+                    self.settings.video.switch_codec(codec);
                 }
                 None => self.encoder_pending = false,
             }
@@ -282,7 +289,7 @@ impl ExportDialog {
                     Some(&t!("export.unavailable_on_system")),
                 );
                 if video.codec != before {
-                    *video = VideoSettings::for_codec(video.codec);
+                    video.switch_codec(video.codec);
                     self.encoder_pending = false;
                 }
                 ui.end_row();
@@ -308,22 +315,58 @@ impl ExportDialog {
                     ui.end_row();
                 }
 
-                ui.label(match video.codec {
-                    VideoCodec::X264 => t!("export.quality_crf"),
-                    VideoCodec::Nvenc => t!("export.quality_cq"),
-                    VideoCodec::Vulkan => t!("export.quality_qp"),
-                    VideoCodec::VideoToolbox => t!("export.quality"),
-                });
-                let hint = if video.codec.quality_rises() {
-                    t!("export.quality_rising_hint")
-                } else {
-                    t!("export.quality_hint")
-                };
-                ui.add(egui::Slider::new(
-                    &mut video.quality,
-                    video.codec.quality_range(),
-                ))
-                .on_hover_text(hint);
+                ui.label(t!("export.rate_control"));
+                let mut use_bitrate = video.bitrate_kbps.is_some();
+                let items = [
+                    (false, t!("export.rate_quality").into_owned(), true),
+                    (true, t!("export.rate_bitrate").into_owned(), true),
+                ];
+                preview_combo(
+                    ui,
+                    "export_rate_control",
+                    &mut use_bitrate,
+                    &items,
+                    None,
+                    None,
+                    None,
+                );
+                if use_bitrate != video.bitrate_kbps.is_some() {
+                    match video.bitrate_kbps.take() {
+                        Some(kbps) => self.remembered_bitrate_kbps = kbps,
+                        None => video.bitrate_kbps = Some(self.remembered_bitrate_kbps),
+                    }
+                }
+                ui.end_row();
+
+                match &mut video.bitrate_kbps {
+                    Some(kbps) => {
+                        ui.label(t!("export.video_bitrate"));
+                        ui.add(
+                            egui::DragValue::new(kbps)
+                                .range(100..=200_000)
+                                .suffix(" kbps"),
+                        )
+                        .on_hover_text(t!("export.video_bitrate_hint"));
+                    }
+                    None => {
+                        ui.label(match video.codec {
+                            VideoCodec::X264 => t!("export.quality_crf"),
+                            VideoCodec::Nvenc => t!("export.quality_cq"),
+                            VideoCodec::Vulkan => t!("export.quality_qp"),
+                            VideoCodec::VideoToolbox => t!("export.quality"),
+                        });
+                        let hint = if video.codec.quality_rises() {
+                            t!("export.quality_rising_hint")
+                        } else {
+                            t!("export.quality_hint")
+                        };
+                        ui.add(egui::Slider::new(
+                            &mut video.quality,
+                            video.codec.quality_range(),
+                        ))
+                        .on_hover_text(hint);
+                    }
+                }
                 ui.end_row();
 
                 ui.label(t!("export.resolution"));

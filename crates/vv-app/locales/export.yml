@@ -84,6 +84,26 @@ export.preset_hint:
   en: "Faster = bigger file at the same quality"
   it: "Più veloce = file più grande a parità di qualità"
 
+export.rate_control:
+  en: "Rate control"
+  it: "Controllo bitrate"
+
+export.rate_quality:
+  en: "Constant quality"
+  it: "Qualità costante"
+
+export.rate_bitrate:
+  en: "Average bitrate"
+  it: "Bitrate medio"
+
+export.video_bitrate:
+  en: "Bitrate"
+  it: "Bitrate"
+
+export.video_bitrate_hint:
+  en: "Higher = higher quality and bigger file; the file size follows it"
+  it: "Più alto = qualità più alta e file più grande; la dimensione del file lo segue"
+
 export.quality_crf:
   en: "Quality (CRF)"
   it: "Qualità (CRF)"
