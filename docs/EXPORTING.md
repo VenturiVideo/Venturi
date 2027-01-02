@@ -24,3 +24,7 @@ the timeline's composition and do not use the custom aspect option.
 Export dimensions do not change the project or timeline settings. The frame
 rate remains the timeline frame rate; the output is an MP4 file with the video
 and audio encoders selected in the export dialog.
+
+A GPU encoder chosen by default gives way to x264 when it cannot encode the
+output size, for example below its minimum. One picked by hand does not: the
+export reports the error instead.

@@ -365,7 +365,14 @@ impl Encoder {
         let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
 
         let (video_encoder, nv12, on_shared_device) =
-            open_video_encoder(video, width, height, fps, global_header, vulkan)?;
+            open_video_encoder(video, width, height, fps, global_header, vulkan).map_err(|e| {
+                crate::MediaError::VideoEncoder {
+                    encoder: video.codec.ffmpeg_name(),
+                    width,
+                    height,
+                    reason: e.to_string(),
+                }
+            })?;
         let video_time_base = video_encoder.time_base();
         let mut video_ost = octx.add_stream(video_encoder.codec())?;
         let video_stream_index = video_ost.index();
