@@ -94,10 +94,10 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let x = f32((vertex_index << 1u) & 2u);
     let y = f32(vertex_index & 2u);
 
-    var out: VertexOutput;
-    out.clip_position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    out.uv = vec2<f32>(x, y);
-    return out;
+    return VertexOutput(
+        vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0),
+        vec2<f32>(x, y),
+    );
 }
 
 // Kr/Kb coefficients for the requested matrix (plans/REFACTOR_PIPELINE.md B3,
@@ -112,16 +112,10 @@ fn kr_kb(matrix_id: i32) -> vec2<f32> {
     return vec2<f32>(0.299, 0.114); // BT.601 (also the fallback for unhandled matrices)
 }
 
-// Slot `i` (0..8) inside the two vec4s of `TransformUniform.filters` (or
-// `filter_params`): an
-// array<vec4,2> cannot be indexed linearly in WGSL, it must be unpacked.
+// Constant array indices avoid a function-local array with an explicit stride.
 fn filter_id_at(filters: array<vec4<f32>, 2>, i: i32) -> f32 {
-    let group = filters[i / 4];
-    let lane = i % 4;
-    if (lane == 0) { return group.x; }
-    if (lane == 1) { return group.y; }
-    if (lane == 2) { return group.z; }
-    return group.w;
+    let group = select(filters[0], filters[1], i >= 4);
+    return group[i % 4];
 }
 
 // Applies a filter in sequence to `rgb`; the call order (see the
