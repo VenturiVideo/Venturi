@@ -75,7 +75,7 @@ fn generate_proxy_produces_a_smaller_all_intra_file_that_decodes_back_correctly(
     // `Decoder` used for normal sources, with the same duration (in
     // frames) as the source.
     let mut source_decoder = Decoder::open(&path).unwrap();
-    let mut source_frames: i32 = 0;
+    let mut source_frames = 0;
     while source_decoder.next_frame().unwrap().is_some() {
         source_frames += 1;
     }
@@ -90,17 +90,9 @@ fn generate_proxy_produces_a_smaller_all_intra_file_that_decodes_back_correctly(
     while proxy_decoder.next_frame().unwrap().is_some() {
         proxy_frames += 1;
     }
-    // Tolerance of 1 trailing frame: the MP4 muxer of `write_interleaved`
-    // (shared with `encode.rs`, not proxy-specific) reproducibly loses
-    // the very last packet written when there is no second track to
-    // force the interleaving flush — a pre-existing and broader bug
-    // (it probably affects the export too), not something to hide here
-    // but not something to fix in this module either. One frame of
-    // trailing tolerance does not compromise the scrub/editing use of
-    // a proxy.
-    assert!(
-        (source_frames - proxy_frames).abs() <= 1,
-        "the proxy must have the same frame count as the source (tolerance 1 at the end): source={source_frames} proxy={proxy_frames}"
+    assert_eq!(
+        proxy_frames, source_frames,
+        "the proxy must keep every frame"
     );
 }
 
