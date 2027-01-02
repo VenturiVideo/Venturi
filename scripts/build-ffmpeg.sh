@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds FFmpeg from source (shared libraries) with libx264, librubberband,
-# zlib, the encoders of the voiceover takes (libmp3lame, libopus, libvorbis)
-# and the platform hardware encoder and decoders (NVENC, NVDEC and Vulkan
+# Builds FFmpeg from source (shared libraries) with libx264, libx265,
+# librubberband, zlib, the encoders of the voiceover takes (libmp3lame, libopus,
+# libvorbis) and the platform hardware encoder and decoders (NVENC, NVDEC and Vulkan
 # video on Linux, VideoToolbox on macOS) into a local prefix. Used by build-appimage.sh and build-macos.sh.
 #
 # Usage: scripts/build-ffmpeg.sh <prefix>
@@ -15,6 +15,7 @@ FFMPEG_TAG="n9.0.1"
 # NVENC SDK 12.2: an NVIDIA driver >= 550 is enough.
 NV_HEADERS_TAG="n12.2.72.0"
 X264_BRANCH="stable"
+X265_TAG="4.3"
 RUBBERBAND_TAG="v4.0.0"
 LAME_VERSION="3.100"
 OGG_VERSION="1.3.5"
@@ -24,11 +25,11 @@ AUDIO_CODECS="lame-$LAME_VERSION ogg-$OGG_VERSION vorbis-$VORBIS_VERSION opus-$O
 
 OS="$(uname -s)"
 if [ "$OS" = Darwin ]; then
-    WANT="$FFMPEG_TAG videotoolbox $X264_BRANCH $RUBBERBAND_TAG $AUDIO_CODECS ${MACOSX_DEPLOYMENT_TARGET:-}"
+    WANT="$FFMPEG_TAG videotoolbox $X264_BRANCH x265-$X265_TAG $RUBBERBAND_TAG $AUDIO_CODECS ${MACOSX_DEPLOYMENT_TARGET:-}"
     JOBS="$(sysctl -n hw.ncpu)"
     HW_FLAGS=(--enable-videotoolbox)
 else
-    WANT="$FFMPEG_TAG $NV_HEADERS_TAG nvdec vulkan $X264_BRANCH $RUBBERBAND_TAG $AUDIO_CODECS"
+    WANT="$FFMPEG_TAG $NV_HEADERS_TAG nvdec vulkan $X264_BRANCH x265-$X265_TAG $RUBBERBAND_TAG $AUDIO_CODECS"
     JOBS="$(nproc)"
     # No VA-API: libva would be linked, not loaded with dlopen like CUDA and
     # Vulkan, and the AppImage would not start on a system without it.
@@ -59,6 +60,15 @@ git clone --depth 1 --branch "$X264_BRANCH" \
     make -j"$JOBS"
     make install
 )
+
+git clone --depth 1 --branch "$X265_TAG" \
+    https://github.com/Multicorewareinc/x265.git "$SRC/x265"
+# No libnuma: like libva above, it would be linked and missing on some systems.
+cmake -S "$SRC/x265/source" -B "$SRC/x265/build" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DLIB_INSTALL_DIR=lib \
+    -DENABLE_CLI=OFF -DENABLE_LIBNUMA=OFF
+cmake --build "$SRC/x265/build" -j"$JOBS"
+cmake --install "$SRC/x265/build"
 
 # Needed by the `rubberband` filter of the fast playback audio.
 # --libdir=lib: Debian's meson would pick lib/<triplet>.
@@ -126,7 +136,7 @@ git clone --depth 1 --branch "$FFMPEG_TAG" \
     ./configure --prefix="$PREFIX" --enable-shared --disable-static \
         --enable-gpl --disable-autodetect --disable-programs --disable-doc \
         --extra-cflags="-I$PREFIX/include" --extra-ldflags="-L$PREFIX/lib" \
-        --enable-libx264 --enable-librubberband --enable-zlib \
+        --enable-libx264 --enable-libx265 --enable-librubberband --enable-zlib \
         --enable-libmp3lame --enable-libopus --enable-libvorbis "${HW_FLAGS[@]}"
     make -j"$JOBS"
     make install

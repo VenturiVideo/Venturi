@@ -80,7 +80,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Install build tools
-        run: brew install pkgconf meson ninja
+        run: brew install cmake pkgconf meson ninja
 
       # Same key as in ci.yml, without the version line.
       - name: Cache key

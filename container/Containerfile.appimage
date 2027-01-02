@@ -7,7 +7,7 @@ FROM docker.io/library/debian:13
 # trixie's rust is too old for the 2024 edition of some dependencies:
 # toolchain from rustup.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git make nasm pkg-config \
+        ca-certificates cmake curl git make nasm pkg-config \
         gcc g++ clang libclang-dev \
         zlib1g-dev libwayland-dev libxkbcommon-dev libx11-dev \
         libvulkan-dev libasound2-dev meson ninja-build \

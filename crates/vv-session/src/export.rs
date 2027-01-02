@@ -1,4 +1,4 @@
-//! Export: walks the timeline and writes H.264+AAC with the same layers and
+//! Export: walks the timeline and writes H.264 or HEVC, and AAC, with the same layers and
 //! the same mix as the preview. Runs on a dedicated thread, on a
 //! snapshot of the project.
 
@@ -108,11 +108,21 @@ impl ExportSettings {
         (scale(timeline_size.0), scale(timeline_size.1))
     }
 
+    /// The shortest side to accept; a GPU encoder may have a larger minimum,
+    /// known only to its driver.
+    pub fn min_dimension(&self) -> u32 {
+        match self.video.codec {
+            vv_media::VideoCodec::X265 => 16,
+            _ => Self::MIN_DIMENSION,
+        }
+    }
+
     pub fn valid_output_size(&self, timeline_size: (u32, u32)) -> bool {
         let (width, height) = self.output_size(timeline_size);
+        let min = self.min_dimension();
         [width, height]
             .into_iter()
-            .all(|value| value >= Self::MIN_DIMENSION && value % 2 == 0)
+            .all(|value| value >= min && value % 2 == 0)
     }
 
     fn needs_timeline_texture(&self, timeline_size: (u32, u32)) -> bool {
@@ -631,7 +641,7 @@ pub fn export_timeline(
     if !settings.valid_output_size(timeline.resolution) {
         return Err(ExportError::failed(format!(
             "output dimensions must be even and at least {} pixels",
-            ExportSettings::MIN_DIMENSION,
+            settings.min_dimension(),
         )));
     }
 

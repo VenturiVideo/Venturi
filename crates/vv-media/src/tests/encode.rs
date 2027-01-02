@@ -133,6 +133,90 @@ fn x264_passes_the_color_check() {
     assert!(VideoCodec::X264.is_available());
 }
 
+#[test]
+fn an_x265_track_is_tagged_as_apple_players_want_it() {
+    if !VideoCodec::X265.is_available() {
+        eprintln!("no x265 here: skipped");
+        return;
+    }
+    let dir = crate::test_support::TempDir::new("vv-media-encode-test");
+    let path = dir.join("x265.mp4");
+    let settings = VideoSettings::for_codec(VideoCodec::X265);
+    let fps = vv_core::Rational::new(25, 1);
+    let mut encoder = Encoder::new(&path, 16, 16, fps, &settings, None).unwrap();
+    encoder
+        .write_video_frame(&solid_i420(16, 16, [16, 128, 128]))
+        .unwrap();
+    encoder.finish().unwrap();
+
+    let input = format::input(&path).unwrap();
+    let parameters = input.stream(0).unwrap().parameters();
+    assert_eq!(parameters.id(), codec::Id::HEVC);
+    // SAFETY: `parameters` is valid as long as `input`.
+    let tag = unsafe { (*parameters.as_ptr()).codec_tag };
+    assert_eq!(&tag.to_le_bytes(), b"hvc1");
+}
+
+/// x265 used to corrupt the heap here, aborting the whole test process.
+#[test]
+fn x265_encodes_frames_narrower_than_four_blocks() {
+    if !VideoCodec::X265.is_available() {
+        eprintln!("no x265 here: skipped");
+        return;
+    }
+    let dir = crate::test_support::TempDir::new("vv-media-x265-narrow");
+    let settings = VideoSettings::for_codec(VideoCodec::X265);
+    let fps = vv_core::Rational::new(25, 1);
+    for width in [16, 34, 48, 50] {
+        let path = dir.join(format!("{width}.mp4"));
+        let mut encoder = Encoder::new(&path, width, 16, fps, &settings, None).unwrap();
+        for luma in [16, 90, 160] {
+            encoder
+                .write_video_frame(&solid_i420(width as usize, 16, [luma, 128, 128]))
+                .unwrap();
+        }
+        encoder.finish().unwrap();
+    }
+}
+
+#[test]
+fn x265_writes_videos_of_a_few_frames_with_every_preset() {
+    if !VideoCodec::X265.is_available() {
+        eprintln!("no x265 here: skipped");
+        return;
+    }
+    let dir = crate::test_support::TempDir::new("vv-media-x265-short");
+    let fps = vv_core::Rational::new(25, 1);
+    for preset in VideoCodec::X265.presets() {
+        for frames in 1..=6 {
+            let path = dir.join(format!("{preset}-{frames}.mp4"));
+            let mut settings = VideoSettings::for_codec(VideoCodec::X265);
+            settings.preset = preset.to_string();
+            let mut encoder = Encoder::new(&path, 160, 90, fps, &settings, None).unwrap();
+            for i in 0..frames {
+                encoder
+                    .write_video_frame(&solid_i420(160, 90, [20 + 25 * i, 128, 128]))
+                    .unwrap();
+            }
+            encoder
+                .finish()
+                .unwrap_or_else(|e| panic!("{preset}, {frames} frames: {e}"));
+
+            let mut input = format::input(&path).unwrap();
+            let mut pts: Vec<_> = input
+                .packets()
+                .map(|(_, packet)| {
+                    assert!(packet.dts() <= packet.pts(), "{preset}, {frames} frames");
+                    packet.pts()
+                })
+                .collect();
+            pts.sort();
+            pts.dedup();
+            assert_eq!(pts.len(), usize::from(frames), "{preset}");
+        }
+    }
+}
+
 /// A picture written right after an upload does not reach the frame
 /// uploaded before it. Skipped where there is no Vulkan device.
 #[test]
