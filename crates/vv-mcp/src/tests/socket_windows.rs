@@ -105,15 +105,16 @@ async fn next_instance_waits_until_the_pipe_is_free() {
         .create(&path)
         .unwrap();
 
+    let mut next = std::pin::pin!(next_instance(&path));
     // `held` allows no other instance.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), next_instance(&path))
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut next)
             .await
             .is_err()
     );
 
     drop(held);
-    let _next = tokio::time::timeout(std::time::Duration::from_secs(10), next_instance(&path))
+    let _next = tokio::time::timeout(std::time::Duration::from_secs(10), next)
         .await
         .unwrap();
 }

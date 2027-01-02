@@ -1821,10 +1821,6 @@ fn preview_decode_stays_off_the_ui_queue() {
 #[test]
 fn zero_copy_export_writes_the_same_video() {
     let vulkan = vec![vv_media::HwDevice::Vulkan(None)];
-    if !composes_on_vulkan() {
-        eprintln!("the plain export composes on another backend: skipped");
-        return;
-    }
     if zero_copy_setup(&vulkan, vv_core::ProcessingPrecision::Standard).is_none() {
         eprintln!("no zero-copy decode here: skipped");
         return;
@@ -1861,7 +1857,9 @@ fn zero_copy_export_writes_the_same_video() {
     let got = export(true);
     assert!(expected.len() >= 59);
     assert_eq!(got.len(), expected.len());
-    assert!(got == expected, "the videos differ");
+    if composes_on_vulkan() {
+        assert!(got == expected, "the videos differ");
+    }
 }
 
 /// With the Vulkan encoder on the decoder's device, the composed frame
@@ -1877,10 +1875,6 @@ fn zero_copy_export_to_the_vulkan_encoder_writes_the_same_video() {
                 _ => false,
             })
         });
-    if !composes_on_vulkan() {
-        eprintln!("the plain export composes on another backend: skipped");
-        return;
-    }
     if !shares_encoder || !vv_media::VideoCodec::Vulkan.is_available() {
         eprintln!("no Vulkan decode and encode on one device here: skipped");
         return;
@@ -1922,7 +1916,9 @@ fn zero_copy_export_to_the_vulkan_encoder_writes_the_same_video() {
     let got = export(true);
     assert!(expected.len() >= 59);
     assert_eq!(got.len(), expected.len());
-    assert!(got == expected, "the videos differ");
+    if composes_on_vulkan() {
+        assert!(got == expected, "the videos differ");
+    }
 }
 
 fn timeline_with_plugin(enabled: bool, audio_clip: bool) -> Timeline {
