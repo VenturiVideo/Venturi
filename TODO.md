@@ -23,8 +23,6 @@ mix failed, the per-run test fixture dirs and the unclamped audio budget.
   `Readiness::Cyclic`: up to `MAX_COMPOUND_DEPTH` layered copies and one
   stretch job per depth instead of silence. Only from a hand-edited
   project: `Project::would_create_a_cycle` prevents building one.
-- **`MixSnapshot::is_ready`** is true while a pitch-corrected clip's stretch
-  is pending (the clip is skipped, not counted).
 - **Failures cached forever.** A decode error marks the stream `missing`
   until it leaves the timeline; a failed level measure is `Ready(0.0)`, i.e. unity gain, with only an
   `eprintln`. A `recv` error in the export reader reads as end of file.
@@ -34,13 +32,7 @@ mix failed, the per-run test fixture dirs and the unclamped audio budget.
 
 ## Audio: performance
 
-- **Previewing a media** from the pool drops every decoded block of the
-  timeline (`begin(true)` clears `asked`), despite the `begin_media_pass`
-  doc.
-- **Export reader with several streams** buffers the other streams to EOF
-  when one is much shorter than its clip window (`Reader::read`).
-- **On-disk level cache** (`$XDG_CACHE_HOME/venturi/levels`) is never
-  pruned; the preview's in-memory parts grow for the session.
+- **Level cache**: the preview's in-memory parts grow for the session.
 
 ## Audio: budget
 
@@ -51,13 +43,9 @@ mix failed, the per-run test fixture dirs and the unclamped audio budget.
 
 - Two block decoders (`mix_buffers::decode_blocks`, export
   `Reader`/`KeptStream`).
-- Cancel-and-forget code copied in `sweep_unused` and `rebalance`.
-- The seek's first read repeats the packet-to-slot lookup of
-  `decode_streams`.
 
 ## Audio: tests
 
-- Seek tests have no multi-stream or VBR MP3 case.
 - `stretch_bench_window` is timing-based, so `#[ignore]`d: run it by hand
   with `--ignored` after touching the stretcher.
 
