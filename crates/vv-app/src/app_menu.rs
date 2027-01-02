@@ -5,6 +5,13 @@ use super::*;
 const DISCORD_INVITE: &str = "https://discord.gg/3v2xjXFnZv";
 
 impl VenturiApp {
+    fn set_viewer_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.viewer_fullscreen = on;
+        if !self.settings.panels.docked_windows[3].detached || ctx.embed_viewports() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+    }
+
     pub(crate) fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
         // Copy/paste are handled outside `ui.input`: `ctx.copy_text` takes
         // the same lock and would deadlock inside it.
@@ -225,9 +232,7 @@ impl VenturiApp {
         });
         // Outside `ui.input`: `send_viewport_cmd` takes the same lock again.
         if let Some(on) = set_fullscreen.take() {
-            self.viewer_fullscreen = on;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            self.set_viewer_fullscreen(ui.ctx(), on);
         }
         // Served by the timeline panel, where the double click and the
         // breadcrumb are: there playback follows the jumping playhead. Plain
@@ -674,9 +679,7 @@ impl VenturiApp {
         });
 
         if let Some(true) = set_fullscreen.take() {
-            self.viewer_fullscreen = true;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            self.set_viewer_fullscreen(ui.ctx(), true);
         }
     }
 
