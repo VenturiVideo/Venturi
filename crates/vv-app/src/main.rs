@@ -5449,6 +5449,8 @@ fn main() -> eframe::Result<()> {
     let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
     let lost = std::sync::Arc::new(resize::LostRace::default());
     let surface_lost = lost.clone();
+    let created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app_created = created.clone();
     let app = eframe::create_native(
         "venturi",
         options,
@@ -5510,11 +5512,18 @@ fn main() -> eframe::Result<()> {
             }
             app.open_paths(startup_paths);
             app.apply_mcp_setting(&cc.egui_ctx);
+            app_created.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(Box::new(app))
         }),
         &event_loop,
     );
     event_loop.run_app(&mut resize::RetryResize { app, lost })?;
+    // Unlike run_native, create_native only logs a failed graphics setup.
+    if !created.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(eframe::Error::AppCreation(
+            "the window could not be created".into(),
+        ));
+    }
     Ok(())
 }
 
